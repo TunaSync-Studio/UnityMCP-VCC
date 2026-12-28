@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Config } from "../src/config.js";
 import { UnityMcpError } from "../src/errors.js";
+import { PendingMap } from "../src/transport/pending.js";
 import { UnityClient } from "../src/unity/client.js";
 import { MockPlugin, type MockHandlerContext } from "./mock-plugin.js";
 
@@ -21,6 +22,27 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000, stepMs = 20): Prom
     await sleep(stepMs);
   }
 }
+
+describe("PendingMap after this process stood still", () => {
+  const standStill = (ms: number): void => {
+    const until = Date.now() + ms;
+    while (Date.now() < until);
+  };
+
+  it("reads what has arrived before it calls an answer late, but only once", async () => {
+    const map = new PendingMap({ sweepMs: 20 });
+    try {
+      const answered = map.register("a", { deadlineAt: Date.now() + 100 });
+      const lost = map.register("b", { deadlineAt: Date.now() + 100 });
+      setImmediate(() => map.resolveRes("a", { ok: true, result: "arrived" })); // read after the timers
+      standStill(700);
+      expect(await answered).toBe("arrived");
+      await expect(lost).rejects.toMatchObject({ code: "TIMEOUT" });
+    } finally {
+      map.dispose();
+    }
+  });
+});
 
 describe("correlation", () => {
   let tmp: string;
@@ -70,13 +92,13 @@ describe("correlation", () => {
       ignoreCancel: true, // let the slow handler finish so a real late res arrives
       handlers: {
         "test.slow": async (params: unknown, ctx: MockHandlerContext) => {
-          await ctx.delay(700);
+          await ctx.delay(800); // past the timeout and the time the client leaves to the plugin
           return { late: true, params };
         },
       },
     });
     await mock.start();
-    client = new UnityClient({ config: cfg, pendingSweepMs: 25 });
+    client = new UnityClient({ config: cfg, answerSlackMs: 300, pendingSweepMs: 25 });
 
     // Warm the connection so the timeout applies to an in-flight req.
     await client.call("sys.echo", { warm: true });

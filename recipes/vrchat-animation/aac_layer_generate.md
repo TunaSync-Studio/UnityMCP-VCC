@@ -2,57 +2,80 @@
 name: aac_layer_generate
 old_tool: aac_layer_generate
 request_type: aacLayerGenerate
-description: "Generate Animator As Code (hai-vr/animator-as-code-vrchat) C# template script that creates an Animator layer programmatically. Outputs .cs file with [MenuItem] entry point."
+description: "Write an editor script that generates an on/off animator layer with Animator As Code V1 (dev.hai-vr.animator-as-code.v1, must be in the project). Each run of its menu item makes a new controller file: assign it again where you use it."
 category: vrchat-animation
-tags: [vrchat, aac, animator, codegen]
+tags: [vrchat, aac, animator, toggle, on-off, codegen]
 params:
-  - {name: outputPath, type: string, required: true, desc: ""}
-  - {name: layerName, type: string, required: false, desc: ""}
+  - {name: outputPath, type: string, required: true, desc: "New .cs file inside an Editor folder, like Assets/Editor/Name.cs; the class gets the name of the file"}
+  - {name: layerName, type: string, required: false, desc: "Name of the layer and of its bool parameter. Default: the class name"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, System.Text
-            try
-            {
-                var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-                string outputPath = argd != null && argd.TryGetValue("outputPath", out var op) ? op?.ToString() : null;
-                string layerName = argd != null && argd.TryGetValue("layerName", out var ln) ? ln?.ToString() : "Custom";
-                if (string.IsNullOrEmpty(outputPath)) { return new { success = false, error = "outputPath required" };  }
+object WriteScript(string path, Func<string, string> code, string needs = null, bool editorOnly = false)
+{
+    if (string.IsNullOrEmpty(path) || !path.EndsWith(".cs") || !System.Text.RegularExpressions.Regex.IsMatch(path.Replace('\\', '/'), "^(Assets|Packages)/")) return new { success = false, error = "outputPath required: a new .cs file in Assets/ or in a package under Packages/" };
+    string name = Path.GetFileNameWithoutExtension(path);
+    if (!System.Text.RegularExpressions.Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) return new { success = false, error = "the file name must be a valid class name: " + name };
+    if (File.Exists(path)) return new { success = false, error = path + " exists already, nothing was written" };
+    if (needs != null && !AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetType(needs) != null)) return new { success = false, error = needs + " is not in this project, the script would not compile. Install its package first" };
+    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
+    File.WriteAllText(path, code(name), Encoding.UTF8);
+    AssetDatabase.Refresh();
+    string p = path.Replace('\\', '/');
+    bool breaksBuilds = editorOnly && p.StartsWith("Assets/") && !p.Contains("/Editor/");
+    return new { success = true, outputPath = path, className = name, warning = breaksBuilds ? "not inside an Editor folder: builds and uploads fail as long as the file is there" : null };
+}
 
-                var template = $@"using AnimatorAsCode.V1;
-using AnimatorAsCode.V1.VRC;
+string layerName = (string)args["layerName"];
+if (layerName != null && !System.Text.RegularExpressions.Regex.IsMatch(layerName, @"^[\w \-]+$")) return new { success = false, error = "layerName: only letters, digits, spaces, _ and -" };
+return WriteScript((string)args["outputPath"], name => $@"using AnimatorAsCode.V1;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEngine;
 
-public static class {layerName}LayerGenerator
+public static class {name}
 {{
-    [MenuItem(""Tools/MCP/Generate {layerName} Layer"")]
+    private const string ContainerPath = ""Assets/{layerName ?? name}_generated.controller"";
+
+    [MenuItem(""Tools/{name}"")]
     public static void Generate()
     {{
-        var avatar = Selection.activeGameObject;
+        Transform root = Selection.activeTransform;
+        if (root == null)
+        {{
+            Debug.LogError(""Select the avatar root first"");
+            return;
+        }}
+
+        // Everything that is generated goes into this file; it is written anew each time.
+        AssetDatabase.DeleteAsset(ContainerPath);
+        var container = new AnimatorController();
+        AssetDatabase.CreateAsset(container, ContainerPath);
+
         var aac = AacV1.Create(new AacConfiguration
         {{
-            SystemName = ""{layerName}"",
-            AnimatorRoot = avatar.transform,
-            DefaultValueRoot = avatar.transform,
-            AssetKey = ""{layerName}_Generated""
+            SystemName = ""{layerName ?? name}"",
+            AnimatorRoot = root,
+            DefaultValueRoot = root,
+            AssetKey = ""{layerName ?? name}"",
+            AssetContainer = container,
+            ContainerMode = AacConfiguration.Container.Everything,
+            DefaultsProvider = new AacDefaultsProvider(true)
         }});
-        var ctrl = aac.NewAnimatorController();
-        var fx = ctrl.NewLayer(""{layerName}"");
-        var idle = fx.NewState(""Idle"");
-        // Add states/transitions here
-        Debug.Log(""[AAC] Generated {layerName} layer"");
+        AacFlController controller = aac.NewAnimatorController();
+        AacFlLayer layer = controller.NewLayer();
+        AacFlBoolParameter on = layer.BoolParameter(""{layerName ?? name}"");
+        AacFlState offState = layer.NewState(""Off"");
+        AacFlState onState = layer.NewState(""On"");
+        offState.TransitionsTo(onState).When(on.IsTrue());
+        onState.TransitionsTo(offState).When(on.IsFalse());
+
+        AssetDatabase.SaveAssets();
+        Debug.Log(""Generated "" + ContainerPath + "": a new file, so assign it again where you use it"", controller.AnimatorController);
     }}
 }}
-";
-                Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
-                File.WriteAllText(outputPath, template, Encoding.UTF8);
-                AssetDatabase.Refresh();
-
-                return new { success = true, outputPath, layerName, note = "Open menu Tools/MCP/Generate to run." };
-            }
-            catch (Exception e) { return new { success = false, error = e.Message }; }
+", "AnimatorAsCode.V1.AacV1", true);
 ```

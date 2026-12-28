@@ -2,7 +2,7 @@
 name: sceneview_overlay_inspect
 old_tool: sceneview_overlay_inspect
 request_type: sceneViewOverlayInspect
-description: "Report SceneView state (in2D / drawGizmos / camera fov / farClip)."
+description: "Read the state of the Scene view: 2D mode, gizmos, shading mode and camera."
 category: sceneview
 tags: [unity, sceneview]
 params: []
@@ -12,18 +12,7 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO
-try
-{
-    var sv = SceneView.lastActiveSceneView;
-    return new
-    {
-        success = true,
-        sceneViewActive = sv != null,
-        inGameView = sv != null ? sv.in2DMode : false,
-        drawGizmos = sv != null ? sv.drawGizmos : false,
-        cameraSettings = sv != null ? new { sv.camera.fieldOfView, sv.camera.farClipPlane } : null
-    };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+var v = SceneView.lastActiveSceneView;
+if (v == null) return new { success = false, error = "no Scene view is open" };
+return new { success = true, v.in2DMode, v.drawGizmos, shading = v.cameraMode.drawMode.ToString(), v.sceneLighting, v.orthographic, pivot = v.pivot.ToString(), v.size, v.camera.fieldOfView, v.camera.farClipPlane };
 ```

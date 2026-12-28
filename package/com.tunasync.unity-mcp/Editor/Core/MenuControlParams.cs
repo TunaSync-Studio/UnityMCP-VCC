@@ -72,6 +72,28 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         /// <summary>
+        /// Does nothing on the avatar: the parameter is not in the avatar's list, no animator has
+        /// it, or everything that it animates is gone.
+        /// </summary>
+        internal static bool IsDead(string verdict) =>
+            verdict == "dead-menu-item" || verdict == "parameter-not-declared" ||
+            verdict == "parameter-unused-by-animator";
+
+        /// <summary>The known name that differs only in upper and lower case, spaces or underscores, or null.</summary>
+        internal static string Meant(string name, IEnumerable<string> known)
+        {
+            string plain = Plain(name);
+            foreach (string other in known)
+            {
+                if (other != name && Plain(other) == plain) return other;
+            }
+            return null;
+        }
+
+        private static string Plain(string name) =>
+            name.Replace(" ", "").Replace("_", "").Replace("-", "").ToLowerInvariant();
+
+        /// <summary>
         /// Verdict for one control. Precedence is unchanged from the
         /// single-parameter version; a control driving several parameters
         /// takes the WORST axis of any of them (one dead axis = dead control).

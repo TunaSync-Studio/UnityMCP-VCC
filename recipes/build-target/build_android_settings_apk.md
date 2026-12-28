@@ -2,9 +2,9 @@
 name: build_android_settings_apk
 old_tool: build_android_settings_apk
 request_type: buildAndroidSettingsApk
-description: "Android BuildTarget + bundleIdentifier"
+description: "Read whether this editor can build for Android, and the Android package name of the project."
 category: build-target
-tags: [unity]
+tags: [build, android, apk]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,5 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Build
-try { return new { success = true, androidSupported = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.Android, BuildTarget.Android), bundleIdentifier = PlayerSettings.applicationIdentifier }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+return new { success = true, androidSupported = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.Android, BuildTarget.Android), applicationId = PlayerSettings.GetApplicationIdentifier(UnityEditor.Build.NamedBuildTarget.Android), active = EditorUserBuildSettings.activeBuildTarget.ToString() };
 ```

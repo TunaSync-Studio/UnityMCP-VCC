@@ -99,5 +99,28 @@ namespace TunaSync.UnityMCP.Editor.Tests
             Assert.AreEqual("ok",
                 MenuControlParams.Verdict(false, 1, true, true, 0, 0));
         }
+
+        [Test]
+        public void EveryItemThatDoesNothingCountsAsDead()
+        {
+            foreach (string dead in new[] { "dead-menu-item", "parameter-not-declared", "parameter-unused-by-animator" })
+            {
+                Assert.IsTrue(MenuControlParams.IsDead(dead), dead);
+            }
+            foreach (string alive in new[] { "ok", "submenu", "no-parameter", "partially-missing" })
+            {
+                Assert.IsFalse(MenuControlParams.IsDead(alive), alive);
+            }
+        }
+
+        [Test]
+        public void ANameThatIsNearlyTheSameIsFound()
+        {
+            string[] known = { "Hat", "Jacket", "Long_Hair" };
+            Assert.AreEqual("Jacket", MenuControlParams.Meant("jacket", known));
+            Assert.AreEqual("Long_Hair", MenuControlParams.Meant("long hair", known));
+            Assert.IsNull(MenuControlParams.Meant("Hat", known), "the same name is not another one");
+            Assert.IsNull(MenuControlParams.Meant("Coat", known));
+        }
     }
 }

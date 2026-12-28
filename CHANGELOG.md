@@ -4,6 +4,438 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions tag the
 repo as `v2.x.y`; server-only releases explicitly note the unchanged Unity
 package version.
 
+## [2.7.0] - 2026-12-29
+
+Unity plugin + npm server release. Update both together: the Unity package in
+VCC, the server by restarting your AI client.
+
+**Bake again** what `ndmf_bake_run` made with 2.6.10 or older: those prefabs
+can lose their meshes and animator controllers (see "NDMF bake" below).
+
+### Added
+- **Recipes run by their name**: `execute_editor_command {recipe, args}`. The
+  assistant had to copy the code of a recipe into its call. Now it names the recipe,
+  and is told before anything runs which argument is wrong or missing. `args` works for
+  code of your own, too. `find_recipe` answers with the arguments of the recipes
+  instead of their code, which makes its answers about six times shorter.
+- **You can approve uploads in the chat.** Every upload needed a press of "Arm one upload"
+  in Unity within 30 minutes, although whoever works with an assistant all day has told it
+  in the chat already. A switch in the Creator Console makes that enough: once per PC, for
+  all your projects, until you switch it back. The assistant then hands over your own words
+  and the ticket of a dry run of the same thing, which is good for one upload. What can be
+  uploaded stays the same (only your own private content), and without the switch
+  everything is as before.
+  VRChat's own question about the rights to the content, which its SDK asks in a window
+  after every start of Unity, once for each content, is part of the switch: it shows you
+  VRChat's text. New content is still asked for at the PC.
+- **The Creator Console lists the last uploads from this PC**: result, platform, version,
+  project and by whose words. The dry run warns when the last upload of the same content came
+  from another copy of the project or another scene.
+- **The assistant sees the picture that `camera_capture` takes.** It got only the path of
+  the file, which many AI clients cannot open. The picture in the answer is scaled down to
+  what all of them accept; the PNG keeps its size. `UNITY_MCP_IMAGES=0` leaves it out, for
+  a model that cannot see.
+- **`camera_capture` takes a picture from any point of the scene**: `position`,
+  `look_at` and `fov`, without a camera there. `scene_query` with `bounds:true` says
+  where the objects are and how large, and finds an object by its path, too.
+- **A picture shows the avatar with its switches and other NDMF tools as they are now.**
+  NDMF draws its preview one step behind, so the picture right after a change showed the
+  state before it.
+- **Recipes that repair an avatar project**: put the view point between the eyes
+  (`vrc_view_position_set`), make Write Defaults the same everywhere
+  (`anim_write_defaults`), change PhysBones by name and value (`vrc_physbone_set`), correct
+  the import settings that VRChat refuses (`vrc_avatar_import_fix`), take off components whose
+  script is lost (`missing_scripts_remove`), switch off a script that does not compile without
+  deleting it (`script_switch_off`), and write a folder into a .unitypackage, as a backup or
+  to hand it over (`unitypackage_export`).
+- **`unity_health_check` names the scripts that do not compile**, with file, line and error.
+  One of them keeps Unity from taking in any other script, and the answer was "ok".
+- **Menu switches for clothes, accessories, colours and blend shapes**: the new recipe
+  `modular_avatar_toggle_add` makes them with Modular Avatar, also in a group of which one
+  is on at a time (outfits, hair colours), renames them and takes them away again. The
+  avatar in the scene stays as it is.
+- **The assistant can test an avatar's menu without play mode**: the new recipe
+  `vrc_avatar_menu_try` tries every switch on a copy of the built avatar and names what
+  appears, disappears or changes, and the switches that do nothing. It can also leave the
+  copy in one state, to take a picture of.
+- `anim_missing_paths` (new recipe) finds the animations of an avatar that lost their
+  object, because it was renamed or moved, and writes the new path into the clips when
+  asked to.
+- `vrc_upload`: `ai_usage` and `ai_usage_details` for worlds. VRChat asks
+  every world creator to state whether generative AI was used
+  ([VRChat's page](https://creators.vrchat.com/worlds/ai-usage-disclosure/)).
+  A new world needs your answer - there is no default, and the assistant is
+  told to ask you. An update keeps what is saved with the world.
+- `vpm_manage`: `prerelease`; `create` takes `unity` and `packages` as
+  `id@version`, and its answer names the project's Unity version.
+- `vcc_project` list names VCC's project templates and says why a list could
+  not be read.
+- `unity_editor` launch: `allow_version_change` (see "Changed").
+- `vrc_avatar_audit` also gives the rank for mobile, says what VRChat does with such an
+  avatar there, and names the categories that pull a rank down, each with its number and
+  the most that the better ranks allow.
+- `vrc_menu` and `vrc_avatar_audit` say when Modular Avatar, lilycalInventory or VRCFury
+  add to the menu later, while the avatar is built, and how many synced bits that takes.
+  The menu just looked empty.
+- `vrc_avatar_quest_port` can make the copy that VRCQuestTools builds for Quest, to look at
+  it without switching the project to Android. `texture_compress_quest` also limits the
+  size of textures for PC, and `material_property_set` makes colour variants as copies.
+- New UdonSharp templates: a switch that everybody sees, a teleport, pickups that come
+  back, saved player data, network events with parameters and VRCTween animations.
+- Recipes do more for worlds: `scene_overview` (new) describes what is in the open
+  scenes, `vrc_world_camera_setup` sets the spawn point, `vrc_mirror_toggle_setup`
+  can place the mirror, too, `vrc_yamaplayer_install` takes place, direction and width,
+  `bake_status_verify` can bake the light and wait for it, `tmp_text_batch_set` puts a
+  text on a wall, `vrc_world_chair_setup` makes a seat of any bench,
+  `vrc_world_pickup_setup` takes the object that is named, too, also as one with all its
+  parts, `layer_collision_matrix_set` sets up VRChat's layers, and `workflow_quest1` checks
+  whether a world is light enough for Quest. `input_simulate_press` walks the player of
+  ClientSim and says how far it came.
+- `find_recipe` says when none of the recipes fits, and `scene_query` finds components by
+  what they derive from, too (`type:"Renderer"`).
+- The consent dialog is available in Japanese and says that AI tools can run C#
+  in the editor.
+- `unity_health_check` and `doctor` say when the server and the Unity package are
+  of different releases, and which one to update.
+- **When no editor is found, `unity_health_check` and `doctor` say why**: for each
+  Unity editor that is open, whether the package is missing, not enabled yet or turned
+  off, whether a dialog waits for you, or whether Unity is still importing.
+- `doctor` names the vrc-get version.
+- **`await` in `execute_editor_command`.** A snippet can wait for something while
+  Unity goes on. One that returned a task which was still running froze Unity for good.
+- `ndmf_bake_run` answers with `problems`, what NDMF reported during the bake, with the
+  errors of the console, and with meshes that a tool has broken. An avatar with an error in
+  it was saved without a word. It also counts the triangles of the result.
+- `vrc_avatar_audit` also looks where the view point is, and the dry run of an avatar names
+  components whose script is lost.
+- The npm package contains the licences of the libraries it bundles
+  (`build/THIRD_PARTY_LICENSES.txt`).
+
+### Changed
+- **`unity_editor` launch opens a project only in its own Unity version.** Unity
+  converts a project when a newer editor opens it, which cannot be undone;
+  that needs `allow_version_change:true` now.
+- **`vpm_manage`** refuses what used to do more than asked: an `upgrade` with a
+  version but no package (it upgraded everything), blank values, a VRChat SDK
+  made for another Unity version (vrc-get only asks, and `-y` answered yes).
+  `create` needs a full path and makes Unity 2022.3 projects unless `unity`
+  says otherwise.
+- **15 batch recipes need a folder.** Without one they changed every material,
+  texture or model in the project. The `ndmf_bake_run` recipe now points at the
+  tool of the same name; the recipe ran NDMF on the avatar in the scene itself.
+- **Recipes that create a file no longer replace an existing one.** Scripts,
+  animation clips, prefabs and other assets need a free name; exports and pictures
+  take `overwrite:true`.
+- **Real uploads need the Unity package of this release.** `npx` updates the server
+  by itself, VCC does not update the package. With an older one nothing is uploaded,
+  the permission file stays, and the answer asks for the update. The dry run and
+  every other tool still work with it.
+- Only the Unity plugin looks at the permission for an upload now. Without one the answer is
+  `PERMISSION_REQUIRED` instead of `ARM_REQUIRED`, and `UNITY_MCP_ARM_FILE` and
+  `UNITY_MCP_ARM_TTL_MIN` count in the environment of the Unity Editor alone.
+- Real uploads from Unity 6 editors are refused: once something was uploaded
+  from Unity 6, VRChat no longer accepts updates for it from Unity 2022.
+- `asset_import` calls run one after the other; two at once could swap their
+  answers.
+- **A call waits while Unity is busy** and runs afterwards. During a compile every
+  `execute_editor_command` failed with `DOMAIN_RELOAD`, and in the seconds after a
+  reload, or during an import, every call failed with `BUSY_MODAL`. What had
+  already started is still reported and never repeated, and a dialog that needs an
+  answer is still named at once. `unity_health_check` with
+  `wait:"compile_idle"` waits until Unity answers again. The first call of a session
+  waits as well when it meets an editor that is just reloading its scripts, as
+  projects with the VRChat SDK do right after they were opened. A project whose
+  editor crashed is no longer taken for a frozen one when some other program has
+  got its process id since.
+- Uploads, bakes and other jobs stop waiting when Unity shows a dialog, and say
+  which one (`waiting_for_user`). The job goes on once you have answered it.
+  `job_status` also answers while a job keeps Unity busy.
+- **`vrc_upload` needs `object_name` when several avatars are in the open scenes.**
+  It took the first one. The dry run and the upload name the avatar they used;
+  `vrc_avatar_audit` and `vrc_menu` start with an active avatar and list the others.
+- **Unity objects in a snippet's result arrive as type, name and path**, one that is
+  returned by itself also with the fields the Inspector shows. Reading all of their
+  properties filled the 256 KB with a single material, and left copies of meshes and
+  materials in the scene.
+- `unity_editor` asks for the full path when it gets only a project's name. It
+  answered that no editor has this project open.
+- `Object` and `Random` in a snippet mean Unity's, not .NET's (CS0104), and `Task` needs
+  no `using`.
+- A snippet no longer fails with CS0006 ("Metadata file ... could not be found")
+  when it is compiled in the moment in which Unity replaces the project's
+  assemblies, for example right after a script was deleted.
+
+### Fixed - VRChat uploads
+- **A failed upload could be reported as uploaded.** The SDK returns normally
+  after a network timeout, and only logs it when a file could not be stored.
+  The tool now reads the record back from VRChat and reports success only when
+  it lists a new file; the answer carries the new version number.
+- The check for components that VRChat does not allow on avatars works again.
+  It looked for the SDK's search in a class that does not have it and reported
+  nothing.
+- Refused before the permission is used: play mode, scripts that do not compile, more than
+  one PipelineManager, a missing thumbnail, an account that may not publish, and what
+  the SDK does not build. For worlds these are VRChat's layers, a missing spawn point,
+  UdonSharp errors and everything else that the SDK's panel lists as an error; for avatars
+  a missing Animator, textures without "Streaming Mip Maps", sounds without "Load In
+  Background", too many synced bits, parameters that the menu uses but the avatar does not
+  have, Dynamic Bones, models without "Read/Write", a humanoid rig whose chest, neck or
+  shoulders are not assigned, more PhysBones, contacts or constraints than the SDK allows,
+  and more.
+- The dry run names the same reasons, and looks at `blueprint_id` and the PipelineManager
+  the way the upload does. It called uploads fine that were refused afterwards. What a tool
+  on the avatar may still put right during the build is a warning: VRCFury does so with most
+  of these, Avatar Optimizer and converters for Quest with meshes and materials.
+- The answers name the platform that is uploaded. PC and Quest/Android need one upload each.
+- Right before the permission is used, the upload makes sure that the scene, the ID and the
+  signed-in account are still the ones it has checked.
+- Messages contain VRChat's own answer, and an SDK timeout is no longer reported
+  as a cancelled job. When an upload breaks off, they say whether VRChat may have the
+  new version already.
+
+### Fixed - NDMF bake
+- **Baked prefabs lost their meshes and controllers**: the assets were kept in a
+  folder that NDMF empties after every avatar build and when play mode ends.
+  They now stay next to the prefab, in `<output_dir>/Generated`. Every bake adds
+  files there; delete the bakes you no longer need.
+
+### Fixed - Unity plugin
+- **No log messages arrived after play mode**: once play mode had ended,
+  `get_logs` and the logs of `execute_editor_command` stayed empty until the next
+  script reload.
+- **Many calls at once no longer bring each other to a standstill.** Every waiting
+  `execute_editor_command` held a thread that the running one needed. 40 at once
+  paused for 20 seconds, and on a fully loaded PC until all of them had timed out.
+  They run in the order they came in now, without a pause.
+- **Code that makes menus, clips or other assets no longer leaves empty ones when it
+  runs again.** When an asset takes the place of an older one, Unity 2022.3 drops
+  whatever is changed in it after `AssetDatabase.CreateAsset` as soon as the next asset
+  is made. Assets that `execute_editor_command` makes keep it now.
+- **Work that is put off gets done while you look at another window.** Unity calls
+  `EditorApplication.delayCall` only while its own window is in front. With the AI client
+  in front, nothing happened after such a snippet, menu item or package function until
+  somebody clicked on Unity.
+- **The first question, whether to enable the bridge, comes up behind other windows, too.**
+  When the assistant had opened Unity, the question waited for a click on Unity's window, and
+  the launch waited with it until its time was up.
+- **What code changes in a scene is no longer lost.** Unity takes no notice of what is
+  changed without `Undo` or `EditorUtility.SetDirty`: the scene did not count as changed,
+  `SaveOpenScenes` left it out, and Unity closed without asking. In the instance of a prefab,
+  which nearly every avatar is, the new value of a script was gone even after the scene had
+  been saved. What `execute_editor_command` changes in the open scenes counts now and is
+  saved with them.
+- **Ctrl+Z takes back what the assistant's code has done in a scene, one call at a time.**
+  Unity puts everything that happens without a click or a key in its window into one step, so
+  a single Ctrl+Z could take back all that the assistant had done since. What code does
+  without `Undo` was not in there at all: new values, new objects and components, another
+  parent, what it deletes (`Object.DestroyImmediate` is final in Unity), and what
+  `PrefabUtility` does to an instance with `InteractionMode.AutomatedAction`. When other
+  steps had changed the same parent before, Ctrl+Z after that could lose objects or crash
+  the editor. Every `execute_editor_command` is a step of its own now, with all of that in
+  it. Some things are kept, but stay on Ctrl+Z: a new order of the same children, components
+  that the project's own scripts add and what they delete without `Undo`, and what comes
+  after an `await`. So do new values of components in two cases, because comparing them
+  would take too long: in a scene with thousands of the same component, for that one, and
+  once code has been calling the methods of `Undo` for more than a second.
+- `EditorSceneManager.SaveOpenScenes` in `execute_editor_command` answers with an error
+  when a scene has no file yet. Unity opened a dialog, and every call waited behind it.
+- `vrc_avatar_audit` counts PhysBones the way the SDK does; it included ignored
+  bones.
+- `camera_capture` shows skinned meshes in their current pose and, with
+  `focus_target`, the object it was asked to frame. An idle editor showed the
+  state of its last frame.
+- `execute_editor_command`: the same snippet no longer answers with an old
+  result after the build target, a script define or a constant of the project
+  changed; results over 256 KB are cut and marked again; a cancelled or
+  superseded call no longer runs its code afterwards. Cached snippets are removed
+  after 30 days.
+- **Nearly every recipe failed in projects with Unity's Localization package**
+  ("The type 'JObject' exists in both ..."), and `Tuple` could not be used in any
+  project. Libraries that bring a second copy of such a type along no longer get
+  in the way of the real one; VRChat SDK 3.11 comes with one for `Span`.
+- `execute_editor_command` reads `using` lines the way they are meant: several on
+  one line work, and those inside a text block stay there. 11 recipes that write a
+  script (UdonSharp, editor windows, DOTween, ...) produced files without most of
+  their `using` lines.
+- `execute_editor_command` leaves nothing out without saying so: `resultErrors` names
+  what could not be read, `logsDropped` counts the log messages that were too many (the
+  last ones and the errors are kept now, not only the first 500). Texts that look like
+  a date arrive as they are, and a dictionary keeps entries whose keys look the same.
+- A snippet's own static fields start anew with every run, and a snippet that had to
+  wait for a compile no longer runs in the play mode that has begun meanwhile.
+- The write lease keeps the time it was taken for when Unity reloads its scripts; it fell
+  back to two minutes.
+- `unity_health_check` with `wait:"compile_idle"` also waits until Unity has entered or
+  left play mode.
+- After a script reload `job_status` knows how the last jobs ended. A question that came
+  too early was answered with "unknown job", and one long result cost all the others
+  theirs.
+- A job whose code had not begun yet when Unity reloaded its scripts runs afterwards; it
+  was given up.
+- **An avatar's bones could be found twice.** While NDMF shows a preview in the Scene view
+  (Modular Avatar's Scale Adjuster, for example), it keeps copies of them in a hidden
+  scene, under the same names. The tools and the recipes see only what the Hierarchy
+  shows; they could change a copy and call it a success.
+- Objects with a "/" in their name are found.
+- `asset_import` waits for its own package; another one that was imported in the same
+  moment ended it.
+- `vrc_menu` tree: a submenu that comes up a second time looked empty. It is marked as
+  `listedBefore`.
+- `vrc_menu` audit: `deadMenuItems` was 0 when a menu item used a parameter that no
+  animator has. It counts every item that does nothing, and says when a parameter with
+  nearly the same name exists (`jacket` and `Jacket`).
+- `camera_capture` refuses a `target` or `focus_target` that does not exist or does not
+  belong to the view; the picture just showed something else.
+- `bundle_size_estimate` counts what a world takes along, and names the object that uses it.
+  It also counted what an instance has replaced in its prefab.
+- `get_logs` also answers while a dialog or an import blocks the editor, and
+  returns up to 2000 messages.
+- An editor whose registry file was locked for a moment stays visible to the
+  others.
+- The tests inside the package no longer keep a project from compiling: they are left
+  out in a project without Unity's Test Framework, and compile without the VRChat SDK.
+- The name of the dialog that blocks Unity is also found while Unity cannot answer
+  Windows' messages; asking for it could hang the connection.
+- A timeout says whether anything of the request ran.
+- Connection messages in the Console carry no stack trace, and the check for a
+  blocking dialog is no longer listed as a client.
+- The first message of a connection, read before the token check, is limited to
+  64 KiB.
+- The connection no longer follows the project's shared JSON settings
+  (`JsonConvert.DefaultSettings`), which any other package can change.
+- A package archive unpacked by hand over an older version is noticed by Unity.
+  Every file of the 2.6.10 archive was dated 2026-01-01, and Unity tells a
+  changed file by its date alone: with a tool that keeps those dates, the old
+  code would have gone on running. The date of the files now changes with their
+  contents. (VCC and ALCOM set the dates themselves.)
+
+### Fixed - server
+- `get_logs` listed only what arrived while the server was connected; errors
+  from before that, or from a domain reload, were missing.
+- **An editor that has stood still for minutes** (a long import, a dialog nobody has
+  answered) no longer counts as closed. `job_status` and `get_logs` failed, and a call
+  without `project` went to another open project.
+- `get_logs` still has the last messages of an editor that crashed or was closed.
+- A part of a project's name keeps its meaning: when a project with exactly that name
+  opens later, the server asks instead of changing over.
+- A lost connection no longer invites a second upload or bake: the answer keeps
+  the job id, points at `job_status` and is not marked retryable. When a script reload
+  ends a job, it says how the job ended.
+- The server ends when its MCP client closes; before, it could live on and keep
+  the write lease.
+- A timeout says what to do next, when Unity may still be working on the request.
+- Large answers (tens of MB) no longer run into the timeout.
+- The avatar and upload tools name the VRChat SDK that a project lacks; the answer
+  was only "unknown method".
+- `unity_editor` launch took the window that shows Unity's import progress for a
+  question to the user. It tells them apart now, and so does `native_dialog`. When
+  Unity does ask something, or has ended again, the answer comes after a few seconds
+  instead of three minutes, and quit names the dialog that keeps the editor open. A
+  second launch does not start a second editor while the first one is still at such a
+  question.
+- **Project folders with a Japanese name**: `unity_editor` and `native_dialog` did not
+  find the editor of such a project when the plugin was not running in it.
+- Dialogs are also found when everything runs over ssh. When the dialogs or the
+  programs of the PC cannot be read at all, the tools say so; it looked as if there were
+  none. Looking for them no longer holds up the other calls.
+- A `regex` for `get_logs` that would never end is stopped after a second; it blocked the
+  server for good. An answer that arrived while the PC stood still is no longer late.
+- After a crash, `unity_editor` launch refused to open the project until somebody
+  deleted `Temp/UnityLockfile`, and `vpm_manage` did not clean the old build cache. On
+  Windows the server now sees that no Unity holds that file.
+- Streaming mode locks `native_dialog` and also masks user names with spaces,
+  in `/Users`, `/home`, network paths and the home folders of a NAS, and in recipe
+  resources.
+- `unity_editor` quit works on macOS and Linux; editors of other users count as
+  open; `find_recipe` honours `names_only` for exact names.
+- After an update in VCC while Unity is open, the server says that Unity has yet to take
+  the new version in, and how. It went on asking for the update.
+- `unity_health_check` with `wake` says when Unity's window could not be put in front; it
+  always said "ok".
+- `unity_editor` quit makes sure that the process has this project open. After a crash,
+  the editor of another project can have got the same process id.
+
+### Fixed - recipes
+The code of 355 recipes was corrected, and eight became notes. What mattered most:
+- **Only the object you name is changed.** 61 recipes changed the selected object
+  when the name they were given did not exist. And of several objects with one name
+  - every avatar has a `Body` - the first one was taken. Both are errors now; a path
+  like `AvatarB/Body` says which one is meant.
+- **Success means that something happened.** `addressables_group_create` and
+  `localization_table_create` create what they are named after, `unity_test_run`
+  returns the results instead of only starting the tests, `udonsharp_compile`
+  answers with file, line and message of every error, and
+  `anim_parameter_default_set` and the physics defaults are really set.
+- **About 40 recipes only looked whether a package is installed and answered
+  success.** They do now what they are called: `font_asset_create` makes the
+  font asset, `spline_create` the curve, `ik_constraint_setup` the constraint,
+  `tonemap_setup`, `color_grading_apply` and `depth_of_field_setup` set the
+  values in a post-processing profile, `input_simulate_press` holds a key,
+  `mesh_simplify` sets up the tool that is installed, and `ndmf_pass_inspect`
+  lists the build steps in the order NDMF runs them. Six became notes, because a
+  window or your own code has to do it (Recorder, Sentis, Multiplayer Play Mode, whose
+  three recipes are the note `mppm_clone_create` now).
+- `shader_compile_audit` compiles every shader of a folder once, in the stages that
+  its passes have. Unity remembers errors only of shaders that were drawn since the
+  last script reload, so broken ones were missed.
+- `unity_test_run` says that play mode tests cannot report in a project with the
+  VRChat Worlds SDK. The run never ended and the editor stayed in play mode.
+- **`asset_orphan_finder` and `asset_usage_report` look at the open scenes as they are in
+  the editor.** They read the saved files only: what a new or unsaved scene uses was listed
+  as unused.
+- `mesh_simplify` tries the settings and says how many triangles the build will have. Meshia
+  breaks a mesh that has triangles without any area; the recipe finds them, and can write a
+  simplified mesh without them.
+- `vrc_expr_params_audit` finds the parameters that nothing on the avatar uses, and takes
+  them out of the list when asked to. `vrc_avatar_dynamics_pose_test` says when hair or a
+  skirt starts inside a collider, which no setting of the PhysBone can make good.
+- Every recipe says what it does and what each argument means. 98 had no real
+  description, so `find_recipe` could hardly find them.
+- **`find_recipe` finds the right recipe.** It compared pieces of words (`set`
+  found `asset`, `textures` did not find `texture`). Now it takes whole words in any
+  form, knows words with the same meaning and common Japanese ones, and names in
+  `notInLibrary` what no recipe has. Of 54 questions kept for the test, the right
+  recipe was among the first three for 30 before and for 52 now.
+- `package_manager_install` waits for Unity's answer and reports it; it answered
+  success as soon as it had asked. The three build recipes name the errors of a
+  failed build, and build for the target the project is set to unless told otherwise.
+- About 110 recipes asked for uGUI or the Test Framework without using them, and did
+  not compile in a project without these packages. Five do need one and say so.
+- `booth_unitypackage_import` shows what a package adds and which of your files it
+  would overwrite; the tool `asset_import` imports it. Before, it started the
+  import and reported success.
+- `unity_yaml_repair` changes a file only when asked to. It used to write a comment
+  next to every lost script and called that repaired.
+- `anim_parameter_rename` also renames the parameter in transitions, blend
+  trees, state settings and VRChat parameter drivers. Before, everything that used
+  the old name stopped working.
+- `asset_bulk_move_asset` keeps subfolders together; it used to empty them all
+  into the target folder. It and `asset_bulk_rename_asset` list what failed.
+- Recipes that write a script check that the packages it needs are installed,
+  name the class like the file and, for UdonSharp, create the program asset as
+  well, so that the script can be added to an object. The DOTween templates say that
+  DOTween does not run inside VRChat.
+- Size limits, mobile shaders, spatial audio and event timings come from the
+  installed VRChat SDK, and Unity constraints are converted by the SDK itself.
+  `vrc_expr_params_audit` counts Int and Float with fewer bits the way SDK 3.10.6
+  and newer do.
+- The persistence recipes use VRChat's real limits (100 KB of PlayerData and 100 KB
+  of PlayerObject data per player and world) and read the test data where
+  ClientSim keeps it.
+- The VRCFury recipes set up what they are asked for through VRCFury's own API;
+  they added an empty component or looked for one that does not exist.
+- `vrc_menu_enum_fix` used wrong numbers for the puppet controls and changed every
+  menu in the project. It reports now, and repairs only when told to.
+- The scene scans include inactive objects, and the physics material and drag
+  recipes compile on Unity 6.
+
+### Security
+- The bundled MCP SDK is 1.32.3 (was 1.30.0), and `npx` installs one package
+  instead of about 95; `npm audit` reports nothing.
+- On Windows the server starts `powershell` and `taskkill` by their full path. A
+  file of that name in the folder where the AI client was opened could have been
+  started instead.
+
 ## [2.6.10] - 2026-11-09
 
 Unity plugin + npm server release. Publish both together. The arm gate is
@@ -250,6 +682,8 @@ distribution verification on a clean machine).
   18 tools. Headless EditMode instructions documented (`-quit`
   silently skips `-runTests`). `engines.node` raised to `>=20.19` to
   match the toolchain.
+
+## [2.6.6] - 2026-08-11
 
 npm server + Unity package.
 

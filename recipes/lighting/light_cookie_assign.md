@@ -2,9 +2,9 @@
 name: light_cookie_assign
 old_tool: light_cookie_assign
 request_type: lightCookieAssign
-description: "Lights with cookie texture count"
+description: "List the lights of the open scenes that have a cookie texture, inactive ones included. Only reads."
 category: lighting
-tags: [unity]
+tags: [light, cookie, pattern]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,8 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Build
-try { var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsSortMode.None); int withCookie = lights.Count(l => l.cookie != null); return new { success = true, totalLights = lights.Length, lightsWithCookie = withCookie }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+
+return new { success = true, totalLights = lights.Length, withCookie = lights.Where(l => l.cookie != null).Select(l => new { path = At(l.transform), cookie = l.cookie.name }).ToArray() };
 ```

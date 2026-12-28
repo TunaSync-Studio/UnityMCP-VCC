@@ -39,13 +39,26 @@ namespace TunaSync.UnityMCP.Editor
         public readonly string ReqId;
         public readonly CancellationToken Token;
         private readonly Action<double?, string, string> _emit;
+        private readonly Action _markStarted;
 
-        internal RequestContext(string sessionId, string reqId, CancellationToken token, Action<double?, string, string> emit)
+        internal RequestContext(string sessionId, string reqId, CancellationToken token, Action<double?, string, string> emit, Action markStarted = null)
         {
             SessionId = sessionId;
             ReqId = reqId;
             Token = token;
             _emit = emit;
+            _markStarted = markStarted;
+        }
+
+        /// <summary>
+        /// For methods registered with startsLate: call this right before the
+        /// first side effect. Until then a domain reload or the deadline answers
+        /// "not started", and the client may send the request again: after such
+        /// an answer this throws, so that nothing runs twice.
+        /// </summary>
+        public void MarkStarted()
+        {
+            if (_markStarted != null) _markStarted();
         }
 
         /// <summary>Emit a progress frame on this request's id. Safe from any thread.</summary>
@@ -69,6 +82,8 @@ namespace TunaSync.UnityMCP.Editor
         {
             public string Name;
             public bool RequiresLease;
+            public bool OffMainThread;
+            public bool StartsLate;
             public Func<JObject, RequestContext, Task<object>> Handler;
         }
 
@@ -84,6 +99,22 @@ namespace TunaSync.UnityMCP.Editor
             public volatile string CancelReason;   // null => deadline (TIMEOUT)
             public int Resolved;                   // 0/1 via Interlocked
             public int ProgressSeq;
+            private int _phase;                    // 0 waiting, 1 may have changed something, 2 closed unstarted
+
+            /// <summary>Right before the first side effect. Throws once the request was answered as "nothing ran".</summary>
+            public void MarkStarted()
+            {
+                if (Interlocked.CompareExchange(ref _phase, 1, 0) == 2) throw new OperationCanceledException();
+            }
+
+            /// <summary>
+            /// True when nothing of the request ran - and from then on nothing will, so
+            /// that the client may send it again.
+            /// </summary>
+            public bool CloseUnstarted()
+            {
+                return Interlocked.CompareExchange(ref _phase, 2, 0) != 1;
+            }
         }
 
         private static readonly ConcurrentDictionary<string, MethodReg> _methods =
@@ -91,10 +122,25 @@ namespace TunaSync.UnityMCP.Editor
         private static readonly ConcurrentDictionary<string, InFlight> _inflight =
             new ConcurrentDictionary<string, InFlight>(StringComparer.Ordinal);
 
-        public static void RegisterMethod(string name, bool requiresLease, Func<JObject, RequestContext, Task<object>> handler)
+        /// <param name="offMainThread">
+        /// For a read that uses no Unity API and finishes at once: answered on the
+        /// transport thread, so it also works while the editor is stuck.
+        /// </param>
+        /// <param name="startsLate">
+        /// For a handler that first waits or compiles and calls
+        /// <see cref="RequestContext.MarkStarted"/> itself before it changes anything.
+        /// </param>
+        public static void RegisterMethod(string name, bool requiresLease, Func<JObject, RequestContext, Task<object>> handler, bool offMainThread = false, bool startsLate = false)
         {
             if (string.IsNullOrEmpty(name) || handler == null) return;
-            _methods[name] = new MethodReg { Name = name, RequiresLease = requiresLease, Handler = handler };
+            _methods[name] = new MethodReg
+            {
+                Name = name,
+                RequiresLease = requiresLease,
+                OffMainThread = offMainThread,
+                StartsLate = startsLate,
+                Handler = handler,
+            };
         }
 
         public static bool IsRegistered(string name) => name != null && _methods.ContainsKey(name);
@@ -143,8 +189,9 @@ namespace TunaSync.UnityMCP.Editor
 
             JObject prm = payload["params"] as JObject ?? new JObject();
 
-            // Status-window display only; sys.* chatter would drown real work.
-            if (!method.StartsWith("sys.", StringComparison.Ordinal))
+            // Status-window display only; sys.* chatter and the logs.get every
+            // server sends when it connects would drown real work.
+            if (!method.StartsWith("sys.", StringComparison.Ordinal) && method != "logs.get")
             {
                 LastRequestMethod = method;
                 LastRequestAtUtc = DateTime.UtcNow;
@@ -189,6 +236,12 @@ namespace TunaSync.UnityMCP.Editor
                 return;
             }
 
+            if (reg.OffMainThread)
+            {
+                AnswerHere(reg, env.Id, session, prm);
+                return;
+            }
+
             if (session.InFlightCount >= Protocol.MaxInFlight)
             {
                 session.Send(Frames.ResError(env.Id,
@@ -198,52 +251,11 @@ namespace TunaSync.UnityMCP.Editor
             }
 
             // Watchdog fast-fail: if the pump has not ticked for >3 s the main
-            // thread is stuck (modal dialog, import, ...). Do not queue.
-            // Carries the connected process identity so a client can tell a
-            // transient stall from the structural case (stale batchmode worker
-            // holding the registry - the 2026-08-06 AssetImportWorker incident).
-            if (MainThreadPump.LastTickAgoMs > BusyModalThresholdMs)
+            // thread is stuck (modal dialog, import, ...). Do not queue: the
+            // server asks again by itself while Unity is only busy.
+            if (IsMainThreadSilent)
             {
-                bool batch = McpEditorInfo.IsBatchMode;
-                // Name the blocker when there is one: a native dialog stall
-                // looks identical to a long import from the outside, and that
-                // ambiguity once cost a three-hour wait. The probe runs pure
-                // user32 on this (background) thread - never the Unity API.
-                List<ModalProbe.ModalInfo> modals = ModalProbe.Describe();
-                string modalLine = "";
-                if (modals != null)
-                {
-                    ModalProbe.ModalInfo m = modals[0];
-                    // F-2: a progress dialog clears itself - telling an agent
-                    // "a human must dismiss this" made it press Cancel and
-                    // abort live imports. Route the advice by kind.
-                    string advice = m.kind == "progress"
-                        ? "\n  This is a progress dialog; it clears itself. Do NOT press Cancel - that aborts the operation. Retry after it finishes."
-                        : m.kind == "human-only"
-                        ? "\n  This dialog is the user's own decision (a choice, certification, terms, consent or account prompt). Ask the user to answer it in the editor UI; native_dialog will refuse it."
-                        : "\n  A human must dismiss this dialog in the editor UI; retrying alone will not clear it.";
-                    modalLine = "\n  modal: \"" + m.title + "\"  buttons: [" +
-                        string.Join(", ", m.buttons.ToArray()) + "]  kind: " + m.kind +
-                        (modals.Count > 1 ? "  (+" + (modals.Count - 1) + " more)" : "") +
-                        advice;
-                }
-                ErrorObj busy = ErrorObj.Make(ErrorCodes.BusyModal,
-                    "editor main thread unresponsive for " + MainThreadPump.LastTickAgoMs + " ms" +
-                    (batch
-                        ? " (batchmode process without an editor loop - likely a stale worker; check the discovery registry)"
-                        : "") + modalLine,
-                    retryable: !batch);
-                busy.Detail = new
-                {
-                    pid = McpEditorInfo.Pid,
-                    projectPath = McpEditorInfo.ProjectPath,
-                    projectName = McpEditorInfo.ProjectName,
-                    batchMode = batch,
-                    lastTickAgoMs = MainThreadPump.LastTickAgoMs,
-                    modal = modals != null ? modals[0] : null,
-                    modalCount = modals != null ? modals.Count : 0,
-                };
-                session.Send(Frames.ResError(env.Id, busy));
+                session.Send(Frames.ResError(env.Id, BusyError()));
                 return;
             }
 
@@ -284,6 +296,19 @@ namespace TunaSync.UnityMCP.Editor
             MainThreadPump.Post(() => RunOnMain(reg, inf, prm));
         }
 
+        private static void AnswerHere(MethodReg reg, string reqId, ClientSession session, JObject prm)
+        {
+            RequestContext ctx = new RequestContext(session.SessionId, reqId, CancellationToken.None, null);
+            try
+            {
+                session.Send(Frames.Res(reqId, reg.Handler(prm, ctx).GetAwaiter().GetResult()));
+            }
+            catch (McpHandlerException ex)
+            {
+                session.Send(Frames.ResError(reqId, ex.Error));
+            }
+        }
+
         /// <summary>True while targetId is in flight for this connection. Transport thread.</summary>
         internal static bool IsInFlight(ClientSession session, string targetId)
         {
@@ -308,14 +333,19 @@ namespace TunaSync.UnityMCP.Editor
             return true;
         }
 
-        /// <summary>Domain-reload ritual: resolve every in-flight (non-job; P1 has no jobs) req.</summary>
+        /// <summary>
+        /// Domain-reload ritual: resolve every in-flight (non-job; P1 has no jobs) req.
+        /// detail.started=false marks the ones that changed nothing yet, so that
+        /// the server can send them again after the reload.
+        /// </summary>
         public static void FailAllInFlight(string code, bool retryable, string message)
         {
             foreach (InFlight inf in _inflight.Values)
             {
                 inf.CancelReason = code;
-                Resolve(inf, false, null, ErrorObj.Make(code, message, retryable));
-                SafeCancel(inf);
+                ErrorObj error = ErrorObj.Make(code, message, retryable);
+                if (inf.CloseUnstarted()) error.Detail = new { started = false };
+                ResolveThenCancel(inf, error);
             }
         }
 
@@ -328,8 +358,7 @@ namespace TunaSync.UnityMCP.Editor
                 if (!inf.RequiresLease) continue;
                 if (!string.Equals(inf.SessionId, sessionId, StringComparison.Ordinal)) continue;
                 inf.CancelReason = error.Code;
-                Resolve(inf, false, null, error);
-                SafeCancel(inf);
+                ResolveThenCancel(inf, error);
             }
         }
 
@@ -340,8 +369,7 @@ namespace TunaSync.UnityMCP.Editor
             {
                 if (!ReferenceEquals(inf.Session, session)) continue;
                 inf.CancelReason = ErrorCodes.Cancelled;
-                Resolve(inf, false, null, ErrorObj.Make(ErrorCodes.Cancelled, "connection closed"));
-                SafeCancel(inf);
+                ResolveThenCancel(inf, ErrorObj.Make(ErrorCodes.Cancelled, "connection closed"));
             }
         }
 
@@ -352,7 +380,8 @@ namespace TunaSync.UnityMCP.Editor
             return new
             {
                 compiling = snap != null && snap.Compiling,
-                playMode = (snap != null && snap.IsPlaying) ? "play" : "edit",
+                scriptsFailed = snap != null && snap.ScriptsFailed,
+                playMode = snap != null ? snap.PlayMode : "edit",
                 lastTickAgoMs = MainThreadPump.LastTickAgoMs,
                 jobs = JobManager.SummaryObject(),
                 lease = LeaseManager.StatusObject(),
@@ -361,11 +390,102 @@ namespace TunaSync.UnityMCP.Editor
 
         // ---- internals ------------------------------------------------------
 
+        private static bool IsMainThreadSilent => MainThreadPump.LastTickAgoMs > BusyModalThresholdMs;
+
+        /// <summary>
+        /// The main thread is silent and nothing of the request ran. Names the
+        /// blocker when there is one: a native dialog looks identical to a long
+        /// import from the outside, and that ambiguity once cost a three-hour
+        /// wait. Any thread (user32 only, no Unity API).
+        /// </summary>
+        private static ErrorObj BusyError()
+        {
+            long silentMs = MainThreadPump.LastTickAgoMs;
+            List<ModalProbe.ModalInfo> modals = ModalProbe.Describe();
+            string cause = modals != null
+                ? DialogLines(modals)
+                : McpEditorInfo.IsBatchMode
+                ? "\n  Unity runs in batch mode here: it answers again when the import, compile or -executeMethod call it is working on is over."
+                : "\n  No dialog was found. Unity is most likely busy (import, compile, script reload, build, a long command) and answers again when that is over.";
+            ErrorObj busy = ErrorObj.Make(ErrorCodes.BusyModal,
+                "editor main thread unresponsive for " + silentMs + " ms; nothing of this request ran" + cause,
+                retryable: true);
+            busy.Detail = new
+            {
+                started = false,
+                pid = McpEditorInfo.Pid,
+                projectPath = McpEditorInfo.ProjectPath,
+                projectName = McpEditorInfo.ProjectName,
+                batchMode = McpEditorInfo.IsBatchMode,
+                lastTickAgoMs = silentMs,
+                modal = modals != null ? modals[0] : null,
+                modalCount = modals != null ? modals.Count : 0,
+            };
+            return busy;
+        }
+
+        private static string DialogLines(List<ModalProbe.ModalInfo> modals)
+        {
+            ModalProbe.ModalInfo m = modals[0];
+            // F-2: a progress dialog clears itself - telling an agent "a human
+            // must dismiss this" made it press Cancel and abort live imports.
+            // Route the advice by kind.
+            string advice = m.kind == "progress"
+                ? "\n  This is a progress dialog; it clears itself. Do NOT press Cancel - that aborts the operation. Retry after it finishes."
+                : m.kind == "human-only"
+                ? "\n  This dialog is the user's own decision (a choice, certification, terms, consent or account prompt). Ask the user to answer it in the editor UI; native_dialog will refuse it."
+                : "\n  A human must dismiss this dialog in the editor UI; retrying alone will not clear it.";
+            return "\n  modal: \"" + m.title + "\"  buttons: [" +
+                string.Join(", ", m.buttons.ToArray()) + "]  kind: " + m.kind +
+                (modals.Count > 1 ? "  (+" + (modals.Count - 1) + " more)" : "") +
+                advice;
+        }
+
+        /// <summary>
+        /// The time is up. Says whether anything of the request ran: a client may
+        /// send it again only when nothing did.
+        /// </summary>
+        private static ErrorObj DeadlineError(InFlight inf)
+        {
+            string text = "deadline exceeded on '" + inf.Method + "'";
+            if (inf.CloseUnstarted())
+            {
+                if (IsMainThreadSilent) return BusyError();
+                MainThreadPump.Snapshot snap = MainThreadPump.Current;
+                ErrorObj unstarted = ErrorObj.Make(ErrorCodes.Timeout,
+                    text + " before any of it ran" +
+                    (snap != null && snap.Compiling ? ": Unity was still compiling scripts" : ""),
+                    retryable: true);
+                unstarted.Detail = new { started = false };
+                return unstarted;
+            }
+            // A command can be what opened the dialog that it now waits for.
+            List<ModalProbe.ModalInfo> modals = IsMainThreadSilent ? ModalProbe.Describe() : null;
+            ErrorObj late = ErrorObj.Make(ErrorCodes.Timeout, modals != null ? text + DialogLines(modals) : text);
+            if (modals != null) late.Detail = new { modal = modals[0], modalCount = modals.Count };
+            return late;
+        }
+
         private static void SafeCancel(InFlight inf)
         {
             try { inf.Cts.Cancel(); }
             catch (ObjectDisposedException) { }
             catch (AggregateException) { }
+        }
+
+        /// <summary>
+        /// Answer with this exact error, THEN signal the handler's token, THEN
+        /// dispose. Resolve() used to dispose the source first, so the later
+        /// Cancel() threw ObjectDisposedException (swallowed) and never reached
+        /// the handler: an eval told CANCELLED / LEASE_LOST still compiled and
+        /// ran its code after the lease moved or the operator stopped the
+        /// bridge. OnTokenFired's own Resolve is a no-op here (already resolved).
+        /// </summary>
+        private static void ResolveThenCancel(InFlight inf, ErrorObj error)
+        {
+            Resolve(inf, false, null, error, false);
+            SafeCancel(inf);
+            try { inf.Cts.Dispose(); } catch { }
         }
 
         /// <summary>Deadline / cancel callback. May run on a timer or transport thread; no Unity API.</summary>
@@ -380,7 +500,7 @@ namespace TunaSync.UnityMCP.Editor
             else if (reason == ErrorCodes.DomainReload)
                 err = ErrorObj.Make(ErrorCodes.DomainReload, "editor domain reload in progress", retryable: true);
             else
-                err = ErrorObj.Make(ErrorCodes.Timeout, "deadline exceeded on '" + inf.Method + "'");
+                err = DeadlineError(inf);
             Resolve(inf, false, null, err);
         }
 
@@ -405,9 +525,14 @@ namespace TunaSync.UnityMCP.Editor
 
                 RequestContext ctx = new RequestContext(
                     inf.SessionId, inf.ReqId, inf.Cts.Token,
-                    (pct, message, phase) => EmitProgress(inf, pct, message, phase));
+                    (pct, message, phase) => EmitProgress(inf, pct, message, phase),
+                    inf.MarkStarted);
+                if (!reg.StartsLate) inf.MarkStarted();
 
-                object result = await reg.Handler(prm, ctx);
+                object result;
+                if (reg.RequiresLease) DelayedCalls.Begin();
+                try { result = await reg.Handler(prm, ctx); }
+                finally { if (reg.RequiresLease) DelayedCalls.End(); }
                 Resolve(inf, true, result, null);
             }
             catch (OperationCanceledException)
@@ -442,7 +567,7 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         /// <summary>Single resolution point; exactly one res per req id. Safe from any thread.</summary>
-        private static void Resolve(InFlight inf, bool ok, object result, ErrorObj error)
+        private static void Resolve(InFlight inf, bool ok, object result, ErrorObj error, bool disposeCts = true)
         {
             if (Interlocked.Exchange(ref inf.Resolved, 1) != 0) return;
             InFlight removed;
@@ -453,7 +578,10 @@ namespace TunaSync.UnityMCP.Editor
                 inf.Session.Send(ok ? Frames.Res(inf.ReqId, result) : Frames.ResError(inf.ReqId, error));
             }
             catch { }
-            try { inf.Cts.Dispose(); } catch { }
+            if (disposeCts)
+            {
+                try { inf.Cts.Dispose(); } catch { }
+            }
         }
 
         private static string FirstStackLine(Exception ex)

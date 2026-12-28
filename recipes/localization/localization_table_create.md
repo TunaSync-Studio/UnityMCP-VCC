@@ -2,29 +2,24 @@
 name: localization_table_create
 old_tool: localization_table_create
 request_type: localizationTableCreate
-description: "Verify Localization package presence + report tableName. Manual config via Window > Asset Management > Localization Tables."
+description: "Create a string table collection of Unity's Localization package, with one table for each locale of the project."
 category: localization
-tags: [unity, localization]
+tags: [localization, translate, language, ui-text]
 params:
-  - {name: tableName, type: string, required: false, desc: ""}
+  - {name: tableName, type: string, required: true, desc: "Name of the collection, e.g. Menu Texts"}
+  - {name: folder, type: string, required: false, desc: "Folder in Assets for the tables, default Assets/Localization"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try
-{
-    var settingsType = AppDomain.CurrentDomain.GetAssemblies()
-        .SelectMany(a => { try { return a.GetTypes(); } catch { return new Type[0]; } })
-        .FirstOrDefault(tt => tt.FullName == "UnityEngine.Localization.Settings.LocalizationSettings");
-
-    if (settingsType == null) { return new { success = false, error = "Localization package not installed" };  }
-
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string tableName = argd != null && argd.TryGetValue("tableName", out var tn) ? tn?.ToString() : "MCP_Strings";
-    return new { success = true, tableName, note = "Localization package detected — manually configure via Window > Asset Management > Localization Tables." };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+string tableName = (string)args["tableName"], folder = ((string)args["folder"] ?? "Assets/Localization").TrimEnd('/'); var settings = T("UnityEditor.Localization.LocalizationEditorSettings");
+if (settings == null) return new { success = false, error = "the package Localization is not in this project" };
+if (string.IsNullOrWhiteSpace(tableName) || !System.Text.RegularExpressions.Regex.IsMatch(folder, "^Assets(/|$)")) return new { success = false, error = "tableName required, and folder must be in Assets" };
+int locales = (settings.GetMethod("GetLocales")?.Invoke(null, null) as System.Collections.ICollection)?.Count ?? 0; if (locales == 0) return new { success = false, error = "the project has no locales yet: Edit > Project Settings > Localization > Locale Generator" };
+Directory.CreateDirectory(folder); AssetDatabase.Refresh();
+try { var table = settings.GetMethod("CreateStringTableCollection", new[] { typeof(string), typeof(string) }).Invoke(null, new object[] { tableName, folder }) as UnityEngine.Object; return new { success = table != null, tableName, locales, path = AssetDatabase.GetAssetPath(table) }; }
+catch (TargetInvocationException e) { return new { success = false, error = e.InnerException.Message }; } // for example a name that exists already
 ```

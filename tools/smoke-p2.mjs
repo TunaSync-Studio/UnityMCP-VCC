@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 const ARG = process.argv[2];
 if (!ARG) { console.error("usage: node smoke-p2.mjs <projectPathSubstring>"); process.exit(2); }
 const SUBSTR = ARG.toLowerCase();
-const REG_DIR = path.join(process.env.LOCALAPPDATA, "UnityMCP", "registry");
+const REG_DIR = process.env.UNITY_MCP_REGISTRY_DIR ?? path.join(process.env.LOCALAPPDATA, "UnityMCP", "registry");
 
 function findEntry() {
   if (!fs.existsSync(REG_DIR)) return null;
@@ -94,11 +94,16 @@ class Client {
     return (await p).payload;
   }
   async req(method, params = {}, ms = 30000) {
-    const id = randomUUID();
-    const p = this.waitFor(id, ms);
-    this.send({ id, type: "req", payload: { method, params, timeoutMs: ms - 2000 } });
-    const res = await p;
-    return { id, res };
+    // Busy (import, compile, the seconds after a script reload): nothing of the
+    // request ran, so it is sent again, as the server does.
+    for (const end = Date.now() + 60000; ; await new Promise((r) => setTimeout(r, 1000))) {
+      const id = randomUUID();
+      const p = this.waitFor(id, ms);
+      this.send({ id, type: "req", payload: { method, params, timeoutMs: ms - 2000 } });
+      const res = await p;
+      const error = res.payload && res.payload.error;
+      if (!error || error.code !== "BUSY_MODAL" || Date.now() > end) return { id, res };
+    }
   }
   close() { try { this.sock.destroy(); } catch { /* noop */ } }
 }
@@ -239,9 +244,13 @@ if (entry) {
   check("reload.reconnect", connected, "connect+hello attempts<=12");
   if (connected) {
     check("reload.count-incremented", w2.editor.domainReloadCount >= 1, "reloads=" + w2.editor.domainReloadCount);
-    const cs = await a.req("sys.compile.status");
+    let cs = await a.req("sys.compile.status");
+    for (let i = 0; i < 30 && !(cs.res.payload.ok && cs.res.payload.result.compiling === false); i++) {
+      await sleep(2000);
+      cs = await a.req("sys.compile.status");
+    }
     check("reload.compile-status", cs.res.payload.ok && cs.res.payload.result.compiling === false,
-      JSON.stringify(cs.res.payload.result).slice(0, 120));
+      JSON.stringify(cs.res.payload.result || cs.res.payload.error));
     // the probe class must exist now
     const probeCall = "class EditorCommand { static object Execute() { return new { pong = P2ReloadProbe.Ping() }; } }";
     const e5 = await a.req("eval.run", { code: probeCall }, 90000);

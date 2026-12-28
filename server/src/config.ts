@@ -23,42 +23,15 @@ export interface Config {
    * hand-built test configs = disabled.
    */
   stream?: StreamModeState;
-  /** UNITY_MCP_ARM_FILE override for the vrc_upload human arm file (absolute paths only). */
-  armFile?: string;
-  /** UNITY_MCP_ARM_TTL_MIN (minutes) for the arm file; default 30, at most MAX_ARM_TTL_MIN. */
-  armTtlMs?: number;
+  /** UNITY_MCP_IMAGES=0: camera_capture answers with the path alone, for a model that cannot see. */
+  images?: boolean;
 }
 
-/** UNITY_MCP_ARM_TTL_MIN upper bound (24 h): an arm is meant to be short-lived. */
-export const MAX_ARM_TTL_MIN = 1440;
-
-const DECIMAL = /^\s*[+]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/;
+/** Longest wait, the plugin's Dispatcher.MaxTimeoutMs. A timer above 2^31-1 ms would fire at once. */
+export const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
 /**
- * UNITY_MCP_ARM_TTL_MIN exactly as the plugin reads it (UploadArmClaim
- * .ResolveTtlMinutes): a plain positive decimal - no hex, no "Infinity" -
- * capped at MAX_ARM_TTL_MIN; anything else means the default.
- */
-export function parseArmTtlMin(raw: string | undefined): number | undefined {
-  if (raw === undefined || !DECIMAL.test(raw)) return undefined;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  return Math.min(n, MAX_ARM_TTL_MIN);
-}
-
-/**
- * UNITY_MCP_ARM_FILE exactly as the plugin reads it (UploadArmClaim
- * .ResolveArmFile): trimmed, and only an absolute path - a relative one would
- * resolve against two different working directories (server vs editor).
- */
-export function parseArmFile(raw: string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  return trimmed && trimmed.length > 0 && path.isAbsolute(trimmed) ? trimmed : undefined;
-}
-
-/**
- * Base folder of the registry and the vrc_upload arm file when they are not
- * overridden. It mirrors the plugin's Environment.SpecialFolder
+ * Base folder of the registry when it is not overridden. It mirrors the plugin's Environment.SpecialFolder
  * .LocalApplicationData so both sides agree without configuration:
  * %LOCALAPPDATA% on Windows; on macOS and Linux Unity's Mono answers
  * $XDG_DATA_HOME, else ~/.local/share (no macOS special case - checked against
@@ -75,6 +48,18 @@ export function localDataDir(
   if (platform === "win32") return path.join(os.homedir(), "AppData", "Local");
   if (env.XDG_DATA_HOME && env.XDG_DATA_HOME.length > 0) return env.XDG_DATA_HOME;
   return path.join(os.homedir(), ".local", "share");
+}
+
+/**
+ * A program of Windows itself, by its full path. With the bare name Windows
+ * takes a file of that name from the current folder first - the folder the AI
+ * client was opened in, which can be anybody's project.
+ */
+export function windowsProgram(name: "powershell" | "tasklist" | "taskkill"): string {
+  const system32 = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32");
+  return name === "powershell"
+    ? path.win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe")
+    : path.win32.join(system32, `${name}.exe`);
 }
 
 export function loadConfig(
@@ -97,18 +82,13 @@ export function loadConfig(
 
   const rawRecipes = env.UNITY_MCP_RECIPES_DIR?.trim();
 
-  const armFile = parseArmFile(env.UNITY_MCP_ARM_FILE);
-  const armTtlMin = parseArmTtlMin(env.UNITY_MCP_ARM_TTL_MIN);
-  const armTtlMs = armTtlMin !== undefined ? Math.floor(armTtlMin * 60_000) : undefined;
-
   return {
     projectSelector,
     registryDir,
     defaultTimeoutMs,
     ...(rawRecipes && rawRecipes.length > 0 ? { recipesDir: rawRecipes } : {}),
     stream: loadStreamMode(env),
-    ...(armFile !== undefined ? { armFile } : {}),
-    ...(armTtlMs !== undefined ? { armTtlMs } : {}),
+    images: !/^(0|false|off|no)$/i.test((env.UNITY_MCP_IMAGES ?? "").trim()),
   };
 }
 

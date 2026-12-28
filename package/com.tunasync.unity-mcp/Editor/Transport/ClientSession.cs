@@ -11,7 +11,6 @@ using System.IO;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Debug = UnityEngine.Debug;
 
@@ -107,11 +106,15 @@ namespace TunaSync.UnityMCP.Editor
             Dispatcher.OnSessionClosed(this);
             _host.OnSessionClosed(this);
 
-            if (wasReady)
-            {
-                Debug.Log("[UnityMCP] client disconnected: " + ClientName +
-                          " (" + SessionId + "), reason=" + reason);
-            }
+            if (wasReady) Note("client disconnected: " + ClientName + " (" + SessionId + "), reason=" + reason);
+        }
+
+        // The server asks a blocked editor for the name of its dialog over a
+        // connection of its own; that one is not worth two lines in the Console.
+        private void Note(string text)
+        {
+            if (!ClientName.EndsWith("/blocked-probe", StringComparison.Ordinal))
+                Debug.LogFormat(UnityEngine.LogType.Log, UnityEngine.LogOption.NoStacktrace, null, "{0}", "[UnityMCP] " + text);
         }
 
         // ---- read side ------------------------------------------------------
@@ -166,7 +169,7 @@ namespace TunaSync.UnityMCP.Editor
                 };
                 _writeThread.Start();
 
-                byte[] payload = FrameCodec.ReadPayload(_stream, header);
+                byte[] payload = FrameCodec.ReadPayload(_stream, header, Protocol.MaxHelloBytes);
                 if (payload == null) return;
 
                 Envelope first = ParseEnvelope(payload);
@@ -270,7 +273,7 @@ namespace TunaSync.UnityMCP.Editor
             try
             {
                 string json = Encoding.UTF8.GetString(payload);
-                return JsonConvert.DeserializeObject<Envelope>(json, Protocol.JsonSettings);
+                return Protocol.Deserialize<Envelope>(json);
             }
             catch
             {
@@ -341,7 +344,7 @@ namespace TunaSync.UnityMCP.Editor
             _helloDone = true;
             Send(Frames.Welcome(SysHandlers.BuildWelcomePayload(pick)));
             _ready = true;
-            Debug.Log("[UnityMCP] client connected: " + ClientName + " (" + SessionId + ")");
+            Note("client connected: " + ClientName + " (" + SessionId + ")");
             return true;
         }
 

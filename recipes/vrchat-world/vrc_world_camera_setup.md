@@ -2,62 +2,44 @@
 name: vrc_world_camera_setup
 old_tool: vrc_world_camera_setup
 request_type: vrcWorldCameraSetup
-description: "Verify/create VRCSceneDescriptor.ReferenceCamera. action=report (default) / create (create new GameObject + Camera + assign)."
+description: "Show or set where players arrive in a world, the spawn points of the scene descriptor, and the reference camera, whose settings the players' view takes over."
 category: vrchat-world
-tags: [vrchat, camera, world]
+tags: [vrchat, world, spawn, spawnpoint, camera, descriptor]
 params:
-  - {name: action, type: string, required: false, desc: "enum: report|create"}
+  - {name: action, type: string, required: false, desc: "enum: report|spawn|create - default report; spawn = put the spawn point at position; create = make a reference camera if there is none"}
+  - {name: position, type: array, required: false, desc: "For spawn: [x, y, z] of the players' feet"}
+  - {name: rotationY, type: number, required: false, desc: "For spawn: where they look, in degrees; 0 = towards +Z, 90 = towards +X, default 0"}
+  - {name: add, type: boolean, required: false, desc: "For spawn: true = keep the spawn points there are; default false = this is the only one"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.Reflection
-// --- injected helper shims (from VRCWorldExtHandler.cs) ---
-Type FindType(string name) {
-            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                Type[] types; try { types = a.GetTypes(); } catch { continue; }
-                var t = types.FirstOrDefault(x => x.Name == name || x.FullName == name);
-                if (t != null) return t;
-            }
-            return null;
-        }
-// --- end shims ---
-try
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+Vector3? Point(string key)
 {
-    var sceneDescType = FindType("VRCSceneDescriptor");
-    if (sceneDescType == null) { return new { success = false, error = "VRCSceneDescriptor not found" };  }
-
-    var desc = UnityEngine.Object.FindFirstObjectByType(sceneDescType) as Component;
-    if (desc == null) { return new { success = false, error = "no VRCSceneDescriptor in scene" };  }
-
-    var refCamField = sceneDescType.GetField("ReferenceCamera");
-    var currentCam = refCamField?.GetValue(desc) as GameObject;
-
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string action = argd != null && argd.TryGetValue("action", out var a) ? a?.ToString() : "report";
-    bool created = false;
-    if (action == "create" && currentCam == null)
-    {
-        var camGo = new GameObject("Reference Camera");
-        Undo.RegisterCreatedObjectUndo(camGo, "MCP camera setup");
-        camGo.AddComponent<Camera>();
-        refCamField?.SetValue(desc, camGo);
-        EditorUtility.SetDirty(desc);
-        created = true;
-        currentCam = camGo;
-    }
-
-    return new
-    {
-        success = true,
-        sceneDescriptor = desc.name,
-        referenceCameraAssigned = currentCam != null,
-        referenceCameraName = currentCam != null ? currentCam.name : null,
-        created
-    };
+    var p = args[key]; if (p == null || p.Type == JTokenType.Null) return null;
+    if (!(p is JArray a) || a.Count != 3) throw new ArgumentException(key + " must be [x, y, z]");
+    return new Vector3((float)a[0], (float)a[1], (float)a[2]);
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+double[] Say(Vector3 v) => new[] { Math.Round(v.x, 2), Math.Round(v.y, 2), Math.Round(v.z, 2) };
+string action = (string)args["action"] ?? "report"; if (!new[] { "report", "spawn", "create" }.Contains(action)) return new { success = false, error = "action: report, spawn or create" };
+var type = T("VRC.SDK3.Components.VRCSceneDescriptor"); if (type == null) return new { success = false, error = "the VRChat Worlds SDK is not in this project" };
+var world = UnityEngine.Object.FindFirstObjectByType(type, FindObjectsInactive.Include) as Component; if (world == null) return new { success = false, error = "no scene descriptor in the open scenes: every world needs Packages/com.vrchat.worlds/Samples/UdonExampleScene/Prefabs/VRCWorld.prefab" };
+object Get(string n) => type.GetField(n).GetValue(world); void Set(string n, object v) { Undo.RecordObject(world, "MCP scene descriptor"); type.GetField(n).SetValue(world, v); EditorUtility.SetDirty(world); }
+var spawns = ((Transform[])Get("spawns") ?? new Transform[0]).Where(s => s != null).ToList(); bool made = false;
+if (action == "spawn")
+{
+    var at = Point("position"); if (at == null) return new { success = false, error = "position required for spawn" };
+    bool add = (bool?)args["add"] ?? false; var spawn = !add && spawns.Count == 1 && spawns[0] != world.transform ? spawns[0] : null; made = spawn == null;
+    if (made) { var go = new GameObject("Spawn"); Undo.RegisterCreatedObjectUndo(go, "MCP spawn point"); spawn = go.transform; }
+    Undo.RecordObject(spawn, "MCP spawn point"); spawn.SetPositionAndRotation(at.Value, Quaternion.Euler(0, (float?)args["rotationY"] ?? 0, 0));
+    if (!add) spawns.Clear(); spawns.Add(spawn); Set("spawns", spawns.ToArray());
+}
+var camera = Get("ReferenceCamera") as GameObject;
+if (action == "create" && camera == null) { camera = new GameObject("Reference Camera"); Undo.RegisterCreatedObjectUndo(camera, "MCP reference camera"); camera.AddComponent<Camera>(); Set("ReferenceCamera", camera); made = true; }
+Physics.SyncTransforms(); float respawn = (float)Get("RespawnHeightY");
+string Floor(Vector3 p) => p.y < respawn ? "none: below RespawnHeightY, players would respawn for ever" : Physics.Raycast(p + Vector3.up * 0.5f, Vector3.down, out var hit, 20f, ~0, QueryTriggerInteraction.Ignore) ? hit.collider.name + ", " + Math.Round(p.y - hit.point.y, 2) + " m below" : "none within 20 m: players fall";
+return new { success = true, sceneDescriptor = world.name, spawnPoints = spawns.Select(s => new { s.name, position = Say(s.position), rotationY = Math.Round(s.eulerAngles.y, 1), floor = Floor(s.position) }).ToArray(), spawnOrder = Get("spawnOrder").ToString(), respawnHeightY = respawn, referenceCamera = camera != null ? camera.name : null, created = made };
 ```

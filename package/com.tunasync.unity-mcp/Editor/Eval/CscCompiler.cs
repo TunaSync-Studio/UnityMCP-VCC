@@ -38,7 +38,7 @@ namespace TunaSync.UnityMCP.Editor
         private readonly string _cscDllPath;
         private readonly string _dotnetExePath;
         private readonly string _cacheDir;
-        private readonly object _gate = new object(); // serializes compiles + dict access
+        private readonly object _gate = new object();
         private readonly Dictionary<string, Assembly> _byKey = new Dictionary<string, Assembly>(StringComparer.Ordinal);
 
         public CscCompiler(string cscDllPath, string dotnetExePath, string cacheDir)
@@ -55,18 +55,18 @@ namespace TunaSync.UnityMCP.Editor
             lock (_gate)
             {
                 Assembly hit;
-                if (_byKey.TryGetValue(key, out hit))
+                if (_byKey.TryGetValue(key, out hit) && !KeepsState(hit))
                 {
                     return new LoadedEval { Assembly = hit, Cached = true };
                 }
 
                 Directory.CreateDirectory(_cacheDir);
                 string dllPath = Path.Combine(_cacheDir, key + ".dll");
-                if (File.Exists(dllPath))
+                Assembly stored = LoadStored(dllPath);
+                if (stored != null)
                 {
-                    Assembly cachedAsm = Assembly.Load(File.ReadAllBytes(dllPath));
-                    _byKey[key] = cachedAsm;
-                    return new LoadedEval { Assembly = cachedAsm, Cached = true };
+                    _byKey[key] = stored;
+                    return new LoadedEval { Assembly = stored, Cached = true };
                 }
 
                 ct.ThrowIfCancellationRequested();
@@ -86,6 +86,41 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         // ---- internals ------------------------------------------------------
+
+        /// <summary>
+        /// Static fields of the snippet's own classes still hold what its last run
+        /// left in them. Such a snippet is loaded anew for every run. The types with
+        /// a '<' in their name are the compiler's, for lambdas and the like.
+        /// </summary>
+        internal static bool KeepsState(Assembly asm)
+        {
+            const BindingFlags all = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic |
+                                     BindingFlags.DeclaredOnly;
+            Type[] types;
+            try { types = asm.GetTypes(); }
+            catch (ReflectionTypeLoadException) { return false; } // stale: found out where it is run
+            for (int i = 0; i < types.Length; i++)
+            {
+                if (types[i].Name.IndexOf('<') >= 0) continue;
+                if (Array.Exists(types[i].GetFields(all), field => !field.IsLiteral)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Null when there is none, or when the file is damaged, as after a power cut: then it is compiled again.</summary>
+        private static Assembly LoadStored(string dllPath)
+        {
+            if (!File.Exists(dllPath)) return null;
+            try
+            {
+                return Assembly.Load(File.ReadAllBytes(dllPath));
+            }
+            catch (Exception)
+            {
+                TryDelete(dllPath);
+                return null;
+            }
+        }
 
         private Assembly CompileLocked(string code, string key, string dllPath, EvalEnv env, CancellationToken ct)
         {
@@ -180,6 +215,12 @@ namespace TunaSync.UnityMCP.Editor
             {
                 sb.Append("-r:\"").Append(refs[i]).Append("\"\n");
             }
+            // Under an alias: known to the compiler where an API needs them, but
+            // their types do not get in the way of others with the same name.
+            for (int i = 0; i < env.HiddenPaths.Length; i++)
+            {
+                sb.Append("-r:hidden").Append(i).Append("=\"").Append(env.HiddenPaths[i]).Append("\"\n");
+            }
             sb.Append('"').Append(srcPath).Append("\"\n");
             if (shimPath != null)
             {
@@ -204,30 +245,45 @@ namespace TunaSync.UnityMCP.Editor
             };
 
             List<string> lines = new List<string>(64);
-            object lineGate = new object();
 
             using (Process p = new Process())
             {
                 p.StartInfo = psi;
-                p.OutputDataReceived += (s, e) => { if (e.Data != null) { lock (lineGate) lines.Add(e.Data); } };
-                p.ErrorDataReceived += (s, e) => { if (e.Data != null) { lock (lineGate) lines.Add(e.Data); } };
                 p.Start();
-                p.BeginOutputReadLine();
-                p.BeginErrorReadLine();
+                Thread output = ReadLines(p.StandardOutput, lines);
+                Thread errors = ReadLines(p.StandardError, lines);
 
                 using (ct.Register(() => TryKill(p)))
                 {
                     if (!p.WaitForExit(CompileTimeoutMs)) TryKill(p);
-                    p.WaitForExit(); // parameterless: also drains the async output handlers
+                    output.Join();
+                    errors.Join();
+                    p.WaitForExit();
                 }
                 ct.ThrowIfCancellationRequested();
                 exitCode = p.ExitCode;
             }
+            return lines; // both readers have ended
+        }
 
-            lock (lineGate)
+        /// <summary>On a thread of its own: Process.BeginOutputReadLine needs the thread pool, which the rest of the editor can keep busy.</summary>
+        private static Thread ReadLines(StreamReader from, List<string> into)
+        {
+            Thread reader = new Thread(() =>
             {
-                return new List<string>(lines);
-            }
+                try
+                {
+                    string line;
+                    while ((line = from.ReadLine()) != null)
+                    {
+                        lock (into) into.Add(line);
+                    }
+                }
+                catch (Exception) { } // the process was killed
+            })
+            { IsBackground = true, Name = "UnityMCP-csc" };
+            reader.Start();
+            return reader;
         }
 
         private static void TryKill(Process p)

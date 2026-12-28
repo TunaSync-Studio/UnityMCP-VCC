@@ -37,8 +37,7 @@ namespace TunaSync.UnityMCP.Editor
             {
                 string path = FilePath;
                 if (!File.Exists(path)) return ConsentState.Unknown;
-                ConsentFile dto = JsonConvert.DeserializeObject<ConsentFile>(
-                    File.ReadAllText(path), Protocol.JsonSettings);
+                ConsentFile dto = Protocol.Deserialize<ConsentFile>(File.ReadAllText(path));
                 if (dto == null) return ConsentState.Unknown;
                 return dto.Enabled ? ConsentState.Enabled : ConsentState.Disabled;
             }

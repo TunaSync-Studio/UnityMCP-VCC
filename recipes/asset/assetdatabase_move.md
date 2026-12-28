@@ -2,48 +2,27 @@
 name: assetdatabase_move
 old_tool: assetdatabase_move
 request_type: assetDatabaseMove
-description: "AssetDatabase.MoveAsset (auto-updates references). Creates parent folder if missing."
+description: "Move or rename one asset or folder; everything that uses it keeps working. Missing folders are created."
 category: asset
 tags: [unity, asset, move]
 params:
-  - {name: fromPath, type: string, required: true, desc: ""}
-  - {name: toPath, type: string, required: true, desc: ""}
+  - {name: fromPath, type: string, required: true, desc: "e.g. Assets/Old/Skin.mat"}
+  - {name: toPath, type: string, required: true, desc: "New path with the file name, e.g. Assets/New/Skin.mat"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Text.RegularExpressions
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string fromPath = argd != null && argd.TryGetValue("fromPath", out var fp) && fp != null ? fp.ToString() : null;
-    string toPath = argd != null && argd.TryGetValue("toPath", out var tp) && tp != null ? tp.ToString() : null;
-    if (string.IsNullOrEmpty(fromPath) || string.IsNullOrEmpty(toPath)) { return new { success = false, error = "fromPath + toPath required" };  }
 
-    var dir = Path.GetDirectoryName(toPath);
-    if (!string.IsNullOrEmpty(dir) && !AssetDatabase.IsValidFolder(dir))
-    {
-        var parent = Path.GetDirectoryName(dir);
-        var folder = Path.GetFileName(dir);
-        if (!string.IsNullOrEmpty(parent) && !string.IsNullOrEmpty(folder))
-            AssetDatabase.CreateFolder(parent, folder);
-    }
-
-    var err = AssetDatabase.MoveAsset(fromPath, toPath);
-    if (!string.IsNullOrEmpty(err)) { return new { success = false, error = err };  }
-    AssetDatabase.SaveAssets();
-
-    return new
-    {
-        success = true,
-        fromPath,
-        toPath
-    };
-}
-catch (Exception e)
-{
-    return new { success = false, error = e.Message };
-}
+string fromPath = ((string)args["fromPath"])?.Replace('\\', '/'), toPath = ((string)args["toPath"])?.Replace('\\', '/');
+if (string.IsNullOrEmpty(fromPath) || AssetDatabase.LoadMainAssetAtPath(fromPath) == null) return new { success = false, error = "fromPath: no asset at '" + fromPath + "'" };
+if (string.IsNullOrEmpty(toPath) || !toPath.StartsWith("Assets/")) return new { success = false, error = "toPath required: a path in Assets/ with the new file name" };
+if (AssetDatabase.IsValidFolder(toPath) || File.Exists(toPath)) return new { success = false, error = toPath + " exists already; toPath is the new path of the asset itself, with its file name" };
+void Ensure(string f) { if (AssetDatabase.IsValidFolder(f)) return; string up = Path.GetDirectoryName(f).Replace('\\', '/'); Ensure(up); AssetDatabase.CreateFolder(up, Path.GetFileName(f)); }
+Ensure(Path.GetDirectoryName(toPath).Replace('\\', '/'));
+var problem = AssetDatabase.MoveAsset(fromPath, toPath);
+if (!string.IsNullOrEmpty(problem)) return new { success = false, error = problem };
+AssetDatabase.SaveAssets();
+return new { success = true, fromPath, toPath };
 ```

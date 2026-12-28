@@ -75,8 +75,8 @@ const tools = await rpc("tools/list", {});
 const names = (tools.result?.tools || []).map((t) => t.name).sort();
 check("mcp.tools-19", names.length === 19, names.length + ": " + names.join(","));
 
-// health (composes discovery + sys.status)
-const h = await callTool("unity_health_check", { verbose: false });
+// health (composes discovery + sys.status). smoke-p2 ends with a script change, so wait for the reload.
+const h = await callTool("unity_health_check", { verbose: false, wait: "compile_idle", timeout_s: 90 });
 check("tool.health", !h.isError && h.content.includes("ok"), h.content.slice(0, 120));
 
 // eval C#10 through the full chain

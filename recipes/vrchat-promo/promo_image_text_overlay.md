@@ -2,9 +2,9 @@
 name: promo_image_text_overlay
 old_tool: promo_image_text_overlay
 request_type: promoImageTextOverlay
-description: "GPT Image 2 text overlay (kanji warning)"
+description: "How to put a title on a picture without broken characters."
 category: vrchat-promo
-tags: [unity, doc-stub]
+tags: [promo, picture, text, title, note]
 params: []
 kind: doc
 sync: sync
@@ -12,5 +12,6 @@ requires: []
 qa: clean
 ---
 ```text
-Use an image-edit capable MCP (e.g. openai-image edit_image) with a prompt like 'add Japanese title text in bottom-left'. Image models often mangle kanji - prefer kana/short text, or composite pre-rendered text instead.
+Write the text with an image program, or in Unity: tmp_text_batch_set {action:"create"} puts one in front of the camera.
+Image models can draw wrong characters, above all kanji: when one is used, check every character.
 ```

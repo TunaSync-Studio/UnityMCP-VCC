@@ -3,11 +3,13 @@
 // id is counted and logged but never delivered.
 
 import type { ErrorObj, ProgressPayload, ResPayload } from "../protocol.js";
-import { UnityMcpError, makeError } from "../errors.js";
+import { REQUEST_TIMED_OUT, UnityMcpError, makeError } from "../errors.js";
 
 export const DEFAULT_SWEEP_MS = 250;
 export const TOMBSTONE_TTL_MS = 60_000;
 const ACK_TTL_MS = 10_000;
+/** A sweep that comes this much too late shows that the process stood still. */
+const STANDSTILL_MS = 500;
 
 interface PendingEntry {
   resolve: (value: unknown) => void;
@@ -43,12 +45,17 @@ export class PendingMap {
   private readonly expectedAcks = new Map<string, number>();
   private readonly sweepTimer: NodeJS.Timeout;
   private readonly tombstoneTtlMs: number;
+  private readonly sweepMs: number;
+  private sweptAt = Date.now();
+  /** The last sweep came too late, see sweep(). Not twice in a row: a busy PC is late every time. */
+  private stoodStill = false;
   private disposed = false;
   readonly stats: PendingStats = { lateDrops: 0, unmatched: 0, timeouts: 0 };
 
   constructor(private readonly opts: PendingMapOptions = {}) {
     this.tombstoneTtlMs = opts.tombstoneTtlMs ?? TOMBSTONE_TTL_MS;
-    this.sweepTimer = setInterval(() => this.sweep(), opts.sweepMs ?? DEFAULT_SWEEP_MS);
+    this.sweepMs = opts.sweepMs ?? DEFAULT_SWEEP_MS;
+    this.sweepTimer = setInterval(() => this.sweep(), this.sweepMs);
     this.sweepTimer.unref?.();
   }
 
@@ -164,12 +171,16 @@ export class PendingMap {
 
   private sweep(): void {
     const now = Date.now();
+    // This process stood still (the PC slept, for example): what Unity answered in the
+    // meantime is not read yet, so nothing counts as late before the next sweep.
+    this.stoodStill = !this.stoodStill && now - this.sweptAt > this.sweepMs + STANDSTILL_MS;
+    this.sweptAt = now;
     for (const [id, entry] of this.entries) {
-      if (now >= entry.deadlineAt) {
+      if (now >= entry.deadlineAt && !this.stoodStill) {
         this.entries.delete(id);
         this.tombstone(id);
         this.stats.timeouts += 1;
-        entry.reject(makeError("TIMEOUT", "request timed out"));
+        entry.reject(makeError("TIMEOUT", REQUEST_TIMED_OUT));
         this.opts.onTimeout?.(id);
       }
     }

@@ -2,7 +2,7 @@
 name: dotween_inspect_active
 old_tool: dotween_inspect_active
 request_type: doTweenInspectActive
-description: "Detect DOTween package + DOTween.TotalActiveTweens count."
+description: "Read the version of DOTween in the project and, in play mode, how many tweens are running. VRChat projects have it for the SDK's own windows; worlds and avatars cannot use it in VRChat."
 category: animation-dotween
 tags: [unity, dotween]
 params: []
@@ -12,21 +12,7 @@ requires: []
 qa: review
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from MeshOpsExtHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try
-{
-    var doTweenType = FindType("DG.Tweening.DOTween");
-    bool installed = doTweenType != null;
-    int totalActive = 0;
-    if (installed)
-    {
-        var totalProp = doTweenType.GetProperty("TotalActiveTweens", BindingFlags.Public | BindingFlags.Static);
-        if (totalProp != null) totalActive = (int)(totalProp.GetValue(null) ?? 0);
-    }
-    return new { success = true, doTweenInstalled = installed, totalActiveTweens = totalActive };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+var type = T("DG.Tweening.DOTween"); if (type == null) return new { success = false, error = "DOTween is not in this project" };
+return new { success = true, version = type.GetField("Version")?.GetValue(null), playMode = EditorApplication.isPlaying, playingTweens = EditorApplication.isPlaying ? type.GetMethod("TotalPlayingTweens")?.Invoke(null, null) : null, inWorlds = T("VRC.SDK3.Components.VRCObjectSync") != null ? "use VRCTween of the VRChat SDK 3.10.4 or newer" : null };
 ```

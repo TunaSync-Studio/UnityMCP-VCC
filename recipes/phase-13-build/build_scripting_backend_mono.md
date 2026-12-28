@@ -2,9 +2,9 @@
 name: build_scripting_backend_mono
 old_tool: build_scripting_backend_mono
 request_type: buildScriptingBackendMono
-description: "Phase 13 / build / BuildScriptingBackendMono"
+description: "Set the scripting backend of desktop builds to Mono."
 category: phase-13-build
-tags: [unity, phase13]
+tags: [build, scripting-backend, mono]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,6 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
+// requires-using: UnityEditor.Animations
 try { PlayerSettings.SetScriptingBackend(UnityEditor.Build.NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x); return new { success = true, backend = "Mono" }; } catch (Exception e) { return new { success = false, error = e.Message }; }
 ```

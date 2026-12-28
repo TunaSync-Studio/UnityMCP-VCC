@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using NUnit.Framework;
 
 namespace TunaSync.UnityMCP.Editor.Tests
@@ -80,6 +82,51 @@ namespace TunaSync.UnityMCP.Editor.Tests
                 {
                 }
             }
+        }
+
+        [Test]
+        public void ATextThatIsTooLongForOneDialogComesInParts()
+        {
+            Assert.AreEqual(new[] { "a\n\nb" }, McpUiModel.DialogParts(int.MaxValue, "a", "b"));
+            Assert.AreEqual(new[] { "One. Two.", "Three. Four", "b" },
+                McpUiModel.DialogParts(12, "One. Two. Three. Four", "b"));
+            Assert.AreEqual(new[] { "あい。", "うえ。" }, McpUiModel.DialogParts(12, "あい。うえ。"));
+            Assert.AreEqual(new[] { "aaaaaaaaaaaa", "aaaa" }, McpUiModel.DialogParts(12, new string('a', 16)));
+        }
+
+        [Test]
+        public void UnitySixShowsTheWholeQuestionOfTheChat()
+        {
+            const int limit = 480;
+            McpLang saved = McpLoc.Preference;
+            try
+            {
+                foreach (McpLang lang in new[] { McpLang.English, McpLang.Japanese })
+                {
+                    McpLoc.Preference = lang;
+                    string question = McpLoc.Tr("dialog.chatOn");
+                    // As long as VRChat's own text.
+                    string certify = string.Format(McpLoc.Tr("dialog.chatAgreement"), new string('x', 170));
+                    List<string> parts = McpUiModel.DialogParts(limit, question, certify);
+                    Assert.AreEqual(3, parts.Count, lang.ToString());
+                    foreach (string part in parts)
+                        Assert.LessOrEqual(Encoding.UTF8.GetByteCount(part), limit, part);
+                    Assert.AreEqual(certify, parts[2], "what is agreed to, next to the button that agrees");
+                    Assert.AreEqual(Letters(question), Letters(parts[0] + parts[1]));
+                    // The first question of all has to fit into one dialog.
+                    Assert.LessOrEqual(Encoding.UTF8.GetByteCount(McpLoc.Tr("dialog.consent")), limit);
+                    Assert.AreNotEqual("btn.next", McpLoc.Tr("btn.next"));
+                }
+            }
+            finally
+            {
+                McpLoc.Preference = saved;
+            }
+        }
+
+        private static string Letters(string text)
+        {
+            return text.Replace("\n", "").Replace(" ", "");
         }
 
         [Test]

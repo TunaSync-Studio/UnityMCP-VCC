@@ -1,3 +1,4 @@
+#if MCP_VRCSDK3_AVATARS || MCP_VRCSDK3_WORLDS
 using NUnit.Framework;
 
 namespace TunaSync.UnityMCP.Editor.Tests
@@ -46,3 +47,4 @@ namespace TunaSync.UnityMCP.Editor.Tests
         }
     }
 }
+#endif

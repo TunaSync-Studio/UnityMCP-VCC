@@ -2,62 +2,37 @@
 name: vrc_blendshape_match
 old_tool: vrc_blendshape_match
 request_type: vrcBlendshapeMatch
-description: "Copy blendshape weights by name from source SkinnedMeshRenderer to target. Reports missing-on-target blendshapes (chimera transplant)."
+description: "Copy the blend shape weights of one mesh to another by name, for example from the old face to the new one. Lists the shapes that the target does not have. Undo brings the old weights back."
 category: vrchat-avatar
 tags: [vrchat, blendshape, chimera]
 params:
-  - {name: sourceName, type: string, required: true, desc: ""}
-  - {name: targetName, type: string, required: true, desc: ""}
+  - {name: sourceName, type: string, required: true, desc: "Active object to copy from; give a path like AvatarA/Body when both have the same name"}
+  - {name: targetName, type: string, required: true, desc: "Active object to copy to, like AvatarB/Body"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.Reflection
-try
+GameObject Named(string n)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string sourceName = argd != null && argd.TryGetValue("sourceName", out var sn) ? sn?.ToString() : null;
-    string targetName = argd != null && argd.TryGetValue("targetName", out var tn) ? tn?.ToString() : null;
-    if (string.IsNullOrEmpty(sourceName) || string.IsNullOrEmpty(targetName)) { return new { success = false, error = "sourceName + targetName required" };  }
-
-    var src = GameObject.Find(sourceName)?.GetComponent<SkinnedMeshRenderer>();
-    var tgt = GameObject.Find(targetName)?.GetComponent<SkinnedMeshRenderer>();
-    if (src == null || tgt == null) { return new { success = false, error = "source or target SkinnedMeshRenderer not found" };  }
-
-    var srcMesh = src.sharedMesh;
-    var tgtMesh = tgt.sharedMesh;
-    if (srcMesh == null || tgtMesh == null) { return new { success = false, error = "shared mesh missing" };  }
-
-    int matched = 0;
-    var report = new List<Dictionary<string, object>>();
-    for (int i = 0; i < srcMesh.blendShapeCount; i++)
-    {
-        var name = srcMesh.GetBlendShapeName(i);
-        int tgtIdx = tgtMesh.GetBlendShapeIndex(name);
-        if (tgtIdx >= 0)
-        {
-            var weight = src.GetBlendShapeWeight(i);
-            tgt.SetBlendShapeWeight(tgtIdx, weight);
-            matched++;
-        }
-        else
-        {
-            report.Add(new Dictionary<string, object> { ["name"] = name, ["status"] = "missing-on-target" });
-        }
-    }
-
-    return new
-    {
-        success = true,
-        source = src.name,
-        target = tgt.name,
-        sourceCount = srcMesh.blendShapeCount,
-        targetCount = tgtMesh.blendShapeCount,
-        matchedCount = matched,
-        missingOnTarget = report.Take(50).ToList()
-    };
+    if (string.IsNullOrEmpty(n)) return null;
+    var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
+    if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
+    if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
+    return same[0].t.gameObject;
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+string sourceName = (string)args["sourceName"], targetName = (string)args["targetName"];
+SkinnedMeshRenderer Find(string n) { var g = Named(n); var s = g != null ? g.GetComponent<SkinnedMeshRenderer>() : null; if (s == null || s.sharedMesh == null) throw new ArgumentException("no active object with a skinned mesh named '" + n + "'"); return s; }
+var source = Find(sourceName); var to = Find(targetName);
+if (source == to) return new { success = false, error = "both names lead to the same object, " + source.name + ": give paths like AvatarA/Body and AvatarB/Body" };
+Undo.RecordObject(to, "MCP blend shape weights");
+int matched = 0, changed = 0; var missing = new List<string>();
+for (int i = 0; i < source.sharedMesh.blendShapeCount; i++)
+{
+    string name = source.sharedMesh.GetBlendShapeName(i); int k = to.sharedMesh.GetBlendShapeIndex(name); float weight = source.GetBlendShapeWeight(i);
+    if (k < 0) { missing.Add(name); continue; }
+    matched++; if (to.GetBlendShapeWeight(k) != weight) { to.SetBlendShapeWeight(k, weight); changed++; }
+}
+return new { success = matched > 0, error = matched > 0 ? null : "the two meshes have no blend shape name in common", source = source.name, target = to.name, matched, changed, missingCount = missing.Count, missingOnTarget = missing.Take(100).ToArray() };
 ```

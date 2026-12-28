@@ -2,135 +2,39 @@
 name: lilycal_costume_audit
 old_tool: lilycal_costume_audit
 request_type: lilycalCostumeAudit
-description: "Audit lilycalInventory CostumeChanger components on an avatar: detect decorative GameObjects registered in some costumes but missing from others (causes residual props after costume swap). Returns per-costume missing[] list."
+description: "Read the costumes of the lilycalInventory Costume Changers on an avatar: what each costume shows and hides, objects that are missing, and objects that some costumes switch on and others off while the rest says nothing, where the result is easy to misjudge."
 category: vrchat-avatar
 tags: [vrchat, lilycal, costume, audit, ma, vrcsdk]
 params:
-  - {name: avatarName, type: string, required: false, desc: "Avatar root GameObject name (defaults to Selection)"}
+  - {name: avatarName, type: string, required: false, desc: "Name or path of an active object: an avatar, or only an outfit; empty = the selected object"}
 kind: recipe
 sync: sync
 requires: [vrcsdk]
 qa: review
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from AvatarMAHandler.cs) ---
-string GetFullPath(Transform t) {
-            if (t == null) return "";
-            var stack = new Stack<string>();
-            while (t != null) { stack.Push(t.name); t = t.parent; }
-            return string.Join("/", stack);
-        }
-// --- end shims ---
-try
+GameObject Resolve(string n)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string avatarName = argd != null && argd.TryGetValue("avatarName", out var an) && an != null ? an.ToString() : null;
-
-    GameObject root = null;
-    if (!string.IsNullOrEmpty(avatarName)) root = GameObject.Find(avatarName);
-    if (root == null && Selection.activeGameObject != null) root = Selection.activeGameObject;
-    if (root == null)
-    {
-        return new { success = false, error = "avatarName arg or Selection required" };
-
-    }
-
-    Type costumeChangerType = AppDomain.CurrentDomain.GetAssemblies()
-        .SelectMany(a => { try { return a.GetTypes(); } catch { return new Type[0]; } })
-        .FirstOrDefault(t => t.Name == "CostumeChanger" && t.Namespace != null && t.Namespace.StartsWith("jp.lilxyzw.lilycalInventory"));
-
-    if (costumeChangerType == null)
-    {
-        return new { success = false, error = "lilycalInventory.CostumeChanger type not found" };
-
-    }
-
-    var components = root.GetComponentsInChildren(costumeChangerType, true);
-    var report = new List<Dictionary<string, object>>();
-
-    foreach (var comp in components)
-    {
-        var costumesField = costumeChangerType.GetField("costumes");
-        if (costumesField == null) continue;
-        var costumes = costumesField.GetValue(comp) as Array;
-        if (costumes == null) continue;
-
-        // 全 costumes に登場する Object を collection
-        var allObjs = new HashSet<UnityEngine.Object>();
-        foreach (var c in costumes)
-        {
-            var paramsField = c.GetType().GetField("parametersPerMenu");
-            if (paramsField == null) continue;
-            var ppm = paramsField.GetValue(c);
-            if (ppm == null) continue;
-            var objsField = ppm.GetType().GetField("objects");
-            if (objsField == null) continue;
-            var objs = objsField.GetValue(ppm) as Array;
-            if (objs == null) continue;
-            foreach (var entry in objs)
-            {
-                var goField = entry.GetType().GetField("obj");
-                if (goField == null) continue;
-                var go = goField.GetValue(entry) as UnityEngine.Object;
-                if (go != null) allObjs.Add(go);
-            }
-        }
-
-        // 各 costume で漏れている GO を検出
-        var costumeReports = new List<Dictionary<string, object>>();
-        foreach (var c in costumes)
-        {
-            var nameField = c.GetType().GetField("menuName");
-            var costumeName = nameField?.GetValue(c)?.ToString() ?? "(unnamed)";
-
-            var paramsField = c.GetType().GetField("parametersPerMenu");
-            var ppm = paramsField?.GetValue(c);
-            var objsField = ppm?.GetType().GetField("objects");
-            var objs = objsField?.GetValue(ppm) as Array;
-            var present = new HashSet<UnityEngine.Object>();
-            if (objs != null)
-            {
-                foreach (var entry in objs)
-                {
-                    var goField = entry.GetType().GetField("obj");
-                    var go = goField?.GetValue(entry) as UnityEngine.Object;
-                    if (go != null) present.Add(go);
-                }
-            }
-            var missing = allObjs.Where(o => !present.Contains(o)).Select(o => o.name).ToList();
-            costumeReports.Add(new Dictionary<string, object>
-            {
-                ["costumeName"] = costumeName,
-                ["registeredCount"] = present.Count,
-                ["missingCount"] = missing.Count,
-                ["missing"] = missing
-            });
-        }
-
-        var compTransform = (comp as Component)?.transform;
-        report.Add(new Dictionary<string, object>
-        {
-            ["componentPath"] = compTransform != null ? GetFullPath(compTransform) : "(unknown)",
-            ["costumeCount"] = costumes.Length,
-            ["totalUniqueObjects"] = allObjs.Count,
-            ["costumes"] = costumeReports
-        });
-    }
-
-    int totalMissing = report.Sum(r => ((List<Dictionary<string, object>>)r["costumes"]).Sum(c => (int)c["missingCount"]));
-
-    return new
-    {
-        success = true,
-        avatarName = root.name,
-        componentCount = components.Length,
-        totalMissing,
-        report
-    };
+    if (string.IsNullOrEmpty(n)) return Selection.activeGameObject;
+    var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
+    if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
+    if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
+    return same[0].t.gameObject;
 }
-catch (Exception e)
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+var avatar = Resolve((string)args["avatarName"]);
+if (avatar == null) return new { success = false, error = "avatarName required, or select an object" };
+var type = T("jp.lilxyzw.lilycalinventory.runtime.CostumeChanger");
+if (type == null) return new { success = false, error = "lilycalInventory is not in this project" };
+object Get(object o, string n) { for (var t = o?.GetType(); t != null; t = t.BaseType) { var f = t.GetField(n, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly); if (f != null) return f.GetValue(o); } return null; }
+var changers = avatar.GetComponentsInChildren(type, true); if (changers.Length > 0 && !(Get(changers[0], "costumes") is Array)) return new { success = false, error = "this version of lilycalInventory keeps its costumes in another way" };
+var report = changers.Select(c =>
 {
-    return new { success = false, error = e.Message, stackTrace = e.StackTrace };
-}
+    var costumes = ((Array)Get(c, "costumes")).Cast<object>().Select(x => (name: Get(x, "menuName") as string, items: (Get(Get(x, "parametersPerMenu"), "objects") as Array ?? new object[0]).Cast<object>().Select(o => (obj: Get(o, "obj") as GameObject, on: (bool)Get(o, "value"))).ToList())).ToList();
+    var all = costumes.SelectMany((x, i) => x.items.Where(o => o.obj != null).Select(o => (i, o.obj, o.on))).ToList();
+    return new { path = At(c.transform), costumes = costumes.Select(x => new { x.name, shows = x.items.Where(o => o.obj != null && o.on).Select(o => o.obj.name).ToArray(), hides = x.items.Where(o => o.obj != null && !o.on).Select(o => o.obj.name).ToArray(), missingObjects = x.items.Count(o => o.obj == null) }).ToArray(),
+        unclear = all.GroupBy(o => o.obj).Where(g => g.Any(o => o.on) && g.Any(o => !o.on) && g.Select(o => o.i).Distinct().Count() < costumes.Count).Select(g => new { obj = At(g.Key.transform), notListedIn = costumes.Where((x, i) => !g.Any(o => o.i == i)).Select(x => x.name).ToArray() }).ToArray() };
+}).ToArray();
+return new { success = true, avatar = avatar.name, costumeChangers = report.Length, problems = report.Sum(x => x.unclear.Length + x.costumes.Sum(y => y.missingObjects)), report, note = "An object that a costume does not list gets the opposite of the value it has in the others: clothes listed only in their own costume are off in the rest." };
 ```

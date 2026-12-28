@@ -72,6 +72,16 @@ namespace TunaSync.UnityMCP.Editor
                 // before a real upload. The server submits real uploads only to
                 // plugins that advertise this, and no longer consumes the arm.
                 "vrcUploadArmClaim",
+                // vrc.upload knows aiUsage/aiUsageDetails (WorldAiUsage.cs). An
+                // older plugin would drop the user's choice without a word.
+                "vrcWorldAiUsage",
+                // vrc.upload asks which of several avatars is meant and calls an
+                // upload done only after reading the record back from VRChat. The
+                // server submits real uploads only to plugins that do.
+                "vrcUploadVerified",
+                // Parameters that an older plugin ignores without a word: eval.run args,
+                // camera.capture position/lookAt/fov, scene.query bounds.
+                "evalArgs", "capturePosition", "sceneBounds",
             };
 #if MCP_NDMF
             features.Add("ndmf");

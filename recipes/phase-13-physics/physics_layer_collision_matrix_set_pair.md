@@ -2,22 +2,25 @@
 name: physics_layer_collision_matrix_set_pair
 old_tool: physics_layer_collision_matrix_set_pair
 request_type: physicsLayerCollisionMatrixSetPair
-description: "Phase 13 / physics / PhysicsLayerCollisionMatrixSetPair"
+description: "Turn collisions between two layers off or on in the project's collision matrix. VRChat worlds need the SDK's own matrix for layers 0 to 21; the answer warns when it no longer fits."
 category: phase-13-physics
-tags: [unity, phase13]
-params: []
+tags: [physics, project-settings, layer, collision-matrix]
+params:
+  - {name: layerA, type: any, required: true, desc: "Layer number 0 to 31, or its name"}
+  - {name: layerB, type: any, required: true, desc: "Layer number 0 to 31, or its name"}
+  - {name: ignore, type: boolean, required: true, desc: "true = no collisions, false = collide"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-bool GetB(Dictionary<string, object> a, string k, bool def = false) { var s = GetS(a, k); if (s != null && bool.TryParse(s, out var b)) return b; return def; }
-int GetI(Dictionary<string, object> a, string k, int def = 0) { var s = GetS(a, k); if (s != null && int.TryParse(s, out var i)) return i; return def; }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-// --- end shims ---
-try { var a = Args(); int la = GetI(a, "layerA"); int lb = GetI(a, "layerB"); bool ignore = GetB(a, "ignore"); Physics.IgnoreLayerCollision(la, lb, ignore); return new { success = true, layerA = la, layerB = lb, ignore }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+
+int Layer(string k) { var s = (string)args[k]; int n = string.IsNullOrEmpty(s) ? -1 : int.TryParse(s, out var i) ? i : LayerMask.NameToLayer(s); return n >= 0 && n < 32 ? n : throw new ArgumentException(k + ": a layer number from 0 to 31 or the name of a layer, not '" + s + "'"); }
+int a = Layer("layerA"), b = Layer("layerB");
+if (args["ignore"] == null) return new { success = false, error = "ignore required: true = no collisions, false = collide", ignoredNow = Physics.GetIgnoreLayerCollision(a, b) };
+bool before = Physics.GetIgnoreLayerCollision(a, b); Physics.IgnoreLayerCollision(a, b, (bool)args["ignore"]);
+var check = AppDomain.CurrentDomain.GetAssemblies().Select(x => x.GetType("UpdateLayers")).FirstOrDefault(t => t != null)?.GetMethod("IsCollisionLayerMatrixSetup", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+bool broken = check != null && !(bool)check.Invoke(null, null);
+return new { success = true, layerA = (a + " " + LayerMask.LayerToName(a)).Trim(), layerB = (b + " " + LayerMask.LayerToName(b)).Trim(), ignore = Physics.GetIgnoreLayerCollision(a, b), before, warning = broken ? "the VRChat SDK refuses to build a world with this matrix; its Setup Collision Matrix button puts VRChat's own back" : null };
 ```

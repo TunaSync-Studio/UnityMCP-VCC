@@ -2,7 +2,7 @@
 name: shader_graph_inspect
 old_tool: shader_graph_inspect
 request_type: shaderGraphInspect
-description: "List all .shadergraph and .shadersubgraph assets in project (path + size)."
+description: "List all .shadergraph and .shadersubgraph files of the project and its packages with their size, up to 500."
 category: shader-vfx
 tags: [unity, shadergraph]
 params: []
@@ -12,19 +12,8 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try
-{
-    var guids = AssetDatabase.FindAssets("t:Shader");
-    var sgList = new List<Dictionary<string, object>>();
-    foreach (var g in guids.Take(200))
-    {
-        var path = AssetDatabase.GUIDToAssetPath(g);
-        if (!path.EndsWith(".shadergraph") && !path.EndsWith(".shadersubgraph")) continue;
-        var size = new FileInfo(path).Length;
-        sgList.Add(new Dictionary<string, object> { ["path"] = path, ["isSubGraph"] = path.EndsWith(".shadersubgraph"), ["sizeBytes"] = size });
-    }
-    return new { success = true, count = sgList.Count, list = sgList };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+
+var all = AssetDatabase.GetAllAssetPaths().Where(p => p.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".shadersubgraph", StringComparison.OrdinalIgnoreCase)).OrderBy(p => p).ToList();
+long KB(string p) { var f = FileUtil.GetPhysicalPath(p); return File.Exists(f) ? new FileInfo(f).Length / 1024 : 0; }
+return new { success = true, count = all.Count, truncated = all.Count > 500, graphs = all.Take(500).Select(p => new { path = p, subGraph = p.EndsWith("subgraph", StringComparison.OrdinalIgnoreCase), sizeKB = KB(p) }).ToArray() };
 ```

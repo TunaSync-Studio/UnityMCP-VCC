@@ -3,9 +3,8 @@
 // versionDefines. All SDK access is reflection/name-based (legacy-proven
 // pattern from UnityMCPPlugin VRCUploadHandler/VRCAuditHandler): the VRC SDK
 // ships precompiled dlls that this asmdef deliberately does not reference.
-// dryRun is fully implemented; the real upload drives the modern builder API
-// (VRCSdkControlPanel.TryGetBuilder<IVRCSdk*BuilderApi>().BuildAndUpload)
-// best-effort and needs live TB-3 verification.
+// A real upload drives the SDK's public builder API
+// (VRCSdkControlPanel.TryGetBuilder<IVRCSdk*BuilderApi>().BuildAndUpload).
 #if MCP_VRCSDK3_AVATARS || MCP_VRCSDK3_WORLDS
 using System;
 using System.Collections;
@@ -13,10 +12,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.UIElements;
 
 namespace TunaSync.UnityMCP.Editor
 {
@@ -34,39 +36,21 @@ namespace TunaSync.UnityMCP.Editor
         // ---- vrc.avatarAudit ------------------------------------------------
 
         private static readonly string[] AllChecks =
-            { "performance", "physbones", "expressions", "eyelook", "visemes", "quest" };
+            { "performance", "physbones", "expressions", "viewpoint", "eyelook", "visemes", "quest" };
 
         private static Task<object> AvatarAudit(JObject p, RequestContext ctx)
         {
-            string avatarPath = ReadString(p, "avatar");
-            // F-13: a baked avatar is a PREFAB ASSET, and the textureMegabytes
-            // note tells people to audit it - so an asset path has to resolve
-            // here too. ResolveSceneOrPrefab instantiates a throwaway copy and
-            // the using-block destroys it, leaving the scene untouched.
-            using (HandlerUtil.ResolvedObject resolved = ResolveAvatar(avatarPath))
+            Component descriptor;
+            using (HandlerUtil.ResolvedObject resolved = ResolveAvatar(p, "vrc.avatarAudit", out descriptor))
             {
-            GameObject avatar = resolved.Instance;
-            if (avatar == null)
-            {
-                throw new McpHandlerException(ErrorCodes.InvalidParams,
-                    "vrc.avatarAudit: no avatar found (no VRCAvatarDescriptor in loaded scenes" +
-                    (avatarPath != null
-                        ? ", and no scene object or prefab asset at '" + avatarPath + "'"
-                        : "") + ")");
-            }
-            Component descriptor = FirstComponentByName(avatar, "VRCAvatarDescriptor");
-            if (descriptor == null)
-            {
-                throw new McpHandlerException(ErrorCodes.InvalidParams,
-                    "vrc.avatarAudit: '" + avatar.name + "' has no VRCAvatarDescriptor");
-            }
+            GameObject avatar = descriptor.gameObject;
 
             string[] checks = ReadStringArray(p, "checks");
             if (checks == null || checks.Length == 0) checks = AllChecks;
 
-            JObject result = new JObject();
-            result["avatar"] = HandlerUtil.GetHierarchyPath(avatar.transform);
-            if (resolved.Temporary) result["avatarAssetPath"] = resolved.AssetPath;
+            JObject result = DescribeAvatar(resolved, descriptor);
+            // Measured once, on the first check that needs it.
+            Lazy<object> stats = new Lazy<object>(() => CalculatePerformanceStats(avatar, false));
             JObject byCheck = new JObject();
             result["checks"] = byCheck;
 
@@ -78,9 +62,10 @@ namespace TunaSync.UnityMCP.Editor
                 {
                     switch (check)
                     {
-                        case "performance": byCheck[check] = CheckPerformance(avatar, descriptor); break;
-                        case "physbones": byCheck[check] = CheckPhysBones(avatar); break;
+                        case "performance": byCheck[check] = CheckPerformance(avatar, descriptor, stats.Value); break;
+                        case "physbones": byCheck[check] = CheckPhysBones(avatar, stats.Value); break;
                         case "expressions": byCheck[check] = CheckExpressions(descriptor); break;
+                        case "viewpoint": byCheck[check] = CheckViewpoint(descriptor); break;
                         case "eyelook": byCheck[check] = CheckEyeLook(descriptor); break;
                         case "visemes": byCheck[check] = CheckVisemes(descriptor); break;
                         case "quest": byCheck[check] = CheckQuest(avatar); break;
@@ -98,10 +83,9 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static JToken CheckPerformance(GameObject avatar, Component descriptor)
+        private static JToken CheckPerformance(GameObject avatar, Component descriptor, object stats)
         {
             JObject o = new JObject();
-            object stats = CalculatePerformanceStats(avatar, false);
             if (stats == null)
             {
                 o["error"] = "AvatarPerformance.CalculatePerformanceStats not available";
@@ -111,10 +95,13 @@ namespace TunaSync.UnityMCP.Editor
             JObject statsObj = new JObject();
             foreach (KeyValuePair<string, object> kv in fields)
             {
-                statsObj[kv.Key] = JToken.FromObject(kv.Value);
+                statsObj[kv.Key] = JToken.FromObject(kv.Value, Protocol.Json);
             }
+            JObject physBone = PhysBoneStats(stats);
+            if (physBone != null) statsObj["physBone"] = physBone;
             o["stats"] = statsObj;
-            o["overall"] = OverallRating(stats);
+            o["overall"] = Rating(stats, "Overall");
+            o["belowExcellent"] = BelowExcellent(stats, false);
             AddAnimTextureSupplement(avatar, descriptor, o);
             return o;
         }
@@ -188,7 +175,7 @@ namespace TunaSync.UnityMCP.Editor
                 {
                     if (t == null || rendererTex.Contains(t)) continue;
                     extraCount++;
-                    extraMb += UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(t) / (1024.0 * 1024.0);
+                    extraMb += Megabytes(t);
                 }
                 o["textureMegabytesAnimOnly"] = Math.Round(extraMb, 2);
                 o["textureMegabytesAnimOnlyCount"] = extraCount;
@@ -196,7 +183,7 @@ namespace TunaSync.UnityMCP.Editor
                     "stats.textureMegabytes counts renderer-reachable textures only (treat as a " +
                     "lower bound); textureMegabytesAnimOnly adds textures reached exclusively " +
                     "through animation object-reference curves (e.g. Modular Avatar material " +
-                    "swaps), runtime-size estimate. NOTE: on an UNBAKED avatar this is always 0 " +
+                    "swaps). NOTE: on an UNBAKED avatar this is always 0 " +
                     "- Modular Avatar material swaps become animation curves only during the " +
                     "NDMF build. Run ndmf_bake_run and audit the baked result for the true " +
                     "figure: pass its outputPrefabPath straight back as 'avatar' (a prefab asset " +
@@ -206,6 +193,20 @@ namespace TunaSync.UnityMCP.Editor
             {
                 o["textureMegabytesNote"] = "anim-texture supplement failed: " + ex.Message;
             }
+        }
+
+        /// <summary>
+        /// On the graphics card, by size and format, which is what the SDK counts too. The
+        /// profiler's figure has the copy in it that only the editor keeps.
+        /// </summary>
+        internal static double Megabytes(Texture t)
+        {
+            Texture3D volume = t as Texture3D;
+            Texture2DArray array = t as Texture2DArray;
+            CubemapArray cubes = t as CubemapArray;
+            int images = t is Cubemap ? 6 : array != null ? array.depth : cubes != null ? cubes.cubemapCount * 6 : 1;
+            return (double)GraphicsFormatUtility.ComputeMipChainSize(t.width, t.height, volume != null ? volume.depth : 1,
+                t.graphicsFormat, t.mipmapCount) * images / (1024 * 1024);
         }
 
         private static void AddMaterialTextures(Material mat, HashSet<Texture> into)
@@ -226,27 +227,123 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static string OverallRating(object stats)
+        private static MethodInfo RatingMethod(object stats)
+        {
+            MethodInfo[] methods = stats.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                if (methods[i].Name != "GetPerformanceRatingForCategory") continue;
+                ParameterInfo[] prms = methods[i].GetParameters();
+                if (prms.Length == 1 && prms[0].ParameterType.IsEnum) return methods[i];
+            }
+            return null;
+        }
+
+        private static string Rating(object stats, string category)
         {
             try
             {
-                MethodInfo[] methods = stats.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public);
-                for (int i = 0; i < methods.Length; i++)
-                {
-                    if (methods[i].Name != "GetPerformanceRatingForCategory") continue;
-                    ParameterInfo[] prms = methods[i].GetParameters();
-                    if (prms.Length != 1 || !prms[0].ParameterType.IsEnum) continue;
-                    object overall = Enum.Parse(prms[0].ParameterType, "Overall");
-                    object rating = methods[i].Invoke(stats, new[] { overall });
-                    return rating != null ? rating.ToString() : null;
-                }
+                MethodInfo method = RatingMethod(stats);
+                if (method == null) return null;
+                object value = Enum.Parse(method.GetParameters()[0].ParameterType, category);
+                object rating = method.Invoke(stats, new[] { value });
+                return rating != null ? rating.ToString() : null;
             }
             catch { }
             return null;
         }
 
-        private static JToken CheckPhysBones(GameObject avatar)
+        private static readonly string[] Ranks = { "Excellent", "Good", "Medium", "Poor" };
+
+        /// <summary>
+        /// Which categories pull the rank down, as {category: {rank, value, limits}}:
+        /// `limits` has the most that each better rank allows.
+        /// </summary>
+        private static JObject BelowExcellent(object stats, bool mobile)
         {
+            JObject o = new JObject();
+            MethodInfo method = RatingMethod(stats);
+            if (method == null) return o;
+            foreach (string category in Enum.GetNames(method.GetParameters()[0].ParameterType))
+            {
+                if (category == "Overall") continue;
+                // "None": not measured (the sizes exist only after a build) or not a category.
+                string rank = Rating(stats, category);
+                if (rank == null || rank == "Excellent" || rank == "None") continue;
+                JObject limits = new JObject();
+                for (int i = 0; i < Ranks.Length && Ranks[i] != rank; i++)
+                {
+                    JToken most = CategoryValue(LimitsOf(stats, Ranks[i], mobile), category);
+                    if (most != null) limits[Ranks[i]] = most;
+                }
+                o[category] = new JObject
+                {
+                    ["rank"] = rank,
+                    ["value"] = CategoryValue(stats, category),
+                    ["limits"] = limits,
+                };
+            }
+            return o;
+        }
+
+        /// <summary>The SDK's limits of a rank (AvatarPerformanceStatsLevel), or null.</summary>
+        private static object LimitsOf(object stats, string rank, bool mobile)
+        {
+            try
+            {
+                MethodInfo method = stats.GetType().GetMethod("GetStatLevelForRating",
+                    BindingFlags.Static | BindingFlags.Public);
+                return method.Invoke(null, new[] { Enum.Parse(method.GetParameters()[0].ParameterType, rank), mobile });
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// What the stats, or the limits of a rank, have for a category: both name their
+        /// fields after it (PolyCount: polyCount, PhysBoneColliderCount: physBone.colliderCount).
+        /// </summary>
+        private static JToken CategoryValue(object holder, string category)
+        {
+            const string physBone = "PhysBone";
+            if (category.StartsWith(physBone, StringComparison.Ordinal))
+            {
+                holder = HandlerUtil.GetFieldOrProp(holder, "physBone");
+                category = category.Substring(physBone.Length);
+            }
+            FieldInfo field = holder != null
+                ? holder.GetType().GetField(category, BindingFlags.Instance | BindingFlags.Public | BindingFlags.IgnoreCase)
+                : null;
+            object value = field != null ? field.GetValue(holder) : null;
+            if (value is Bounds)
+            {
+                Vector3 size = ((Bounds)value).size;
+                return new JArray(Math.Round(size.x, 2), Math.Round(size.y, 2), Math.Round(size.z, 2));
+            }
+            if (value is float) return Math.Round((float)value, 2);
+            return value != null ? JToken.FromObject(value, Protocol.Json) : null;
+        }
+
+        /// <summary>PhysBone numbers as the SDK counts them for the rank, or null.</summary>
+        private static JObject PhysBoneStats(object stats)
+        {
+            object value = stats != null ? HandlerUtil.GetFieldOrProp(stats, "physBone") : null;
+            Dictionary<string, object> fields = HandlerUtil.HarvestSimpleFields(value);
+            return fields.Count > 0 ? JObject.FromObject(fields, Protocol.Json) : null;
+        }
+
+        private static JToken CheckPhysBones(GameObject avatar, object stats)
+        {
+            JObject counted = PhysBoneStats(stats);
+            if (counted != null && counted["transformCount"] != null)
+            {
+                return new JObject
+                {
+                    ["count"] = counted["componentCount"],
+                    ["colliders"] = counted["colliderCount"],
+                    ["affectedTransforms"] = counted["transformCount"],
+                    ["collisionChecks"] = counted["collisionCheckCount"],
+                };
+            }
             List<Component> pbs = HandlerUtil.ComponentsByTypeName(avatar, "VRCPhysBone");
             List<Component> colliders = HandlerUtil.ComponentsByTypeName(avatar, "VRCPhysBoneCollider");
             int affected = 0;
@@ -264,10 +361,56 @@ namespace TunaSync.UnityMCP.Editor
             };
         }
 
+        /// <summary>Also for what derives from them: every menu component of lilycalInventory has the one named here as its base.</summary>
+        private static readonly string[] MenuOfTheBuild =
+        {
+            "nadena.dev.modular_avatar.core.ModularAvatarMenuItem",
+            "nadena.dev.modular_avatar.core.ModularAvatarMenuInstaller",
+            "nadena.dev.modular_avatar.core.ModularAvatarParameters",
+            "jp.lilxyzw.lilycalinventory.runtime.MenuBaseComponent",
+            "VF.Model.VRCFury",
+        };
+
+        /// <summary>
+        /// Some components put their items into the menu, and their parameters into the
+        /// list, only when the avatar is built. Without a word about them an avatar full
+        /// of Modular Avatar toggles looks as if it had no menu.
+        /// </summary>
+        internal static void AddMenuOfTheBuild(JObject into, GameObject avatar)
+        {
+            JObject components = new JObject();
+            foreach (MonoBehaviour component in avatar.GetComponentsInChildren<MonoBehaviour>(true))
+            {
+                for (Type t = component != null ? component.GetType() : null; t != null; t = t.BaseType)
+                {
+                    if (Array.IndexOf(MenuOfTheBuild, t.FullName) < 0) continue;
+                    string name = component.GetType().Name;
+                    components[name] = ((int?)components[name] ?? 0) + 1;
+                    break;
+                }
+            }
+            if (components.Count == 0) return;
+            JObject added = new JObject { ["components"] = components };
+            into["addedInBuild"] = added;
+            // VRCFury does not tell NDMF what it adds.
+            int? built = components["VRCFury"] == null ? AvatarBuildErrors.SyncedBitsInBuild(avatar) : null;
+            if (built != null)
+            {
+                int most;
+                object own = HandlerUtil.GetFieldOrProp(avatar.GetComponent("VRCAvatarDescriptor"), "expressionParameters");
+                added["syncedBits"] = built - (AvatarBuildErrors.SyncedBits(own, out most) ?? 0);
+            }
+            added["note"] = "these add their menu items and parameters only when the avatar is built: none of them is " +
+                "in this answer" + (built != null ? ", only the synced bits that they add, as NDMF counts them" : "") +
+                ". To see what Modular Avatar and other NDMF tools add, run ndmf_bake_run and pass its " +
+                "outputPrefabPath as 'avatar'";
+        }
+
         private static JToken CheckExpressions(Component descriptor)
         {
             object prms = HandlerUtil.GetFieldOrProp(descriptor, "expressionParameters");
             JObject o = new JObject();
+            AddMenuOfTheBuild(o, descriptor.gameObject);
             if (prms == null || prms.Equals(null))
             {
                 o["present"] = false;
@@ -278,28 +421,56 @@ namespace TunaSync.UnityMCP.Editor
             Array list = HandlerUtil.GetFieldOrProp(prms, "parameters") as Array;
             o["parameterCount"] = list != null ? list.Length : 0;
 
-            try
-            {
-                MethodInfo calc = prms.GetType().GetMethod("CalcTotalCost",
-                    BindingFlags.Instance | BindingFlags.Public);
-                if (calc != null && calc.GetParameters().Length == 0)
-                {
-                    o["totalCostBits"] = Convert.ToInt32(calc.Invoke(prms, null));
-                }
-            }
-            catch { }
-
-            int maxBits = 256;
-            try
-            {
-                FieldInfo max = prms.GetType().GetField("MAX_PARAMETER_COST",
-                    BindingFlags.Static | BindingFlags.Public);
-                if (max != null) maxBits = Convert.ToInt32(max.GetValue(null));
-            }
-            catch { }
-            o["maxBits"] = maxBits;
+            int most;
+            int? bits = AvatarBuildErrors.SyncedBits(prms, out most);
+            if (bits != null) o["totalCostBits"] = bits;
+            o["maxBits"] = most;
             return o;
         }
+
+        /// <summary>
+        /// Where the wearer sees from, next to where the avatar's eyes are. Both in metres from the
+        /// avatar's root, as the SDK counts it: the scale of the root is in it.
+        /// </summary>
+        private static JToken CheckViewpoint(Component descriptor)
+        {
+            Transform root = descriptor.transform;
+            Vector3 view = (Vector3)HandlerUtil.GetFieldOrProp(descriptor, "ViewPosition");
+            JObject o = new JObject { ["position"] = Metres(view) };
+            object look = HandlerUtil.GetFieldOrProp(descriptor, "customEyeLookSettings");
+            Transform left = Bone(descriptor, HumanBodyBones.LeftEye) ?? HandlerUtil.GetFieldOrProp(look, "leftEye") as Transform;
+            Transform right = Bone(descriptor, HumanBodyBones.RightEye) ?? HandlerUtil.GetFieldOrProp(look, "rightEye") as Transform;
+            Transform head = Bone(descriptor, HumanBodyBones.Head);
+            bool eyes = left != null && right != null;
+            if (!eyes && head == null)
+            {
+                o["note"] = "the avatar's rig has neither eye bones nor a head: whether this is right only a look can tell";
+                return o;
+            }
+            Vector3 at = Quaternion.Inverse(root.rotation) *
+                ((eyes ? (left.position + right.position) / 2 : head.position) - root.position);
+            o[eyes ? "eyeBones" : "headBone"] = Metres(at);
+            float off = (view - at).magnitude;
+            o[eyes ? "cmFromEyes" : "cmFromHeadBone"] = Math.Round(off * 100, 1);
+            // The bones are inside the head; the view point belongs in front of the face.
+            if (off > Mathf.Abs(at.y) * (eyes ? 0.15f : 0.3f))
+            {
+                o["note"] = "the view point is far from the " + (eyes ? "eyes" : "head") + ". The wearer sees from there, and " +
+                    "VRChat takes its height for the avatar's size: the recipe vrc_view_position_set puts it between the eyes";
+            }
+            return o;
+        }
+
+        private static Transform Bone(Component descriptor, HumanBodyBones bone)
+        {
+            Animator animator = descriptor.GetComponent<Animator>();
+            // Unity's null is not C#'s, which is what ?? looks at.
+            Transform found = animator != null && animator.isHuman ? animator.GetBoneTransform(bone) : null;
+            return found != null ? found : null;
+        }
+
+        private static JArray Metres(Vector3 v) =>
+            new JArray(Math.Round(v.x, 3), Math.Round(v.y, 3), Math.Round(v.z, 3));
 
         private static JToken CheckEyeLook(Component descriptor)
         {
@@ -341,37 +512,7 @@ namespace TunaSync.UnityMCP.Editor
 
         private static JToken CheckQuest(GameObject avatar)
         {
-            // Whitelist from the SDK when available, "VRChat/Mobile/" prefix rule otherwise.
-            HashSet<string> whitelist = null;
-            try
-            {
-                Type validation = HandlerUtil.FindType("VRC.SDKBase.Validation.AvatarValidation");
-                if (validation != null)
-                {
-                    FieldInfo wl = validation.GetField("ShaderWhiteList",
-                        BindingFlags.Static | BindingFlags.Public);
-                    string[] names = wl != null ? wl.GetValue(null) as string[] : null;
-                    if (names != null) whitelist = new HashSet<string>(names, StringComparer.Ordinal);
-                }
-            }
-            catch { }
-
-            HashSet<string> offenders = new HashSet<string>(StringComparer.Ordinal);
-            Renderer[] renderers = avatar.GetComponentsInChildren<Renderer>(true);
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Material[] mats = renderers[i].sharedMaterials;
-                if (mats == null) continue;
-                for (int m = 0; m < mats.Length; m++)
-                {
-                    if (mats[m] == null || mats[m].shader == null) continue;
-                    string shaderName = mats[m].shader.name;
-                    bool ok = whitelist != null
-                        ? whitelist.Contains(shaderName)
-                        : shaderName.StartsWith("VRChat/Mobile/", StringComparison.Ordinal);
-                    if (!ok) offenders.Add(shaderName);
-                }
-            }
+            ICollection<string> offenders = AvatarBuildErrors.ShadersNotForMobile(avatar);
             JArray offenderList = new JArray();
             int listed = 0;
             foreach (string name in offenders)
@@ -379,8 +520,15 @@ namespace TunaSync.UnityMCP.Editor
                 if (listed++ >= 20) break;
                 offenderList.Add(name);
             }
+            // The same measurements against the limits for Android, Quest and iOS.
+            object mobile = CalculatePerformanceStats(avatar, true);
+            string overall = mobile != null ? Rating(mobile, "Overall") : null;
+            JObject below = mobile != null ? BelowExcellent(mobile, true) : null;
             return new JObject
             {
+                ["overall"] = overall,
+                ["belowExcellent"] = below,
+                ["whatVRChatDoes"] = below != null ? OnMobile(overall, below) : null,
                 ["nonMobileShaderCount"] = offenders.Count,
                 ["nonMobileShaders"] = offenderList,
                 ["lights"] = avatar.GetComponentsInChildren<Light>(true).Length,
@@ -391,25 +539,76 @@ namespace TunaSync.UnityMCP.Editor
             };
         }
 
-        private static HandlerUtil.ResolvedObject ResolveAvatar(string avatarPath)
+        /// <summary>
+        /// What the ranks mean on Quest, Android and iOS, from VRChat's page about avatar performance
+        /// ranks ("Mobile Limits"). Null when nothing happens.
+        /// </summary>
+        internal static JArray OnMobile(string overall, JObject below)
         {
-            // F-13: scene path first (unchanged), then prefab asset path.
-            if (!string.IsNullOrEmpty(avatarPath))
+            JArray effects = new JArray();
+            if (overall == "Poor" || overall == "VeryPoor")
+                effects.Add("others there do not see an avatar of the rank " + overall + " unless they " + (overall == "Poor"
+                    ? "allow Poor ones in their settings or choose 'Show Avatar' for it" : "choose 'Show Avatar' for it"));
+            List<string> above = new List<string>();
+            foreach (JProperty category in below.Properties())
             {
-                return HandlerUtil.ResolveSceneOrPrefab(avatarPath);
+                if ((string)category.Value["rank"] == "VeryPoor" &&
+                    Array.Exists(LimitedOnMobile, kind => category.Name.StartsWith(kind, StringComparison.Ordinal)))
+                    above.Add(category.Name + " " + category.Value["value"] + " (limit " + category.Value["limits"]["Poor"] + ")");
             }
+            if (above.Count > 0)
+                effects.Add("VRChat takes all PhysBones, contacts and constraints off the avatar there, also with 'Show " +
+                    "Avatar', because of " + string.Join(", ", above));
+            return effects.Count > 0 ? effects : null;
+        }
+
+        private static readonly string[] LimitedOnMobile = { "PhysBone", "Contact", "Constraint" };
+
+        /// <summary>
+        /// The avatar of one read-only call: `avatar` names a scene object or a
+        /// prefab asset (F-13: what ndmf.bake answers with); without it the first
+        /// active avatar of the open scenes. Always use with `using`: of a
+        /// prefab this is a throwaway copy, and Dispose leaves the scene as it was.
+        /// </summary>
+        internal static HandlerUtil.ResolvedObject ResolveAvatar(
+            JObject p, string method, out Component descriptor)
+        {
+            string path = ReadString(p, "avatar");
+            bool named = !string.IsNullOrEmpty(path);
+            List<GameObject> inScenes = HandlerUtil.SceneAvatars();
             HandlerUtil.ResolvedObject r = new HandlerUtil.ResolvedObject();
-            List<GameObject> roots = HandlerUtil.GetAllSceneRoots();
-            for (int i = 0; i < roots.Count; i++)
+            if (named)
             {
-                List<Component> found = HandlerUtil.ComponentsByTypeName(roots[i], "VRCAvatarDescriptor");
-                if (found.Count > 0)
-                {
-                    r.Instance = found[0].gameObject;
-                    return r;
-                }
+                r = HandlerUtil.ResolveSceneOrPrefab(path);
+                // A bare name also finds an active object further down.
+                if (r.Instance == null) r.Instance = HandlerUtil.FindActive(path);
             }
+            else if (inScenes.Count > 0)
+            {
+                r.Instance = inScenes[0];
+                if (inScenes.Count > 1)
+                    r.OtherAvatars = HandlerUtil.Paths(inScenes.GetRange(1, inScenes.Count - 1));
+            }
+            // The object's own descriptor comes first; an object above several avatars names none of them.
+            List<Component> found = HandlerUtil.ComponentsByTypeName(r.Instance, "VRCAvatarDescriptor");
+            if (found.Count == 0 || (found.Count > 1 && found[0].gameObject != r.Instance))
+            {
+                r.Dispose();
+                throw new McpHandlerException(ErrorCodes.InvalidParams, method + ": " +
+                    (named ? "'" + path + "' is not an avatar (a scene object or prefab asset with a VRCAvatarDescriptor)" : "no avatar found") +
+                    "; avatars in the open scenes: " + HandlerUtil.Paths(inScenes));
+            }
+            descriptor = found[0];
             return r;
+        }
+
+        /// <summary>The first fields of an answer about an avatar: which one it was, and what else it could have been.</summary>
+        internal static JObject DescribeAvatar(HandlerUtil.ResolvedObject resolved, Component descriptor)
+        {
+            JObject result = new JObject { ["avatar"] = HandlerUtil.GetHierarchyPath(descriptor.transform) };
+            if (resolved.Temporary) result["avatarAssetPath"] = resolved.AssetPath;
+            if (resolved.OtherAvatars != null) result["otherAvatars"] = resolved.OtherAvatars;
+            return result;
         }
 #endif // MCP_VRCSDK3_AVATARS
 
@@ -508,8 +707,8 @@ namespace TunaSync.UnityMCP.Editor
 
     /// <summary>
     /// vrc.upload job: {target:"avatar"|"world", objectName?, blueprintId?,
-    /// thumbnailPath?, dryRun?}. dryRun runs validation only. Real upload uses
-    /// the modern builder API via reflection (flagged for TB-3 verification).
+    /// thumbnailPath?, aiUsage?, aiUsageDetails?, dryRun?}. dryRun runs
+    /// validation only. Real upload uses the modern builder API via reflection.
     /// </summary>
     internal sealed class VrcUploadExecutor : IJobExecutor
     {
@@ -551,24 +750,28 @@ namespace TunaSync.UnityMCP.Editor
             string objectName = VrcHandlers.ReadString(ctx.Params, "objectName");
             string blueprintId = VrcHandlers.ReadString(ctx.Params, "blueprintId");
             string thumbnailPath = VrcHandlers.ReadString(ctx.Params, "thumbnailPath");
+            WorldAiUsage aiUsage = WorldAiUsage.Read(ctx.Params, target);
             bool dryRun = ReadBool(ctx.Params, "dryRun", false);
 
             GameObject content = null;
             if (target == "avatar")
             {
                 content = ResolveAvatarContent(objectName);
-                if (content == null)
-                {
-                    throw new McpHandlerException(ErrorCodes.InvalidParams,
-                        "vrc.upload: no avatar with a VRCAvatarDescriptor found" +
-                        (objectName != null ? " at '" + objectName + "'" : " in loaded scenes"));
-                }
             }
 
+            JObject subject = Subject(ctx.Params, target, content);
             if (dryRun)
             {
                 ctx.Report(50, "running SDK validation (dryRun)", "validate");
-                return target == "avatar" ? DryRunAvatar(content, thumbnailPath) : DryRunWorld(thumbnailPath);
+                JObject found = target == "avatar"
+                    ? DryRunAvatar(content, blueprintId, thumbnailPath)
+                    : DryRunWorld(objectName, blueprintId, thumbnailPath, aiUsage);
+                if (UnitySixRefusal(Application.unityVersion) == null)
+                {
+                    found["permission"] = UploadPermission.Needs(
+                        subject, (bool)found["valid"], (string)found["info"]["blueprintId"]);
+                }
+                return found;
             }
 
             // A real upload PUBLISHES content to VRChat. Require an explicit,
@@ -581,48 +784,93 @@ namespace TunaSync.UnityMCP.Editor
                     "(or use dryRun:true to validate without publishing)");
             }
 
-            // Read-only pre-check: refuse a call without a usable arm before
-            // opening the SDK control panel or waiting for its builder. The
-            // arm is consumed only in RealUpload (single consumer, see there).
-            string armFile = McpUiModel.UploadArmPath;
-            UploadArmClaim.ArmStatus arm = UploadArmClaim.Inspect(armFile, McpUiModel.UploadArmTtlMinutes);
-            if (!arm.Usable) throw ArmRefusal(armFile, arm.Reason);
+            // States in which the SDK cannot make this upload (or must not):
+            // refused before the permission is even looked at, so it stays good.
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                throw new McpHandlerException(ErrorCodes.PlayModeActive, "vrc.upload: " + PlayModeRefusal);
+            string unityRefusal = UnitySixRefusal(Application.unityVersion);
+            if (unityRefusal != null)
+                throw new McpHandlerException(ErrorCodes.InvalidParams, "vrc.upload: " + unityRefusal);
+            if (_uploading != null)
+            {
+                throw Refused("another upload is running in this editor (job " + _uploading + "). Wait for its end " +
+                    "with job_status, then see whether this one is still needed");
+            }
 
-            return await RealUpload(ctx, target, content, objectName, blueprintId, thumbnailPath);
+            // Without a permission the call ends here, before the SDK control panel is
+            // opened. It is used up only in RealUpload, when everything else is ready.
+            UploadPermission permission = UploadPermission.Find(
+                VrcHandlers.ReadString(ctx.Params, "ticket"), VrcHandlers.ReadString(ctx.Params, "approval"), subject);
+            _uploading = ctx.JobId;
+            try
+            {
+                JObject done = await RealUpload(ctx, permission, subject, target, content, objectName, blueprintId,
+                    thumbnailPath, aiUsage);
+                permission.Ended("uploaded", new JObject { ["id"] = done["blueprintId"], ["version"] = done["version"] });
+                return done;
+            }
+            catch (OperationCanceledException)
+            {
+                permission.Ended(UploadArmClaim.MayHaveArrived(ctx.Phase) ? UploadHistory.Unknown : "cancelled");
+                throw;
+            }
+            catch (Exception ex)
+            {
+                permission.Ended(UploadArmClaim.MayHaveArrived(ctx.Phase) ? UploadHistory.Unknown : "failed",
+                    new JObject { ["error"] = ex.Message });
+                throw;
+            }
+            finally
+            {
+                _uploading = null;
+            }
         }
+
+        // The job that prepares or makes an upload now. The SDK has one builder: a second
+        // upload would build into the first. A reload of the scripts ends the job as well.
+        private static string _uploading;
 
         /// <summary>
-        /// One arm = one real-upload attempt. Uses the arm file and TTL the
-        /// Creator Console shows (McpUiModel: UNITY_MCP_ARM_FILE /
-        /// UNITY_MCP_ARM_TTL_MIN from the Unity Editor's environment, read the
-        /// same way as the server's armGate), then claims it exclusively via
-        /// UploadArmClaim. Fail-safe: anything but a fresh arm claimed by this
-        /// call throws.
+        /// What would be uploaded, by the names of the tool's parameters: the ticket of a
+        /// dry run is good for this only. What is in the scene can still change.
         /// </summary>
-        private static void ClaimArmOrThrow()
+        private static JObject Subject(JObject p, string target, GameObject avatar)
         {
-            string file = McpUiModel.UploadArmPath;
-            string state = UploadArmClaim.TryClaim(file, McpUiModel.UploadArmTtlMinutes);
-            if (state != null) throw ArmRefusal(file, state);
+            Component pipeline = avatar != null ? null : FindSceneComponent("PipelineManager");
+            if (avatar != null) AvatarIdentityRefusal(avatar, out pipeline);
+            GameObject root = avatar != null ? avatar : pipeline != null ? pipeline.gameObject : null;
+            return new JObject
+            {
+                ["target"] = target,
+                ["scene"] = root != null ? root.scene.path : null,
+                ["avatar"] = avatar != null ? HandlerUtil.GetHierarchyPath(avatar.transform) : null,
+                ["id"] = pipeline != null ? HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string : null,
+                ["platform"] = EditorUserBuildSettings.activeBuildTarget.ToString(),
+                // For an avatar it only says which one is meant, for a new world it is the name.
+                ["object_name"] = avatar != null ? null : p["objectName"],
+                ["blueprint_id"] = p["blueprintId"],
+                ["thumbnail_path"] = p["thumbnailPath"],
+                ["ai_usage"] = p["aiUsage"],
+                ["ai_usage_details"] = p["aiUsageDetails"],
+            };
         }
 
-        private static McpHandlerException ArmRefusal(string file, string state)
+        private const string PlayModeRefusal =
+            "the editor is in play mode, and VRChat content cannot be built from there; exit play mode first";
+
+        /// <summary>
+        /// Real uploads stay off on Unity 6 until they have been tested there:
+        /// VRChat's Unity 6 SDK is a beta, and an upload from Unity 6 locks the
+        /// content out of Unity 2022 for good. Null on Unity 2022.
+        /// </summary>
+        internal static string UnitySixRefusal(string unityVersion)
         {
-            string hint = "";
-            if (state == UploadArmClaim.NotFound)
-            {
-                hint = " If the operator did arm it: another upload attempt may have used it " +
-                    "after the server checked it, an MCP server older than this plugin may " +
-                    "have consumed it before submitting the job (update the tunasync-unity-mcp " +
-                    "server to this plugin's version), or UNITY_MCP_ARM_FILE differs between " +
-                    "the server and the Unity Editor.";
-            }
-            return new McpHandlerException(ErrorCodes.InvalidParams,
-                "vrc.upload: a real upload additionally requires the human-created one-shot " +
-                "arm file (" + file + "; " + state + ")." + hint + " The operator arms it in " +
-                "Creator Console (VRC upload safety gate) or with tools/arm-vrc-upload.bat. If " +
-                "you are an AI agent: do NOT create this file yourself - stop and ask the " +
-                "operator to arm, then retry.");
+            int major;
+            if (!int.TryParse((unityVersion ?? "").Split('.')[0], out major) || major < 6000) return null;
+            return "real uploads from Unity 6 are off in this version (this editor is " + unityVersion +
+                "): a world or avatar that was uploaded from Unity 6 once can no longer be updated " +
+                "from Unity 2022. If the user wants that, they can upload it themselves in the " +
+                "VRChat SDK control panel.";
         }
 
         public bool CanResume(JobRecord record) => false;
@@ -632,19 +880,164 @@ namespace TunaSync.UnityMCP.Editor
 
         // ---- dry run --------------------------------------------------------
 
-        private static object DryRunAvatar(GameObject avatar, string thumbnailPath)
+        private static void CheckEditor(List<JObject> issues)
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode) Issue(issues, "error", PlayModeRefusal);
+            string scripts = ScriptsRefusal();
+            if (scripts != null) Issue(issues, "error", scripts);
+            string unityRefusal = UnitySixRefusal(Application.unityVersion);
+            if (unityRefusal != null) Issue(issues, "warning", unityRefusal);
+        }
+
+        /// <summary>Why nothing can be built with the project's scripts as they are now, or null.</summary>
+        private static string ScriptsRefusal()
+        {
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating)
+                return "Unity is still compiling or importing; wait until it is done";
+            return EditorUtility.scriptCompilationFailed
+                ? "script compilation failed (fix the errors in the console before uploading)"
+                : null;
+        }
+
+        /// <summary>
+        /// The SDK refuses to build a world until VRChat's layers and collision matrix
+        /// are set up ("You must address Layers and Collision Matrix issues") - in a
+        /// fresh project, and only after the permission was spent (2026-11-09). Asks the SDK's
+        /// own UpdateLayers; null when all is well or that type is missing.
+        /// </summary>
+        private static string LayersRefusal()
+        {
+            Type updateLayers = HandlerUtil.FindType("UpdateLayers");
+            if (updateLayers == null) return null;
+            const BindingFlags any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            foreach (string check in new[] { "AreLayersSetup", "IsCollisionLayerMatrixSetup" })
+            {
+                object done = null;
+                try { done = updateLayers.GetMethod(check, any, null, Type.EmptyTypes, null)?.Invoke(null, null); }
+                catch (Exception) { } // must never break the dry run
+                if (done is bool && !(bool)done)
+                {
+                    return "VRChat's layers or collision matrix are not set up, and the SDK builds no world without " +
+                        "them: run the recipe layer_collision_matrix_set with action \"set\", or press 'Setup Layers for VRChat' and " +
+                        "'Set Collision Matrix' in the VRChat SDK control panel (Builder)";
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// UdonSharp stops the SDK's build when one of its scripts has an error, also in a
+        /// script that is fine as C#. Null when all is well or there is no UdonSharp.
+        /// </summary>
+        private static string UdonSharpRefusal()
+        {
+            const BindingFlags any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            try
+            {
+                object failed = HandlerUtil.FindType("UdonSharp.UdonSharpProgramAsset")?
+                    .GetMethod("AnyUdonSharpScriptHasError", any, null, Type.EmptyTypes, null)?.Invoke(null, null);
+                if (!Equals(failed, true)) return null;
+                object settings = HandlerUtil.FindType("UdonSharpEditor.UdonSharpSettings")?
+                    .GetMethod("GetSettings", any, null, Type.EmptyTypes, null)?.Invoke(null, null);
+                return Equals(HandlerUtil.GetFieldOrProp(settings, "disableUploadCompile"), true)
+                    ? null
+                    : "an UdonSharp script has an error, and the SDK builds no world until it is fixed: " +
+                      "the recipe udonsharp_compile lists the errors";
+            }
+            catch (Exception) { return null; } // must never break the dry run
+        }
+
+        /// <summary>For Android the SDK builds only with ASTC as the default texture format.</summary>
+        internal static string TextureFormatRefusal()
+        {
+            return EditorUserBuildSettings.activeBuildTarget == BuildTarget.Android &&
+                   EditorUserBuildSettings.androidBuildSubtarget != MobileTextureSubtarget.ASTC
+                ? "the default texture format for Android is " + EditorUserBuildSettings.androidBuildSubtarget +
+                  ", and the SDK builds only with ASTC: choose it in the Build Settings " +
+                  "(EditorUserBuildSettings.androidBuildSubtarget); Unity then imports the textures again"
+                : null;
+        }
+
+        /// <summary>Asks the SDK which spawns count. Null when there is one, or when this SDK does not ask for any.</summary>
+        private static string SpawnRefusal(Component descriptor)
+        {
+            try
+            {
+                ICollection spawns = descriptor.GetType().GetMethod("GetValidatedSpawnList", Type.EmptyTypes)?
+                    .Invoke(descriptor, null) as ICollection;
+                return spawns == null || spawns.Count > 0
+                    ? null
+                    : "VRCSceneDescriptor.spawns has no spawn point, and the SDK builds no world without one: " +
+                      "the recipe vrc_world_camera_setup sets it";
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>
+        /// Why the SDK will not build the open world. It says so itself, but only after the
+        /// permission is used - for UdonSharp even with a dialog that waits for a click.
+        /// </summary>
+        internal static List<string> WorldRefusals(Component descriptor)
+        {
+            List<string> reasons = new List<string>
+            {
+                LayersRefusal(), TextureFormatRefusal(), UdonSharpRefusal(),
+                descriptor == null ? null : SpawnRefusal(descriptor),
+                NotInAWorld(OpenComponents("VRC.SDKBase.VRC_EventHandler"), "a VRC_EventHandler, which is from the old SDK2"),
+            };
+            Type udon = HandlerUtil.FindType("VRC.Udon.UdonBehaviour");
+            Type pool = HandlerUtil.FindType("VRC.SDK3.Components.VRCObjectPool");
+            List<Component> synced = OpenComponents("VRC.SDK3.Components.VRCObjectSync");
+            reasons.Add(NotInAWorld(
+                synced.FindAll(sync => udon != null && Array.Exists(sync.GetComponents(udon),
+                    behaviour => Equals(HandlerUtil.GetFieldOrProp(behaviour, "SyncIsManual"), true))),
+                "VRCObjectSync and a manually synced Udon behaviour on one object"));
+            reasons.Add(NotInAWorld(
+                synced.FindAll(sync => pool != null && sync.GetComponent(pool) != null),
+                "VRCObjectSync and VRCObjectPool on one object"));
+            reasons.RemoveAll(reason => reason == null);
+            return reasons;
+        }
+
+        private static string NotInAWorld(List<Component> found, string what)
+        {
+            return found.Count == 0
+                ? null
+                : "the SDK builds no world with " + what + ": " +
+                  HandlerUtil.Paths(found.ConvertAll(component => component.gameObject));
+        }
+
+        private static JObject DryRunAvatar(GameObject avatar, string blueprintId, string thumbnailPath)
         {
             List<JObject> issues = new List<JObject>();
+            CheckEditor(issues);
+            List<string> doubts = new List<string>();
+            foreach (string reason in AvatarBuildErrors.Of(avatar, doubts)) Issue(issues, "error", reason);
+            foreach (string doubt in doubts) Issue(issues, "warning", doubt);
 
-            Component pipeline = VrcHandlers.FirstComponentByName(avatar, "PipelineManager");
-            string blueprint = pipeline != null
-                ? HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string
-                : null;
-            if (pipeline == null)
+            // Neither the SDK nor NDMF says a word about them.
+            List<GameObject> lost = new List<GameObject>();
+            foreach (Transform t in avatar.GetComponentsInChildren<Transform>(true))
             {
-                Issue(issues, "error", "no PipelineManager on the avatar root");
+                if (GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(t.gameObject) > 0) lost.Add(t.gameObject);
             }
-            else if (string.IsNullOrEmpty(blueprint))
+            if (lost.Count > 0)
+            {
+                Issue(issues, "warning", "components whose script is lost, because its package is not in the project or " +
+                    "it was deleted: what they did will be missing on the avatar. The recipe missing_scripts_remove " +
+                    "takes them off: " + HandlerUtil.Paths(lost));
+            }
+
+            Component pipeline;
+            string refusal = AvatarIdentityRefusal(avatar, out pipeline);
+            if (refusal != null) Issue(issues, "error", refusal);
+            string stored = HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string;
+            string blueprint = string.IsNullOrEmpty(blueprintId) ? stored : blueprintId;
+            if (!string.IsNullOrEmpty(stored) && blueprint != stored)
+            {
+                Issue(issues, "warning", "the upload replaces the avatar's own ID (" + stored + ") with blueprint_id");
+            }
+            if (string.IsNullOrEmpty(blueprint))
             {
                 Issue(issues, "warning", "PipelineManager.blueprintId empty (new content)");
                 if (string.IsNullOrEmpty(thumbnailPath))
@@ -654,19 +1047,23 @@ namespace TunaSync.UnityMCP.Editor
                 }
             }
 
-            CheckIllegalComponents(avatar, issues);
             CheckThumbnail(thumbnailPath, issues);
+            CheckLastUpload(blueprint, avatar, issues);
 
             string overall = null;
+            bool changes = AvatarBuildErrors.BuildTools(avatar).Count > 0;
             try
             {
-                object stats = VrcHandlers.CalculatePerformanceStats(avatar, false);
+                BuildTarget target = EditorUserBuildSettings.activeBuildTarget;
+                object stats = VrcHandlers.CalculatePerformanceStats(avatar,
+                    target == BuildTarget.Android || target == BuildTarget.iOS);
                 if (stats != null)
                 {
                     overall = OverallRatingOf(stats);
                     if (overall == "VeryPoor")
                     {
-                        Issue(issues, "warning", "overall performance rating is VeryPoor");
+                        Issue(issues, "warning", "overall performance rating is VeryPoor" +
+                            (changes ? " as the avatar is now, before it is built" : ""));
                     }
                 }
             }
@@ -674,29 +1071,56 @@ namespace TunaSync.UnityMCP.Editor
 
             return FinishDryRun(issues, new JObject
             {
+                ["avatar"] = HandlerUtil.GetHierarchyPath(avatar.transform),
+                ["platform"] = Platform(),
                 ["blueprintId"] = blueprint,
                 ["performanceOverall"] = overall,
+                ["performanceNote"] = !changes ? null
+                    : "measured on the avatar as it is in the scene. The tools on it change that in the build: for the " +
+                      "rank of what is uploaded run ndmf_bake_run and give its outputPrefabPath to vrc_avatar_audit",
             });
         }
 
-        // Covers (F-18): SceneDescriptor / PipelineManager+blueprintId /
-        // AudioListener count / spawns / ReferenceCamera / RespawnHeightY /
+        /// <summary>
+        /// Why the SDK would not build this avatar because of its PipelineManager,
+        /// or null: there has to be one on the root, and no second one below.
+        /// </summary>
+        private static string AvatarIdentityRefusal(GameObject avatar, out Component pipeline)
+        {
+            List<Component> all = HandlerUtil.ComponentsByTypeName(avatar, "PipelineManager");
+            pipeline = all.Find(c => c.gameObject == avatar);
+            if (pipeline == null) return "no PipelineManager on the avatar root";
+            return all.Count == 1 ? null : all.Count + " PipelineManager components on the avatar (" +
+                HandlerUtil.Paths(all.ConvertAll(c => c.gameObject)) + "); the SDK wants only the one on its root";
+        }
+
+        private const string WorldIdDiffers =
+            "requested blueprint differs from scene; no identity reassignment allowed";
+
+        // Covers (F-18): SceneDescriptor / PipelineManager count+blueprintId /
+        // what a new world needs (name, thumbnail, AI usage) / play mode /
+        // WorldRefusals / AudioListener count / ReferenceCamera / RespawnHeightY /
         // scriptCompilationFailed / BuildTarget / ColorSpace / thumbnail
         // existence, plus info counts (audioListeners, canvases,
         // eventSystems - a VRChat world normally has NO EventSystem; the
         // client supplies input, so absence is informational, never a
         // warning: live-checked against a published world with 73 Canvases
         // and 0 EventSystems). NOT covered (heavy or noisy): lightmap state,
-        // layer table anomalies, InternalErrorShader scan.
-        private static object DryRunWorld(string thumbnailPath)
+        // layer table anomalies, InternalErrorShader scan - and nothing on
+        // VRChat's side: an existing world's owner, visibility and saved AI
+        // usage are only read (and enforced) at the start of a real upload.
+        private static JObject DryRunWorld(string objectName, string blueprintId, string thumbnailPath,
+            WorldAiUsage aiUsage)
         {
             List<JObject> issues = new List<JObject>();
+            CheckEditor(issues);
 
             Component sceneDescriptor = FindSceneComponent("VRCSceneDescriptor");
             if (sceneDescriptor == null)
             {
                 Issue(issues, "error", "no VRCSceneDescriptor in loaded scenes");
             }
+            foreach (string reason in WorldRefusals(sceneDescriptor)) Issue(issues, "error", reason);
 
             Component pipeline = FindSceneComponent("PipelineManager");
             string blueprint = pipeline != null
@@ -706,10 +1130,29 @@ namespace TunaSync.UnityMCP.Editor
             {
                 Issue(issues, "error", "no PipelineManager in loaded scenes");
             }
-            else if (string.IsNullOrEmpty(blueprint))
+            else if (!string.IsNullOrEmpty(blueprintId) && blueprintId != blueprint)
+            {
+                Issue(issues, "error", WorldIdDiffers);
+            }
+            else if (string.IsNullOrWhiteSpace(blueprint))
             {
                 Issue(issues, "warning", "PipelineManager.blueprintId empty (new world)");
+                if (string.IsNullOrWhiteSpace(objectName))
+                {
+                    Issue(issues, "error",
+                        "object_name (the world's name) is required when creating a new VRChat world");
+                }
+                if (string.IsNullOrEmpty(thumbnailPath))
+                {
+                    Issue(issues, "error",
+                        "thumbnailPath is required when creating a new VRChat world");
+                }
+                string aiRefusal = WorldAiUsage.NewWorldRefusal(
+                    HasAiUsageSetting(HandlerUtil.FindType("VRC.SDKBase.Editor.Api.VRCWorld")), aiUsage);
+                if (aiRefusal != null) Issue(issues, "error", aiRefusal);
             }
+            int pipelines = CountPipelineManagers();
+            if (pipelines > 1) Issue(issues, "error", ManyPipelines(pipelines));
 
             List<GameObject> roots = HandlerUtil.GetAllSceneRoots();
             int listeners = 0;
@@ -738,7 +1181,7 @@ namespace TunaSync.UnityMCP.Editor
                         if (t != null) { hasSpawn = true; break; }
                     }
                 }
-                if (!hasSpawn)
+                if (!hasSpawn && SpawnRefusal(sceneDescriptor) == null)
                 {
                     Issue(issues, "warning",
                         "VRCSceneDescriptor.spawns has no spawn Transform (players spawn at descriptor origin)");
@@ -763,11 +1206,6 @@ namespace TunaSync.UnityMCP.Editor
                 }
             }
 
-            if (EditorUtility.scriptCompilationFailed)
-            {
-                Issue(issues, "error", "script compilation failed (fix console errors before uploading)");
-            }
-
             BuildTarget bt = EditorUserBuildSettings.activeBuildTarget;
             if (bt != BuildTarget.StandaloneWindows64 && bt != BuildTarget.Android && bt != BuildTarget.iOS)
             {
@@ -780,74 +1218,44 @@ namespace TunaSync.UnityMCP.Editor
                     "PlayerSettings.colorSpace is " + PlayerSettings.colorSpace + " (VRChat expects Linear)");
             }
 
-            // 2.6.10: the SDK refuses to build a world until the VRChat layer
-            // table and collision matrix are set up ("You must address Layers
-            // and Collision Matrix issues"), so a dry run that skips this check
-            // passes while the real upload fails after the arm is spent (seen on
-            // a fresh template project, 2026-11-09). Read-only check via the
-            // SDK's own UpdateLayers; skipped when that type is absent.
-            Type updateLayers = HandlerUtil.FindType("UpdateLayers");
-            if (updateLayers != null)
-            {
-                const BindingFlags lf = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-                object layersOk = null;
-                object matrixOk = null;
-                try
-                {
-                    layersOk = updateLayers.GetMethod("AreLayersSetup", lf, null, Type.EmptyTypes, null)?.Invoke(null, null);
-                    matrixOk = updateLayers.GetMethod("IsCollisionLayerMatrixSetup", lf, null, Type.EmptyTypes, null)?.Invoke(null, null);
-                }
-                catch (Exception)
-                {
-                    // a diagnostics read must never break the dry run
-                }
-                if (layersOk is bool l && !l || matrixOk is bool m && !m)
-                {
-                    Issue(issues, "error",
-                        "VRChat layers / collision matrix are not set up - the SDK will refuse to build " +
-                        "(VRChat SDK control panel > Builder: 'Setup Layers for VRChat' and 'Set Collision Matrix')");
-                }
-            }
-
             CheckThumbnail(thumbnailPath, issues);
+            if (pipeline != null) CheckLastUpload(blueprint, pipeline.gameObject, issues);
 
             return FinishDryRun(issues, new JObject
             {
+                ["platform"] = Platform(),
                 ["blueprintId"] = blueprint,
                 ["audioListenerCount"] = listeners,
                 ["canvasCount"] = canvases,
                 ["eventSystemCount"] = eventSystems,
+                ["aiUsage"] = aiUsage != null ? new JArray(aiUsage.Selected) : null,
             });
         }
 
-        private static void CheckIllegalComponents(GameObject go, List<JObject> issues)
+        /// <summary>VRCWorld.AiDisclosure came with the AI usage selection (SDK 3.10.7).</summary>
+        private static bool HasAiUsageSetting(Type worldType)
+            => worldType != null && worldType.GetProperty("AiDisclosure") != null;
+
+        private static string ManyPipelines(int count)
+            => count + " PipelineManager components are open; the SDK uploads a world only when there is " +
+               "exactly one (look for an avatar left in the scene, a second world descriptor or an open prefab)";
+
+        private static int CountPipelineManagers()
+            => OpenComponents("VRC.Core.PipelineManager").Count;
+
+        /// <summary>Finds what the SDK's own checks find: also on inactive objects and in an open prefab.</summary>
+        private static List<Component> OpenComponents(string typeName)
         {
-            try
+            List<Component> open = new List<Component>();
+            Type type = HandlerUtil.FindType(typeName);
+            if (type == null) return open;
+            foreach (UnityEngine.Object found in Resources.FindObjectsOfTypeAll(type))
             {
-                Type validation = HandlerUtil.FindType("VRC.SDKBase.Validation.AvatarValidation");
-                MethodInfo find = validation != null
-                    ? validation.GetMethod("FindIllegalComponents",
-                        BindingFlags.Static | BindingFlags.Public, null,
-                        new[] { typeof(GameObject) }, null)
-                    : null;
-                if (find == null) return;
-                IEnumerable illegal = find.Invoke(null, new object[] { go }) as IEnumerable;
-                if (illegal == null) return;
-                int count = 0;
-                foreach (object component in illegal)
-                {
-                    count++;
-                    if (count <= 10 && component != null)
-                    {
-                        Issue(issues, "error", "illegal component: " + component.GetType().Name);
-                    }
-                }
-                if (count > 10)
-                {
-                    Issue(issues, "error", "illegal components total: " + count);
-                }
+                if (found.hideFlags == HideFlags.NotEditable || found.hideFlags == HideFlags.HideAndDontSave) continue;
+                Component component = (Component)found;
+                if (!EditorUtility.IsPersistent(component.transform.root.gameObject)) open.Add(component);
             }
-            catch { }
+            return open;
         }
 
         private static void CheckThumbnail(string thumbnailPath, List<JObject> issues)
@@ -858,7 +1266,26 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static object FinishDryRun(List<JObject> issues, JObject info)
+        /// <summary>People work with copies of a project: the wrong one would bring an old state back.</summary>
+        private static void CheckLastUpload(string contentId, GameObject from, List<JObject> issues)
+        {
+            string elsewhere = UploadHistory.FromElsewhere(
+                McpUiModel.UploadArmPath, contentId, McpEditorInfo.ProjectPath, from.scene.path);
+            if (elsewhere != null) Issue(issues, "warning", elsewhere);
+        }
+
+        /// <summary>Who can use what is uploaded now: one upload is for one platform.</summary>
+        private static string Platform()
+        {
+            BuildTarget target = EditorUserBuildSettings.activeBuildTarget;
+            return target == BuildTarget.StandaloneWindows64
+                ? "PC. For players on Quest and Android upload it once more, with Android as the build target (recipe build_target_switch)"
+                : target == BuildTarget.Android
+                    ? "Quest and Android. For players on PC upload it once more, with StandaloneWindows64 as the build target"
+                    : target.ToString();
+        }
+
+        private static JObject FinishDryRun(List<JObject> issues, JObject info)
         {
             bool valid = true;
             JArray arr = new JArray();
@@ -902,8 +1329,9 @@ namespace TunaSync.UnityMCP.Editor
 
         // ---- real upload (reflection over the modern builder API) -----------
 
-        private async Task<object> RealUpload(JobContext ctx, string target, GameObject content,
-            string objectName, string blueprintId, string thumbnailPath)
+        private async Task<JObject> RealUpload(JobContext ctx, UploadPermission permission, JObject subject,
+            string target, GameObject content, string objectName, string blueprintId, string thumbnailPath,
+            WorldAiUsage aiUsage)
         {
             try
             {
@@ -961,15 +1389,18 @@ namespace TunaSync.UnityMCP.Editor
                 // those two SDK-owned stores before any remote metadata call.
                 ctx.Report(7, "synchronizing SDK API credentials", "auth");
                 EnsureUploadCredentials();
+                string accountRefusal = AccountRefusal(target);
+                if (accountRefusal != null) throw Refused(accountRefusal);
 
                 // 5. Identity and metadata - remote reads only, nothing in the
                 // project is changed yet.
-                string requestedName = objectName ?? (content != null ? content.name : "Untitled");
+                string requestedName = content != null ? content.name : objectName ?? "Untitled";
                 string effectiveBlueprintId = blueprintId;
-                Component worldPipeline = null;
-                string worldId = null;
-                string worldUser = null;
-                string avatarUser = null;
+                // Looked at here, and once more in step 6.
+                Component pipeline;
+                string storedId;
+                string sdkUser = CurrentSdkUserId();
+                if (string.IsNullOrEmpty(sdkUser)) throw Refused("SDK user not logged in");
                 object data;
                 if (target == "world")
                 {
@@ -977,61 +1408,62 @@ namespace TunaSync.UnityMCP.Editor
                     // PipelineManager owns the identity (never reassigned), an
                     // existing world must belong to the signed-in SDK user and
                     // already be private, and visibility is never changed.
-                    worldPipeline = FindSceneComponent("PipelineManager");
-                    if (worldPipeline == null) throw WorldFailure("PipelineManager missing");
-                    worldId = HandlerUtil.GetFieldOrProp(worldPipeline, "blueprintId") as string;
-                    if (!string.IsNullOrEmpty(blueprintId) && blueprintId != worldId)
-                        throw WorldFailure("requested blueprint differs from scene; no identity reassignment allowed");
-                    worldUser = CurrentSdkUserId();
-                    if (string.IsNullOrEmpty(worldUser)) throw WorldFailure("SDK user not logged in");
-                    effectiveBlueprintId = worldId;
-                    if (!string.IsNullOrWhiteSpace(worldId))
+                    pipeline = FindSceneComponent("PipelineManager");
+                    if (pipeline == null) throw Refused("PipelineManager missing");
+                    int pipelines = CountPipelineManagers();
+                    if (pipelines > 1) throw Refused(ManyPipelines(pipelines));
+                    storedId = HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string;
+                    if (!string.IsNullOrEmpty(blueprintId) && blueprintId != storedId) throw Refused(WorldIdDiffers);
+                    effectiveBlueprintId = storedId;
+                    if (!string.IsNullOrWhiteSpace(storedId))
                     {
                         // Preserve fetched Name, Description, Tags, capacities,
                         // image/thumbnail and all other metadata, plus exact ID.
                         ctx.Report(8, "loading existing VRChat metadata", "metadata");
-                        data = await LoadExistingContentData(dataType, target, worldId, ctx);
-                        if ((HandlerUtil.GetFieldOrProp(data, "ID") as string) != worldId ||
-                            (HandlerUtil.GetFieldOrProp(data, "AuthorId") as string) != worldUser)
-                            throw WorldFailure("world identity or ownership mismatch");
+                        data = await LoadExistingContentData(dataType, target, storedId, ctx.Token);
+                        if ((HandlerUtil.GetFieldOrProp(data, "ID") as string) != storedId ||
+                            (HandlerUtil.GetFieldOrProp(data, "AuthorId") as string) != sdkUser)
+                            throw Refused("world identity or ownership mismatch");
                         if ((HandlerUtil.GetFieldOrProp(data, "ReleaseStatus") as string) != "private")
-                            throw WorldFailure("existing world is not private; no visibility transition allowed");
+                            throw Refused("existing world is not private; no visibility transition allowed");
+                        string aiRefusal = WorldAiUsage.ExistingWorldRefusal(
+                            HasAiUsageSetting(dataType),
+                            HandlerUtil.GetFieldOrProp(data, "Tags") as IEnumerable<string>,
+                            HandlerUtil.GetFieldOrProp(data, "AiDisclosure") as string,
+                            aiUsage);
+                        if (aiRefusal != null) throw Refused(aiRefusal);
                     }
                     else
                     {
-                        data = NewPrivateWorldData(dataType, objectName, thumbnailPath);
+                        data = NewPrivateWorldData(dataType, objectName, thumbnailPath, aiUsage);
                     }
                 }
                 else
                 {
                     // An explicit ID may attach existing content; otherwise keep
                     // the ID already stored on the avatar's PipelineManager.
-                    Component avatarPipeline = content != null
-                        ? VrcHandlers.FirstComponentByName(content, "PipelineManager")
-                        : null;
-                    if (string.IsNullOrEmpty(effectiveBlueprintId) && avatarPipeline != null)
-                    {
-                        effectiveBlueprintId = HandlerUtil.GetFieldOrProp(avatarPipeline, "blueprintId") as string;
-                    }
+                    string identityRefusal = AvatarIdentityRefusal(content, out pipeline);
+                    if (identityRefusal != null) throw Refused(identityRefusal);
+                    storedId = HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string;
+                    if (string.IsNullOrEmpty(effectiveBlueprintId)) effectiveBlueprintId = storedId;
                     if (!string.IsNullOrEmpty(effectiveBlueprintId))
                     {
                         // Never synthesize empty metadata for an update: that
                         // could erase the remote description/tags or change
                         // visibility.
                         ctx.Report(8, "loading existing VRChat metadata", "metadata");
-                        data = await LoadExistingContentData(dataType, target, effectiveBlueprintId, ctx);
+                        data = await LoadExistingContentData(dataType, target, effectiveBlueprintId, ctx.Token);
                         // 2.6.10: same fail-closed rule as worlds - an existing
                         // avatar must belong to the signed-in SDK user and
                         // already be private. Publishing is a human decision,
                         // so a public avatar is never updated from here.
-                        avatarUser = CurrentSdkUserId();
                         string refusal = ExistingContentRefusal(
                             effectiveBlueprintId,
                             HandlerUtil.GetFieldOrProp(data, "ID") as string,
                             HandlerUtil.GetFieldOrProp(data, "AuthorId") as string,
-                            avatarUser,
+                            sdkUser,
                             HandlerUtil.GetFieldOrProp(data, "ReleaseStatus") as string);
-                        if (refusal != null) throw AvatarFailure(refusal);
+                        if (refusal != null) throw Refused(refusal);
                     }
                     else
                     {
@@ -1039,6 +1471,8 @@ namespace TunaSync.UnityMCP.Editor
                         // fields to be non-null. Match the SDK UI's safe
                         // new-content defaults and keep uploads private unless
                         // a human changes visibility later.
+                        if (string.IsNullOrEmpty(thumbnailPath))
+                            throw Refused("a new avatar needs a thumbnail (thumbnailPath)");
                         data = Activator.CreateInstance(dataType);
                         SetRequiredContentProperty(data, "Name", requestedName);
                         SetRequiredContentProperty(data, "Description", string.Empty);
@@ -1047,49 +1481,63 @@ namespace TunaSync.UnityMCP.Editor
                     }
                 }
                 ValidateRequiredContentMetadata(data);
+                if (!string.IsNullOrEmpty(thumbnailPath) && !File.Exists(thumbnailPath))
+                    throw new McpHandlerException(ErrorCodes.InvalidParams,
+                        "vrc.upload: thumbnailPath not found: " + thumbnailPath);
                 string name = HandlerUtil.GetFieldOrProp(data, "Name") as string ?? requestedName;
                 object[] args = BuildArgs(bau, content, data, dataType, thumbnailPath, ctx);
+                bool agreementOnRecord = await VrcCopyright.OnRecord(effectiveBlueprintId);
 
                 // 6. Re-verify after every awaited preparation step, before the
-                // arm is spent: the scene identity and the signed-in SDK user
-                // must not have changed underneath this job.
-                if (target == "world" &&
-                    ((HandlerUtil.GetFieldOrProp(worldPipeline, "blueprintId") as string) != worldId ||
-                     CurrentSdkUserId() != worldUser))
-                    throw WorldFailure("scene identity or SDK user changed during preparation");
-                if (target == "avatar" && avatarUser != null && CurrentSdkUserId() != avatarUser)
-                    throw AvatarFailure("SDK user changed during preparation");
+                // permission is spent: the SDK builds what is open now, for whoever is
+                // signed in now.
+                string changed = ChangedMeanwhile(target, content, pipeline, storedId, sdkUser, (string)subject["platform"]);
+                if (changed != null) throw Refused(changed);
+                if (EditorApplication.isPlayingOrWillChangePlaymode) throw Refused(PlayModeRefusal);
+                string notReady = ScriptsRefusal();
+                if (notReady != null) throw Refused(notReady);
+                Component descriptor = target == "world" ? FindSceneComponent("VRCSceneDescriptor") : null;
+                List<string> reasons = target == "world" ? WorldRefusals(descriptor) : AvatarBuildErrors.Of(content);
+                if (reasons.Count > 0) throw Refused(string.Join("; ", reasons));
+                if (target == "world") notReady = WorldBuilderRefusal(builder) ?? SdkListRefusal(builder, descriptor);
+                if (notReady != null) throw Refused(notReady);
+                ctx.Token.ThrowIfCancellationRequested();
 
-                // 7. Human arm gate (M-1, 2026-08-12 audit): the plugin is the
-                // SINGLE consumer of the arm, so a client that skips the npm
-                // server still cannot publish through vrc.upload without it.
-                // Claimed here - after the SDK builder, credentials, metadata
-                // and the checks above are ready, before the first change
-                // (blueprintId pin) and the build - so a failed preparation
-                // (control panel not logged in, SDK types missing, metadata,
-                // ownership or visibility refused) leaves the arm in place,
-                // while every attempt that goes on to build uses it up (L-3:
-                // one arm = one attempt, also across editors). Run refused
-                // arm-less calls already (read-only); this claim is what
-                // counts. The server only pre-checks the arm and submits real
-                // uploads only to plugins that advertise "vrcUploadArmClaim".
-                // (2.6.7-2.6.8 checked the arm in Run but left consuming it to
-                // the server, which did so before submitting the job - so every
-                // real upload was refused.)
-                ClaimArmOrThrow();
+                // 7. The permission of a person (M-1, 2026-08-12 audit) is used up
+                // here and nowhere else, so a client that skips the npm server
+                // cannot upload without it either. It is used up after the SDK
+                // builder, credentials, metadata and the checks above are ready and
+                // before the first change (blueprintId pin) and the build: a failed
+                // preparation (control panel not logged in, SDK types missing,
+                // metadata, ownership or visibility refused) leaves it good, while
+                // every attempt that goes on to build uses it up (L-3: one permission
+                // = one attempt, also across editors). Run has refused calls without
+                // one already; this claim is what counts.
+                permission.Claim(ctx.JobId, new JObject
+                {
+                    ["target"] = target,
+                    ["name"] = name,
+                    ["id"] = effectiveBlueprintId,
+                    ["platform"] = subject["platform"],
+                    ["scene"] = subject["scene"],
+                    ["avatar"] = subject["avatar"],
+                });
+                // From this phase on it is used up (UploadArmClaim.Aftermath).
+                ctx.Report(10, VrcCopyright.AsksNow(effectiveBlueprintId, agreementOnRecord, permission.Agreement)
+                    ? VrcCopyright.Question
+                    : "starting build+upload", "build");
 
                 // 8. Pin blueprintId on the avatar's PipelineManager when
                 // provided. Worlds never get a new identity (checked above).
-                if (target == "avatar" && !string.IsNullOrEmpty(blueprintId))
+                if (target == "avatar" && !string.IsNullOrEmpty(blueprintId) && blueprintId != storedId)
                 {
-                    Component pipeline = content != null
-                        ? VrcHandlers.FirstComponentByName(content, "PipelineManager")
-                        : null;
-                    if (pipeline != null &&
-                        (HandlerUtil.TrySetField(pipeline, "blueprintId", blueprintId) ||
-                         HandlerUtil.TrySetProp(pipeline, "blueprintId", blueprintId)))
+                    Undo.RecordObject(pipeline, "Set blueprint ID");
+                    if (HandlerUtil.TrySetField(pipeline, "blueprintId", blueprintId) ||
+                        HandlerUtil.TrySetProp(pipeline, "blueprintId", blueprintId))
                     {
                         EditorUtility.SetDirty(pipeline);
+                        // Without this, a prefab in the scene loses it when the scene is saved.
+                        PrefabUtility.RecordPrefabInstancePropertyModifications(pipeline);
                     }
                 }
 
@@ -1101,7 +1549,6 @@ namespace TunaSync.UnityMCP.Editor
                     () => ctx.Report(60, "uploading (point of no return)", "upload"));
 
                 // 10. BuildAndUpload(...) with the arguments matched above.
-                ctx.Report(10, "starting build+upload", "build");
                 // 2.6.10: the control panel polls the blueprintId every second.
                 // For new content it sees the fresh ID before GetWorld/GetAvatar
                 // can find it, decides "we do not own this", clears the ID, and
@@ -1109,6 +1556,7 @@ namespace TunaSync.UnityMCP.Editor
                 // 2026-10-25). The panel's own Upload button disables the UI for
                 // the duration; do the same and restore it afterwards.
                 bool? uiWas = SetBuilderUiEnabled(builder, false);
+                HashSet<string> filesBefore = ContentFiles(data);
                 Task task;
                 try
                 {
@@ -1150,22 +1598,31 @@ namespace TunaSync.UnityMCP.Editor
                     // New content: BuildAndUpload returns a plain Task, and the
                     // fresh ID is only on the PipelineManager the SDK assigned
                     // (2026-11-09: the result reported "" for a new avatar/world).
-                    Component idSource = target == "world"
-                        ? (worldPipeline ?? FindSceneComponent("PipelineManager"))
-                        : (content != null ? VrcHandlers.FirstComponentByName(content, "PipelineManager") : null);
-                    finalId = idSource != null
-                        ? HandlerUtil.GetFieldOrProp(idSource, "blueprintId") as string
-                        : null;
+                    Component idSource = pipeline != null || target != "world"
+                        ? pipeline
+                        : FindSceneComponent("PipelineManager"); // the build has opened the scene again
+                    finalId = HandlerUtil.GetFieldOrProp(idSource, "blueprintId") as string;
                 }
+
+                ctx.Report(95, "checking that VRChat has the new version", "verify");
+                object uploaded = await ConfirmUpload(dataType, target, finalId, filesBefore);
 
                 ctx.Report(100, "upload complete", "upload");
                 JObject done = new JObject
                 {
                     ["uploaded"] = true,
                     ["target"] = target,
+                    ["platform"] = Platform(),
                     ["name"] = name,
-                    ["blueprintId"] = finalId ?? "",
+                    ["blueprintId"] = finalId,
+                    ["version"] = HandlerUtil.GetFieldOrProp(uploaded, "Version") as int?,
                 };
+                if (content != null) done["avatar"] = HandlerUtil.GetHierarchyPath(content.transform);
+                if (target == "world" && HasAiUsageSetting(dataType))
+                {
+                    done["aiUsage"] = new JArray(WorldAiUsage.SavedIn(
+                        HandlerUtil.GetFieldOrProp(uploaded, "Tags") as IEnumerable<string>));
+                }
                 if (string.IsNullOrWhiteSpace(effectiveBlueprintId))
                 {
                     // New content: the SDK wrote the new ID into the scene /
@@ -1176,7 +1633,9 @@ namespace TunaSync.UnityMCP.Editor
             }
             catch (OperationCanceledException)
             {
-                throw; // job cancellation
+                if (ctx.Token.IsCancellationRequested) throw; // job cancellation
+                throw new McpHandlerException(ErrorCodes.HandlerException,
+                    "vrc.upload: a request to VRChat timed out");
             }
             catch (McpHandlerException)
             {
@@ -1184,16 +1643,153 @@ namespace TunaSync.UnityMCP.Editor
             }
             catch (Exception ex)
             {
+                // SDK 3.10.7+: its own check of the world's AI usage tags.
+                if (ex.GetType().Name == "AiUsageException")
+                    throw new McpHandlerException(ErrorCodes.InvalidParams,
+                        "vrc.upload: the VRChat SDK refused the world's AI usage selection: " + ex.Message);
+                // ValidationException carries what the control panel would list.
+                List<string> reasons = HandlerUtil.GetFieldOrProp(ex, "Errors") as List<string>;
+                if (reasons != null && reasons.Count > 0)
+                    throw new McpHandlerException(ErrorCodes.HandlerException,
+                        "vrc.upload failed: " + ex.Message + ": " + string.Join(" / ", reasons));
                 throw new McpHandlerException(ErrorCodes.HandlerException,
-                    "vrc.upload failed: " + ex.GetType().Name + ": " + ex.Message +
+                    "vrc.upload failed: " + ex.GetType().Name + ": " + MessageOf(ex) +
                     " (SDK control panel must be open and logged in; API surface may need adjustment)");
             }
         }
 
-        private static McpHandlerException WorldFailure(string detail)
+        /// <summary>
+        /// Whether what has been checked is still what the SDK would build: null, or
+        /// what has changed. A component of a scene that was closed meanwhile still
+        /// answers with its old ID, but for Unity it is null.
+        /// </summary>
+        private static string ChangedMeanwhile(string target, GameObject avatar, Component pipeline,
+            string storedId, string sdkUser, string platform)
+        {
+            if (CurrentSdkUserId() != sdkUser) return "the signed-in SDK user changed during preparation";
+            if (EditorUserBuildSettings.activeBuildTarget.ToString() != platform) return "the build target changed during preparation";
+            bool open = pipeline != null && (target == "avatar"
+                ? avatar != null
+                : pipeline == FindSceneComponent("PipelineManager") && CountPipelineManagers() == 1);
+            if (!open) return "another scene was opened during preparation";
+            return (HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string) == storedId
+                ? null
+                : "the ID on the PipelineManager changed during preparation";
+        }
+
+        /// <summary>
+        /// The content's record as VRChat has it after the upload. Throws unless
+        /// it lists a content file it did not list before. That BuildAndUpload
+        /// returned is no proof: the SDK (3.10.7) swallows network timeouts and
+        /// only logs it when a file could not be stored, up to its success event.
+        /// A job.cancel does not stop this check: the upload is over by now.
+        /// </summary>
+        private static async Task<object> ConfirmUpload(Type dataType, string target, string id,
+            HashSet<string> filesBefore)
+        {
+            string found = null;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (attempt > 0) await Task.Delay(3000);
+                try
+                {
+                    object record = await LoadExistingContentData(dataType, target, id, CancellationToken.None);
+                    if (!ContentFiles(record).IsSubsetOf(filesBefore)) return record;
+                    found = "no new content file in the record";
+                }
+                catch (Exception ex)
+                {
+                    found = MessageOf(ex);
+                }
+            }
+            throw new McpHandlerException(ErrorCodes.HandlerException,
+                "vrc.upload: the SDK returned without an error, but the new version could not be found on " +
+                "VRChat (" + found + "). The SDK hides network timeouts, so the upload probably did not " +
+                "arrive.");
+        }
+
+        /// <summary>URLs of the files (one per platform and Unity version) in a VRCWorld / VRCAvatar record.</summary>
+        internal static HashSet<string> ContentFiles(object record)
+        {
+            HashSet<string> urls = new HashSet<string>();
+            IEnumerable packages = HandlerUtil.GetFieldOrProp(record, "UnityPackages") as IEnumerable;
+            if (packages == null) return urls;
+            foreach (object package in packages)
+            {
+                string url = HandlerUtil.GetFieldOrProp(package, "AssetUrl") as string;
+                if (!string.IsNullOrEmpty(url)) urls.Add(url);
+            }
+            return urls;
+        }
+
+        /// <summary>The SDK's ApiErrorException keeps VRChat's answer in ErrorMessage.</summary>
+        private static string MessageOf(Exception ex)
+        {
+            if (ex is TargetInvocationException && ex.InnerException != null) ex = ex.InnerException;
+            return HandlerUtil.GetFieldOrProp(ex, "ErrorMessage") as string ?? ex.Message;
+        }
+
+        /// <summary>The SDK checks this only after the permission is used, and then opens a dialog.</summary>
+        private static string AccountRefusal(string target)
+        {
+            object user = CurrentSdkUser();
+            if (user == null) return "SDK user not logged in";
+            object allowed = HandlerUtil.GetFieldOrProp(user,
+                target == "avatar" ? "canPublishAvatars" : "canPublishWorlds");
+            return allowed is bool && !(bool)allowed
+                ? "VRChat does not let this account upload " + target + "s yet"
+                : null;
+        }
+
+        /// <summary>
+        /// The SDK's own reason why it cannot build a world now, or null. The
+        /// call also fills the scene list its build needs, which otherwise
+        /// happens only when the panel shows its Builder tab.
+        /// </summary>
+        private static string WorldBuilderRefusal(object builder)
+        {
+            MethodInfo check = builder.GetType().GetMethod("IsValidBuilder", new[] { typeof(string).MakeByRefType() });
+            if (check == null) return null;
+            object[] args = { null };
+            if ((bool)check.Invoke(builder, args)) return null;
+            return "the VRChat SDK cannot build this world: " + (args[0] as string ?? "no reason given").Replace('\n', ' ');
+        }
+
+        /// <summary>
+        /// The errors that the SDK itself lists for this world, or null. Its build refuses
+        /// with the same list, but by then the permission is used. CreateValidationsGUI fills the
+        /// list whenever the panel shows its Builder tab; what it draws here is seen by nobody.
+        /// </summary>
+        internal static string SdkListRefusal(object builder, Component descriptor)
+        {
+            try
+            {
+                object panel = HandlerUtil.GetFieldOrProp(builder, "_builder");
+                MethodInfo fill = builder.GetType().GetMethod("CreateValidationsGUI", new[] { typeof(VisualElement) });
+                MethodInfo reset = panel?.GetType().GetMethod("ResetIssues", Type.EmptyTypes);
+                MethodInfo errors = panel?.GetType().GetMethod("GetGuiErrorsOrIssuesForItem",
+                    new[] { typeof(UnityEngine.Object) });
+                if (fill == null || reset == null || errors == null) return null;
+                reset.Invoke(panel, null); // for some worlds the next line leaves what was found earlier
+                fill.Invoke(builder, new object[] { new VisualElement() });
+                List<string> found = new List<string>();
+                foreach (object subject in new[] { descriptor, panel })
+                {
+                    foreach (object issue in (IEnumerable)errors.Invoke(panel, new[] { subject }))
+                        found.Add((HandlerUtil.GetFieldOrProp(issue, "issueText") as string ?? "?").Replace('\n', ' '));
+                }
+                return found.Count == 0
+                    ? null
+                    : "the VRChat SDK will not build this world: " + string.Join("; ", found);
+            }
+            catch (Exception) { return null; } // never in the way of a build that the SDK accepts
+        }
+
+        /// <summary>A refusal before the permission is claimed: nothing has been changed yet.</summary>
+        private static McpHandlerException Refused(string detail)
         {
             return new McpHandlerException(ErrorCodes.InvalidParams,
-                "vrc.upload: fail-closed private world precondition: " + detail);
+                "vrc.upload: not started (nothing was changed, the permission was not used): " + detail);
         }
 
         /// <summary>
@@ -1220,12 +1816,6 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static McpHandlerException AvatarFailure(string detail)
-        {
-            return new McpHandlerException(ErrorCodes.InvalidParams,
-                "vrc.upload: fail-closed private avatar precondition: " + detail);
-        }
-
         /// <summary>
         /// Why updating existing content must be refused, or null when it may
         /// go ahead: the fetched record must be exactly the requested ID, owned
@@ -1245,21 +1835,26 @@ namespace TunaSync.UnityMCP.Editor
             return null;
         }
 
-        private static string CurrentSdkUserId()
+        private static object CurrentSdkUser()
         {
             Type apiUser = HandlerUtil.FindType("VRC.Core.APIUser");
             PropertyInfo current = apiUser == null ? null : apiUser.GetProperty("CurrentUser",
                 BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
-            object user = current == null ? null : current.GetValue(null, null);
-            return user == null ? null : HandlerUtil.GetFieldOrProp(user, "id") as string;
+            return current == null ? null : current.GetValue(null, null);
         }
 
-        private static object NewPrivateWorldData(Type dataType, string objectName, string thumbnailPath)
+        private static string CurrentSdkUserId()
+            => HandlerUtil.GetFieldOrProp(CurrentSdkUser(), "id") as string;
+
+        private static object NewPrivateWorldData(Type dataType, string objectName, string thumbnailPath,
+            WorldAiUsage aiUsage)
         {
             if (string.IsNullOrWhiteSpace(objectName))
-                throw WorldFailure("new world requires an explicit name");
+                throw Refused("new world requires an explicit name");
             if (string.IsNullOrEmpty(thumbnailPath) || !File.Exists(thumbnailPath))
-                throw WorldFailure("new world requires an existing thumbnail");
+                throw Refused("new world requires an existing thumbnail");
+            string aiRefusal = WorldAiUsage.NewWorldRefusal(HasAiUsageSetting(dataType), aiUsage);
+            if (aiRefusal != null) throw Refused(aiRefusal);
             object data = Activator.CreateInstance(dataType);
             PropertyInfo release = dataType.GetProperty("ReleaseStatus");
             PropertyInfo worldName = dataType.GetProperty("Name");
@@ -1273,7 +1868,7 @@ namespace TunaSync.UnityMCP.Editor
                 recommended == null || !recommended.CanWrite || recommended.PropertyType != typeof(int) ||
                 description == null || !description.CanWrite || description.PropertyType != typeof(string) ||
                 tags == null || !tags.CanWrite || tags.PropertyType != typeof(List<string>))
-                throw WorldFailure("required private-world metadata properties unavailable");
+                throw Refused("required private-world metadata properties unavailable");
             release.SetValue(data, "private", null);
             worldName.SetValue(data, objectName, null);
             // SDK 3.10.5's new-world UI defaults (builder lines 1529-30).
@@ -1281,15 +1876,16 @@ namespace TunaSync.UnityMCP.Editor
             capacity.SetValue(data, 32, null);
             recommended.SetValue(data, 16, null);
             description.SetValue(data, string.Empty, null);
-            tags.SetValue(data, new List<string>(), null);
+            tags.SetValue(data, aiUsage != null ? aiUsage.Tags : new List<string>(), null);
+            if (aiUsage != null) SetRequiredContentProperty(data, "AiDisclosure", aiUsage.Details ?? string.Empty);
             if ((HandlerUtil.GetFieldOrProp(data, "ReleaseStatus") as string) != "private")
-                throw WorldFailure("private metadata could not be established");
+                throw Refused("private metadata could not be established");
             object maxValue = HandlerUtil.GetFieldOrProp(data, "Capacity");
             object recommendedValue = HandlerUtil.GetFieldOrProp(data, "RecommendedCapacity");
             if (!(maxValue is int) || !(recommendedValue is int) ||
                 (int)maxValue <= 0 || (int)recommendedValue <= 0 ||
                 (int)recommendedValue > (int)maxValue)
-                throw WorldFailure("new-world capacities could not be established");
+                throw Refused("new-world capacities could not be established");
             return data;
         }
 
@@ -1333,7 +1929,7 @@ namespace TunaSync.UnityMCP.Editor
             {
                 throw new McpHandlerException(ErrorCodes.HandlerException,
                     "vrc.upload: SDK login is visible but no usable VRChat auth cookie is available; " +
-                    "sign in again in the SDK Account panel before arming an upload");
+                    "sign in again in the SDK Account panel first");
             }
 
             Type apiUserType = HandlerUtil.FindType("VRC.Core.APIUser");
@@ -1405,7 +2001,7 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         private static async Task<object> LoadExistingContentData(Type dataType, string target,
-            string blueprintId, JobContext ctx)
+            string blueprintId, CancellationToken token)
         {
             Type apiType = HandlerUtil.FindType("VRC.SDKBase.Editor.Api.VRCApi");
             if (apiType == null)
@@ -1441,7 +2037,7 @@ namespace TunaSync.UnityMCP.Editor
                 Type pt = prms[i].ParameterType;
                 if (pt == typeof(string)) args[i] = blueprintId;
                 else if (pt == typeof(bool)) args[i] = true;
-                else if (pt == typeof(System.Threading.CancellationToken)) args[i] = ctx.Token;
+                else if (pt == typeof(CancellationToken)) args[i] = token;
                 else if (prms[i].HasDefaultValue) args[i] = prms[i].DefaultValue;
                 else
                 {
@@ -1510,39 +2106,41 @@ namespace TunaSync.UnityMCP.Editor
             return null;
         }
 
-        private static MethodInfo PickBuildAndUpload(Type iface, Type dataType)
+        /// <summary>
+        /// The plain overload: content data plus thumbnailPath, nothing extra.
+        /// The SDK also has overloads with a build signature (worlds) or
+        /// platform overrides (avatars); which one reflection lists first is not
+        /// guaranteed, and a thumbnail path must never land in another string
+        /// parameter. Null (refused before the permission is used) when no overload fits.
+        /// </summary>
+        internal static MethodInfo PickBuildAndUpload(Type iface, Type dataType)
         {
-            MethodInfo[] methods = iface.GetMethods();
-            MethodInfo fallback = null;
-            for (int i = 0; i < methods.Length; i++)
+            MethodInfo best = null;
+            foreach (MethodInfo method in iface.GetMethods())
             {
-                if (methods[i].Name != "BuildAndUpload") continue;
-                if (fallback == null) fallback = methods[i];
-                ParameterInfo[] prms = methods[i].GetParameters();
-                for (int j = 0; j < prms.Length; j++)
-                {
-                    if (prms[j].ParameterType == dataType) return methods[i];
-                }
+                if (method.Name != "BuildAndUpload") continue;
+                ParameterInfo[] prms = method.GetParameters();
+                if (!Array.Exists(prms, p => p.ParameterType == dataType)) continue;
+                if (!Array.Exists(prms, IsThumbnailPath)) continue;
+                if (best == null || prms.Length < best.GetParameters().Length) best = method;
             }
-            return fallback;
+            return best;
         }
+
+        private static bool IsThumbnailPath(ParameterInfo p)
+            => p.ParameterType == typeof(string) && p.Name == "thumbnailPath";
 
         private static object[] BuildArgs(MethodInfo method, GameObject content, object data,
             Type dataType, string thumbnailPath, JobContext ctx)
         {
             ParameterInfo[] prms = method.GetParameters();
             object[] args = new object[prms.Length];
-            bool thumbnailUsed = false;
             for (int i = 0; i < prms.Length; i++)
             {
                 Type pt = prms[i].ParameterType;
                 if (pt == typeof(GameObject)) args[i] = content;
                 else if (pt == dataType) args[i] = data;
-                else if (pt == typeof(string) && !thumbnailUsed)
-                {
-                    args[i] = thumbnailPath;
-                    thumbnailUsed = true;
-                }
+                else if (IsThumbnailPath(prms[i])) args[i] = thumbnailPath;
                 else if (pt == typeof(System.Threading.CancellationToken)) args[i] = ctx.Token;
                 else if (prms[i].HasDefaultValue) args[i] = prms[i].DefaultValue;
                 else args[i] = pt.IsValueType ? Activator.CreateInstance(pt) : null;
@@ -1574,24 +2172,22 @@ namespace TunaSync.UnityMCP.Editor
 
         // ---- shared lookups -------------------------------------------------
 
-        private static GameObject ResolveAvatarContent(string objectName)
+        /// <summary>
+        /// The avatar with exactly that path, or the only one in the open scenes.
+        /// Never a guess: the upload replaces what VRChat has.
+        /// </summary>
+        internal static GameObject ResolveAvatarContent(string objectName)
         {
-            if (!string.IsNullOrEmpty(objectName))
-            {
-                GameObject go = HandlerUtil.FindSceneObjectByPath(objectName);
-                if (go != null && VrcHandlers.FirstComponentByName(go, "VRCAvatarDescriptor") != null)
-                {
-                    return go;
-                }
-                return null;
-            }
-            List<GameObject> roots = HandlerUtil.GetAllSceneRoots();
-            for (int i = 0; i < roots.Count; i++)
-            {
-                List<Component> found = HandlerUtil.ComponentsByTypeName(roots[i], "VRCAvatarDescriptor");
-                if (found.Count > 0) return found[0].gameObject;
-            }
-            return null;
+            List<GameObject> avatars = HandlerUtil.SceneAvatars();
+            bool named = !string.IsNullOrEmpty(objectName);
+            GameObject avatar = named ? HandlerUtil.FindSceneObjectByPath(objectName)
+                : avatars.Count == 1 ? avatars[0] : null;
+            if (avatar != null && avatars.Contains(avatar)) return avatar;
+            throw new McpHandlerException(ErrorCodes.InvalidParams, "vrc.upload: " +
+                (named ? "no avatar (an object with a VRCAvatarDescriptor) has the path '" + objectName + "'"
+                    : avatars.Count == 0 ? "no avatar found"
+                    : "say with object_name which avatar to upload") +
+                "; avatars in the open scenes: " + HandlerUtil.Paths(avatars));
         }
 
         private static Component FindSceneComponent(string shortName)

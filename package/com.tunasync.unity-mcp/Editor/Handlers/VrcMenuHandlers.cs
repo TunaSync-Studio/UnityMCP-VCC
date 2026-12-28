@@ -81,21 +81,17 @@ namespace TunaSync.UnityMCP.Editor
 
         private static Task<object> MenuTree(JObject p, RequestContext ctx)
         {
-            using (HandlerUtil.ResolvedObject scope = ResolveAvatarScope(p))
+            Component descriptor;
+            using (HandlerUtil.ResolvedObject resolved = VrcHandlers.ResolveAvatar(p, "vrc.menuTree", out descriptor))
             {
-                Component descriptor =
-                    VrcHandlers.FirstComponentByName(scope.Instance, "VRCAvatarDescriptor");
                 UnityEngine.Object rootMenu = GetMenu(descriptor);
-                JObject result = new JObject
-                {
-                    ["avatar"] = HandlerUtil.GetHierarchyPath(descriptor.transform),
-                    ["hasMenu"] = rootMenu != null,
-                };
-                if (scope.Temporary) result["avatarAssetPath"] = scope.AssetPath;
+                JObject result = VrcHandlers.DescribeAvatar(resolved, descriptor);
+                result["hasMenu"] = rootMenu != null;
                 if (rootMenu != null)
                 {
                     result["tree"] = BuildTree(rootMenu, new HashSet<UnityEngine.Object>());
                 }
+                VrcHandlers.AddMenuOfTheBuild(result, descriptor.gameObject);
                 return Task.FromResult<object>(result);
             }
         }
@@ -103,7 +99,6 @@ namespace TunaSync.UnityMCP.Editor
         private static JArray BuildTree(UnityEngine.Object menu, HashSet<UnityEngine.Object> seen)
         {
             JArray items = new JArray();
-            if (menu == null || seen.Contains(menu)) return items;
             seen.Add(menu);
             IList controls = Field(menu, "controls") as IList;
             if (controls == null) return items;
@@ -127,12 +122,15 @@ namespace TunaSync.UnityMCP.Editor
                     item["subParameters"] = subArr;
                 }
                 object value = Field(control, "value");
-                if (value != null) item["value"] = JToken.FromObject(value);
+                if (value != null) item["value"] = JToken.FromObject(value, Protocol.Json);
                 UnityEngine.Object sub = Field(control, "subMenu") as UnityEngine.Object;
                 if (sub != null)
                 {
                     item["submenu"] = sub.name;
-                    item["items"] = BuildTree(sub, seen);
+                    // A second way into a menu, or one that leads back to itself. An empty
+                    // list would say that there is nothing in it.
+                    if (seen.Contains(sub)) item["listedBefore"] = true;
+                    else item["items"] = BuildTree(sub, seen);
                 }
                 items.Add(item);
             }
@@ -146,10 +144,9 @@ namespace TunaSync.UnityMCP.Editor
 
         private static Task<object> MenuAudit(JObject p, RequestContext ctx)
         {
-            using (HandlerUtil.ResolvedObject scope = ResolveAvatarScope(p))
+            Component descriptor;
+            using (HandlerUtil.ResolvedObject resolved = VrcHandlers.ResolveAvatar(p, "vrc.menuAudit", out descriptor))
             {
-            Component descriptor =
-                VrcHandlers.FirstComponentByName(scope.Instance, "VRCAvatarDescriptor");
             GameObject avatar = descriptor.gameObject;
 
             JArray declaredList;
@@ -198,20 +195,17 @@ namespace TunaSync.UnityMCP.Editor
             int dead = 0;
             foreach (JToken t in items)
             {
-                if ((string)t["verdict"] == "dead-menu-item") dead++;
+                if (MenuControlParams.IsDead((string)t["verdict"])) dead++;
             }
-            JObject result = new JObject
-            {
-                ["avatar"] = HandlerUtil.GetHierarchyPath(avatar.transform),
-                ["parametersDeclared"] = declaredList.Count,
-                ["parameters"] = declaredList,
-                ["menuItems"] = items.Count,
-                ["deadMenuItems"] = dead,
-                ["items"] = items,
-                ["note"] = "judged on SOURCE controllers (post-bake AAO merges false-positive); " +
-                    "humanoid muscle curves (empty path) and known internal dummies excluded",
-            };
-            if (scope.Temporary) result["avatarAssetPath"] = scope.AssetPath;
+            JObject result = VrcHandlers.DescribeAvatar(resolved, descriptor);
+            result["parametersDeclared"] = declaredList.Count;
+            result["parameters"] = declaredList;
+            result["menuItems"] = items.Count;
+            result["deadMenuItems"] = dead;
+            result["items"] = items;
+            result["note"] = "judged on SOURCE controllers (post-bake AAO merges false-positive); " +
+                "humanoid muscle curves (empty path) and known internal dummies excluded";
+            VrcHandlers.AddMenuOfTheBuild(result, avatar);
             return Task.FromResult<object>(result);
             }
         }
@@ -374,11 +368,20 @@ namespace TunaSync.UnityMCP.Editor
                 }
                 bool allDeclared = true;
                 bool allConsumed = true;
+                List<string> meant = new List<string>();
                 HashSet<string> union = new HashSet<string>();
                 foreach (string n in names)
                 {
-                    if (!declared.Contains(n)) allDeclared = false;
-                    if (!animatorHas.ContainsKey(n)) allConsumed = false;
+                    if (!declared.Contains(n))
+                    {
+                        allDeclared = false;
+                        AddMeant(meant, n, "the avatar's parameter list", declared);
+                    }
+                    if (!animatorHas.ContainsKey(n))
+                    {
+                        allConsumed = false;
+                        AddMeant(meant, n, "the animator", animatorHas.Keys);
+                    }
                     HashSet<string> paths;
                     if (paramPaths.TryGetValue(n, out paths)) union.UnionWith(paths);
                 }
@@ -400,66 +403,15 @@ namespace TunaSync.UnityMCP.Editor
                 }
                 item["verdict"] = MenuControlParams.Verdict(
                     sub != null, names.Count, allDeclared, allConsumed, union.Count, existing);
+                if (meant.Count > 0) item["hint"] = string.Join("; ", meant.ToArray());
                 items.Add(item);
             }
         }
 
-        /// <summary>
-        /// F-13: resolve the avatar as a disposable scope so a baked PREFAB
-        /// ASSET path (what ndmf.bake answers with) can be audited too - it is
-        /// instantiated as a throwaway copy and destroyed when the scope ends.
-        /// Always use with `using`.
-        /// </summary>
-        private static HandlerUtil.ResolvedObject ResolveAvatarScope(JObject p)
+        private static void AddMeant(List<string> meant, string name, string where, IEnumerable<string> known)
         {
-            JToken avTok = p != null ? p["avatar"] : null;
-            string avatarPath = avTok != null && avTok.Type != JTokenType.Null
-                ? avTok.Value<string>()
-                : null;
-            if (!string.IsNullOrEmpty(avatarPath))
-            {
-                HandlerUtil.ResolvedObject r = HandlerUtil.ResolveSceneOrPrefab(avatarPath);
-                if (r.Instance == null)
-                {
-                    // GameObject.Find only sees ACTIVE objects; keep it as the
-                    // last resort so previously-working callers do not regress.
-                    GameObject legacy = GameObject.Find(avatarPath);
-                    if (legacy != null) r.Instance = legacy;
-                }
-                if (r.Instance == null
-                    || VrcHandlers.FirstComponentByName(r.Instance, "VRCAvatarDescriptor") == null)
-                {
-                    r.Dispose();
-                    throw new McpHandlerException(ErrorCodes.InvalidParams,
-                        "vrc.menu*: no VRCAvatarDescriptor at '" + avatarPath +
-                        "' (scene object path or prefab asset path)");
-                }
-                return r;
-            }
-            return ResolveDescriptorInScenes();
-        }
-
-        private static HandlerUtil.ResolvedObject ResolveDescriptorInScenes()
-        {
-            HandlerUtil.ResolvedObject r = new HandlerUtil.ResolvedObject();
-            for (int s = 0; s < UnityEngine.SceneManagement.SceneManager.sceneCount; s++)
-            {
-                UnityEngine.SceneManagement.Scene scene =
-                    UnityEngine.SceneManagement.SceneManager.GetSceneAt(s);
-                if (!scene.isLoaded) continue;
-                GameObject[] roots = scene.GetRootGameObjects();
-                for (int i = 0; i < roots.Length; i++)
-                {
-                    Component d = VrcHandlers.FirstComponentByName(roots[i], "VRCAvatarDescriptor");
-                    if (d != null)
-                    {
-                        r.Instance = d.gameObject;
-                        return r;
-                    }
-                }
-            }
-            throw new McpHandlerException(ErrorCodes.InvalidParams,
-                "vrc.menu*: no avatar found (no VRCAvatarDescriptor in loaded scenes)");
+            string other = MenuControlParams.Meant(name, known);
+            if (other != null) meant.Add(where + " has '" + other + "', the menu '" + name + "': the names have to be the same");
         }
     }
 }

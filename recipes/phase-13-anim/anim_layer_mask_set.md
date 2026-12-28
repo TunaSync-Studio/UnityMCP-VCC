@@ -2,22 +2,29 @@
 name: anim_layer_mask_set
 old_tool: anim_layer_mask_set
 request_type: animLayerMaskSet
-description: "Phase 13 / anim / AnimLayerMaskSet"
+description: "Give an AnimatorController layer an AvatarMask, or remove the mask."
 category: phase-13-anim
-tags: [unity, phase13]
-params: []
+tags: [animator, controller, layer, avatar-mask]
+params:
+  - {name: controllerPath, type: string, required: true, desc: "Asset path of the .controller"}
+  - {name: layerIndex, type: integer, required: false, desc: "Layer number from the top, default 0"}
+  - {name: maskPath, type: string, required: false, desc: "Asset path of the AvatarMask; empty = remove the present one"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-int GetI(Dictionary<string, object> a, string k, int def = 0) { var s = GetS(a, k); if (s != null && int.TryParse(s, out var i)) return i; return def; }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-AnimatorController LoadAC(string p) => AssetDatabase.LoadAssetAtPath<AnimatorController>(p);
-// --- end shims ---
-try { var a = Args(); var ac = LoadAC(GetS(a, "controllerPath")); var idx = GetI(a, "layerIndex"); var mp = GetS(a, "maskPath"); if (ac == null || idx >= ac.layers.Length) { return new { success = false, error = "args required" };  } var mask = string.IsNullOrEmpty(mp) ? null : AssetDatabase.LoadAssetAtPath<AvatarMask>(mp); var ls = ac.layers; ls[idx].avatarMask = mask; ac.layers = ls; EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets(); return new { success = true, layerIndex = idx, maskAssigned = mask != null }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+// requires-using: UnityEditor.Animations
+string controllerPath = (string)args["controllerPath"];
+var ac = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
+if (ac == null) return new { success = false, error = "controllerPath: no Animator Controller at '" + controllerPath + "'" };
+int layerIndex = (int?)args["layerIndex"] ?? 0;
+if (layerIndex < 0 || layerIndex >= ac.layers.Length) return new { success = false, error = "layerIndex: 0 to " + (ac.layers.Length - 1) };
+string maskPath = (string)args["maskPath"];
+var mask = string.IsNullOrEmpty(maskPath) ? null : AssetDatabase.LoadAssetAtPath<AvatarMask>(maskPath);
+if (mask == null && !string.IsNullOrEmpty(maskPath)) return new { success = false, error = "maskPath: no Avatar Mask at '" + maskPath + "', nothing was changed" };
+var layers = ac.layers; var before = layers[layerIndex].avatarMask; layers[layerIndex].avatarMask = mask; ac.layers = layers; // layers is a copy
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+return new { success = true, layer = layers[layerIndex].name, mask = mask != null ? mask.name : null, before = before != null ? AssetDatabase.GetAssetPath(before) : null };
 ```

@@ -2,7 +2,10 @@
 // exposed as an MCP method.  The upload-arm write is called only from an
 // explicit human click in the Unity editor UI.
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using Newtonsoft.Json.Linq;
 
 namespace TunaSync.UnityMCP.Editor
@@ -33,6 +36,16 @@ namespace TunaSync.UnityMCP.Editor
         /// <summary>Default arm lifetime; UNITY_MCP_ARM_TTL_MIN overrides it (UploadArmTtlMinutes).</summary>
         internal static readonly TimeSpan UploadArmTtl = TimeSpan.FromMinutes(30);
 
+        /// <summary>
+        /// How much text a dialog can hold, in bytes of UTF-8. Unity 6 cuts it after 512 and
+        /// writes the rest only into its log.
+        /// </summary>
+#if UNITY_6000_0_OR_NEWER
+        internal const int DialogBytes = 480;
+#else
+        internal const int DialogBytes = int.MaxValue;
+#endif
+
         internal static string DefaultUploadArmPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "UnityMCP", "arm", "vrc-upload.arm");
@@ -40,12 +53,13 @@ namespace TunaSync.UnityMCP.Editor
         /// <summary>
         /// The arm file this editor uses - for the Creator Console AND for
         /// vrc.upload's claim, so arming, the status shown and the gate can
-        /// never disagree. Honors UNITY_MCP_ARM_FILE like the server does.
+        /// never disagree. UNITY_MCP_ARM_FILE names another one. The switch for
+        /// approval in the chat and the history of uploads lie next to it.
         /// </summary>
         internal static string UploadArmPath => UploadArmClaim.ResolveArmFile(
             Environment.GetEnvironmentVariable("UNITY_MCP_ARM_FILE"), DefaultUploadArmPath);
 
-        /// <summary>The arm lifetime in minutes, honoring UNITY_MCP_ARM_TTL_MIN like the server.</summary>
+        /// <summary>The arm lifetime in minutes, honoring UNITY_MCP_ARM_TTL_MIN.</summary>
         internal static double UploadArmTtlMinutes => UploadArmClaim.ResolveTtlMinutes(
             Environment.GetEnvironmentVariable("UNITY_MCP_ARM_TTL_MIN"), UploadArmTtl.TotalMinutes);
 
@@ -174,6 +188,56 @@ namespace TunaSync.UnityMCP.Editor
             string path = UploadArmPath;
             if (File.Exists(path)) File.Delete(path);
             UploadArmClaim.ClearLeftoverLock(path);
+        }
+
+        /// <summary>
+        /// The text for one dialog, or for several after each other when it is too long for one.
+        /// Each section then starts a new one, and what is still too long is cut after a sentence.
+        /// </summary>
+        internal static List<string> DialogParts(int bytes, params string[] sections)
+        {
+            string whole = string.Join("\n\n", sections);
+            if (Encoding.UTF8.GetByteCount(whole) <= bytes) return new List<string> { whole };
+            List<string> parts = new List<string>();
+            foreach (string section in sections)
+            {
+                string rest = section;
+                while (Encoding.UTF8.GetByteCount(rest) > bytes)
+                {
+                    int end = rest.Length;
+                    while (Encoding.UTF8.GetByteCount(rest.Substring(0, end)) > bytes) end--;
+                    int sentence = Math.Max(rest.LastIndexOfAny(new[] { '\n', '。' }, end - 1),
+                        rest.LastIndexOf(". ", end - 1, StringComparison.Ordinal)) + 1;
+                    if (sentence > 0) end = sentence;
+                    parts.Add(rest.Substring(0, end).Trim());
+                    rest = rest.Substring(end).Trim();
+                }
+                parts.Add(rest);
+            }
+            return parts;
+        }
+
+        /// <summary>An entry of UploadHistory for the Creator Console, on one line.</summary>
+        internal static string UploadLine(JObject upload)
+        {
+            string platform = (string)upload["platform"];
+            string words = ((string)upload["words"] ?? "").Replace('\r', ' ').Replace('\n', ' ');
+            if (words.Length > 60) words = words.Substring(0, 60) + "…";
+            return LocalTime((string)upload["at"], "yyyy-MM-dd HH:mm") + "  ·  " + upload["name"] +
+                " (" + (platform == "StandaloneWindows64" ? "PC" : platform) + ")  ·  " +
+                McpLoc.Tr("upload.state." + upload["state"]) +
+                (upload["version"] != null ? " v" + upload["version"] : "") + "  ·  " +
+                (words.Length > 0 ? "\"" + words + "\"" : McpLoc.Tr("upload.by." + upload["by"])) + "  ·  " +
+                Path.GetFileName((string)upload["project"] ?? "");
+        }
+
+        /// <summary>A UTC time as it was written, in the time of this PC.</summary>
+        internal static string LocalTime(string utc, string format)
+        {
+            DateTime time;
+            return DateTime.TryParse(utc, CultureInfo.InvariantCulture, DateTimeStyles.None, out time)
+                ? time.ToLocalTime().ToString(format, CultureInfo.InvariantCulture)
+                : utc;
         }
 
         private static string ProjectRelativePath(string path)

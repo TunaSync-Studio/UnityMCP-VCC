@@ -2,19 +2,18 @@
 name: texture_size_audit
 old_tool: texture_size_audit
 request_type: textureSizeAudit
-description: "List Textures over threshold pixels (default 2048). Estimated bytes uncompressed RGBA."
+description: "List textures over threshold pixels (default 2048). Estimated bytes uncompressed RGBA. Loads every texture it looks at: start with one folder, a whole project can block the editor for a long time."
 category: texture-audit
-tags: [unity, texture, audit]
+tags: [texture, size, resolution, audit]
 params:
-  - {name: folder, type: string, required: false, desc: ""}
-  - {name: threshold, type: number, required: false, desc: ""}
+  - {name: folder, type: string, required: false, desc: "e.g. Assets/MyAvatar (default: the whole project)"}
+  - {name: threshold, type: number, required: false, desc: "Longer side in pixels"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO
 try
 {
     var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();

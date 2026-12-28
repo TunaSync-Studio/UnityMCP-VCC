@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildDoctorReport, type DoctorDeps } from "../src/doctor.js";
 import type { Config } from "../src/config.js";
 import type { DiscoveredProject } from "../src/discovery.js";
+import type { OpenEditor } from "../src/openEditors.js";
 
 const cfg: Config = {
   projectSelector: undefined,
@@ -56,6 +57,37 @@ describe("doctor", () => {
     expect(report.checks.find((check) => check.id === "unity")?.status).toBe("warn");
   });
 
+  it("says what an open editor is missing, without naming its project", async () => {
+    const openEditors = async (): Promise<OpenEditor[]> => [
+      { pid: 9, project: "C:/private/MyAvatar", missing: "not enabled for this project yet" },
+    ];
+    const unity = async (verbose: boolean): Promise<string> =>
+      JSON.stringify((await buildDoctorReport(deps({ openEditors }), { verbose })).checks.find((c) => c.id === "unity"));
+    expect(await unity(false)).toContain("Unity is open but not connected: not enabled for this project yet.");
+    expect(await unity(false)).not.toContain("MyAvatar");
+    expect(await unity(true)).toContain("C:/private/MyAvatar");
+    const unread = await buildDoctorReport(deps({ openEditors: async () => null }));
+    expect(unread.checks.find((c) => c.id === "unity")?.message).toContain("could not be listed");
+  });
+
+  it("names the vrc-get version when it can be asked", async () => {
+    const message = async (vrcGetVersion: string | null): Promise<string | undefined> =>
+      (await buildDoctorReport(deps({ vrcGetPath: "C:/x/vrc-get.exe", vrcGetVersion }))).checks.find(
+        (c) => c.id === "vrc-get",
+      )?.message;
+    expect(await message("vrc-get 1.9.3")).toContain("vrc-get 1.9.3 is available");
+    expect(await message(null)).toContain("vrc-get is available");
+  });
+
+  it("checks the engines floor (>=20.19), not just the major", async () => {
+    const status = async (nodeVersion: string): Promise<string | undefined> =>
+      (await buildDoctorReport(deps({ nodeVersion }))).checks.find((c) => c.id === "node")?.status;
+    expect(await status("v20.18.3")).toBe("fail");
+    expect(await status("v20.19.0")).toBe("pass");
+    expect(await status("v21.0.0")).toBe("pass");
+    expect(await status("v24.1.0")).toBe("pass");
+  });
+
   it("fails an unsupported Node runtime", async () => {
     const report = await buildDoctorReport(deps({ nodeVersion: "v18.20.0" }));
     expect(report.ok).toBe(false);
@@ -84,6 +116,17 @@ describe("doctor", () => {
     );
     expect(report.ok).toBe(false);
     expect(report.checks.find((check) => check.id === "unity")?.status).toBe("fail");
+  });
+
+  it("says that a blocked editor is open, and what may block it", async () => {
+    const blocked: DiscoveredProject = { ...liveProject(), alive: false, reason: "unresponsive" };
+    const openEditors = async (): Promise<OpenEditor[]> => {
+      throw new Error("not asked: this editor is known");
+    };
+    const report = await buildDoctorReport(deps({ scan: () => [blocked], openEditors }));
+    const unity = report.checks.find((check) => check.id === "unity");
+    expect(unity?.status).toBe("fail");
+    expect(unity?.message).toMatch(/open but has not reacted for minutes: a dialog/);
   });
 
   it("includes absolute paths only in verbose mode", async () => {

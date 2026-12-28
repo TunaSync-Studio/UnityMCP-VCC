@@ -3,19 +3,20 @@
 // The P0 items live plugin-side; their wire additions are exercised by the
 // existing eval/tool tests plus Unity EditMode coverage.
 import { afterEach, describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { windowsProgram } from "../src/config.js";
 import {
   cleanDerivedLibrary,
   editorOpenOn,
   findUnityPidByProject,
   isAllowedNativeDialogButton,
   pickUnityEditorPid,
-  projectEditorVersion,
   readEditorRegistry,
-  resolveUnityExe,
-  unityLockfilePresent,
+  unityLockHeld,
   vpmActionSpec,
 } from "../src/vcc.js";
 
@@ -27,6 +28,19 @@ describe("native dialog click guard", () => {
     expect(isAllowedNativeDialogButton("Yes")).toBe(false);
     expect(isAllowedNativeDialogButton("Discard")).toBe(false);
     expect(isAllowedNativeDialogButton("ok")).toBe(false);
+  });
+});
+
+describe("programs of Windows", () => {
+  it("are started by their full path, never from the current folder", () => {
+    for (const name of ["powershell", "tasklist", "taskkill"] as const) {
+      expect(path.win32.isAbsolute(windowsProgram(name))).toBe(true);
+      if (process.platform === "win32") expect(fs.existsSync(windowsProgram(name))).toBe(true);
+    }
+    for (const file of ["vcc.ts", "discovery.ts"]) {
+      const source = fs.readFileSync(path.join(import.meta.dirname, "../src", file), "utf8");
+      expect(source).not.toMatch(/spawn(Sync)?\(\s*"(powershell|tasklist|taskkill)|\["tasklist"/);
+    }
   });
 });
 
@@ -50,17 +64,25 @@ describe("vpm upgrade spec (P1-1)", () => {
   it("requires a project", () => {
     expect(() => vpmActionSpec("upgrade", {})).toThrow(/project/);
   });
+
+  it("refuses a version or prerelease without a package: every package would be upgraded", () => {
+    for (const extra of [{ version: "1.2.3" }, { prerelease: true }]) {
+      expect(() => vpmActionSpec("upgrade", { project: "C:/proj", ...extra })).toThrow(
+        /need 'package'/,
+      );
+    }
+  });
 });
 
 describe("derived library clean (P1-2)", () => {
-  it("removes Bee and ScriptAssemblies but never PackageCache", () => {
+  it("removes Bee and ScriptAssemblies but never PackageCache", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-clean-"));
     try {
       for (const d of ["Bee", "ScriptAssemblies", "PackageCache"]) {
         fs.mkdirSync(path.join(tmp, "Library", d), { recursive: true });
         fs.writeFileSync(path.join(tmp, "Library", d, "x.bin"), "x");
       }
-      const out = cleanDerivedLibrary(tmp);
+      const out = await cleanDerivedLibrary(tmp);
       expect(out.cleaned.sort()).toEqual(["Library/Bee", "Library/ScriptAssemblies"]);
       expect(fs.existsSync(path.join(tmp, "Library", "PackageCache"))).toBe(true);
       expect(fs.existsSync(path.join(tmp, "Library", "Bee"))).toBe(false);
@@ -70,10 +92,10 @@ describe("derived library clean (P1-2)", () => {
     }
   });
 
-  it("reports absent targets instead of failing", () => {
+  it("reports absent targets instead of failing", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-clean2-"));
     try {
-      const out = cleanDerivedLibrary(tmp);
+      const out = await cleanDerivedLibrary(tmp);
       expect(out.cleaned).toEqual([]);
       expect(out.absent.sort()).toEqual(["Library/Bee", "Library/ScriptAssemblies"]);
     } finally {
@@ -125,19 +147,41 @@ describe("UnityLockfile stage (F-1, 2.6.1)", () => {
     else process.env.UNITY_MCP_REGISTRY_DIR = saved;
   });
 
-  it("reports open via Temp/UnityLockfile when the registry has no entry (Safe Mode case)", () => {
+  it.skipIf(process.platform === "win32")("reports open via Temp/UnityLockfile when the registry has no entry (Safe Mode case)", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-lock-"));
     try {
       const proj = path.join(tmp, "Proj");
       fs.mkdirSync(path.join(proj, "Temp"), { recursive: true });
       fs.writeFileSync(path.join(proj, "Temp", "UnityLockfile"), "");
       process.env.UNITY_MCP_REGISTRY_DIR = path.join(tmp, "no-registry");
-      expect(unityLockfilePresent(proj)).toBe(true);
+      expect(unityLockHeld(proj)).toBe(true);
       const res = editorOpenOn(proj);
       expect(res.open).toBe(true);
       expect(res.source).toBe("lockfile");
       expect(res.pid).toBeUndefined();
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("tells a held lock from one that a crash left behind", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-lock4-"));
+    const lock = path.join(tmp, "Temp", "UnityLockfile");
+    fs.mkdirSync(path.dirname(lock));
+    fs.writeFileSync(lock, "");
+    expect(unityLockHeld(tmp)).toBe(false);
+    const unity = spawn(windowsProgram("powershell"), [
+      "-NoProfile",
+      "-Command",
+      `$f = [IO.File]::Open('${lock}', 'Open', 'ReadWrite', 'None'); 'held'; Start-Sleep 60`,
+    ]);
+    try {
+      await once(unity.stdout, "data");
+      expect(unityLockHeld(tmp)).toBe(true);
+      expect(editorOpenOn(tmp)).toEqual({ open: true, source: "lockfile" });
+    } finally {
+      unity.kill();
+      await once(unity, "close");
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
@@ -170,15 +214,15 @@ describe("UnityLockfile stage (F-1, 2.6.1)", () => {
       const proj = path.join(tmp, "Proj");
       fs.mkdirSync(proj, { recursive: true });
       process.env.UNITY_MCP_REGISTRY_DIR = path.join(tmp, "no-registry");
-      expect(unityLockfilePresent(proj)).toBe(false);
+      expect(unityLockHeld(proj)).toBe(false);
       expect(editorOpenOn(proj).open).toBe(false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it("OS scan returns undefined for a project no Unity process has open", () => {
-    expect(findUnityPidByProject("Z:/no/such/unitymcp-f1-project")).toBeUndefined();
+  it("OS scan returns undefined for a project no Unity process has open", async () => {
+    expect(await findUnityPidByProject("Z:/no/such/unitymcp-f1-project")).toBeUndefined();
   });
 });
 
@@ -224,48 +268,17 @@ describe("OS-scan editor pick (F-7, 2.6.3)", () => {
   it("handles unquoted -projectPath values", () => {
     const lines = [{ pid: 7, cmd: "Unity.exe -projectPath C:/proj/nospace -other x" }];
     expect(pickUnityEditorPid(lines, "C:\\proj\\nospace")).toBe(7);
+    // Unity Hub quotes a path with a space, but not one with a full-width space.
+    const wide = [{ pid: 8, cmd: "Unity.exe -projectPath C:\\VRChat\\私の\u3000アバター -useHub" }];
+    expect(pickUnityEditorPid(wide, "C:/VRChat/私の\u3000アバター")).toBe(8);
   });
 });
 
-describe("unity_editor resolution helpers (P1-3)", () => {
-  const savedVcc = process.env.UNITY_MCP_VCC_SETTINGS;
+describe("editor registry reads (P1-3)", () => {
   const savedReg = process.env.UNITY_MCP_REGISTRY_DIR;
   afterEach(() => {
-    if (savedVcc === undefined) delete process.env.UNITY_MCP_VCC_SETTINGS;
-    else process.env.UNITY_MCP_VCC_SETTINGS = savedVcc;
     if (savedReg === undefined) delete process.env.UNITY_MCP_REGISTRY_DIR;
     else process.env.UNITY_MCP_REGISTRY_DIR = savedReg;
-  });
-
-  it("reads m_EditorVersion and resolves the exe through VCC settings", () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-editor-"));
-    try {
-      const proj = path.join(tmp, "Proj");
-      fs.mkdirSync(path.join(proj, "ProjectSettings"), { recursive: true });
-      fs.writeFileSync(
-        path.join(proj, "ProjectSettings", "ProjectVersion.txt"),
-        "m_EditorVersion: 2022.3.22f1\n",
-      );
-      expect(projectEditorVersion(proj)).toBe("2022.3.22f1");
-
-      const exe = path.join(tmp, "editors", "2022.3.22f1", "Editor", "Unity.exe");
-      fs.mkdirSync(path.dirname(exe), { recursive: true });
-      fs.writeFileSync(exe, "");
-      const settings = path.join(tmp, "settings.json");
-      fs.writeFileSync(settings, JSON.stringify({ unityEditors: [exe] }));
-      process.env.UNITY_MCP_VCC_SETTINGS = settings;
-
-      const hit = resolveUnityExe(proj);
-      expect(hit.exe).toBe(exe);
-      expect(hit.source).toBe("vcc.unityEditors");
-      expect(hit.version).toBe("2022.3.22f1");
-
-      const explicitMissing = resolveUnityExe(proj, path.join(tmp, "nope.exe"));
-      expect(explicitMissing.exe).toBeNull();
-      expect(explicitMissing.source).toBe("editor_path");
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
   });
 
   it("lists registry entries with liveness and skips corrupt files", () => {

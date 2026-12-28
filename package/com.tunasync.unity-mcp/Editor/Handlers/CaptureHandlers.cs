@@ -3,7 +3,9 @@
 // Captures require a GPU: under -nographics rendering throws, which is caught
 // and surfaced as a clear HANDLER_EXCEPTION (real use is a GUI editor).
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -24,7 +26,7 @@ namespace TunaSync.UnityMCP.Editor
 
         // ---- camera.capture -------------------------------------------------
 
-        private static Task<object> CameraCapture(JObject p, RequestContext ctx)
+        private static async Task<object> CameraCapture(JObject p, RequestContext ctx)
         {
             string view = ReadString(p, "view") ?? "scene";
             if (view != "scene" && view != "game" && view != "camera")
@@ -34,22 +36,54 @@ namespace TunaSync.UnityMCP.Editor
             }
             string target = ReadString(p, "target");
             string focusTarget = ReadString(p, "focusTarget");
+            if (view != "scene" && !string.IsNullOrEmpty(focusTarget))
+            {
+                throw new McpHandlerException(ErrorCodes.InvalidParams,
+                    "camera.capture: focus_target works only with view=scene; view=" + view +
+                    " shows what that camera sees");
+            }
+            if (view != "camera" && !string.IsNullOrEmpty(target))
+            {
+                throw new McpHandlerException(ErrorCodes.InvalidParams,
+                    "camera.capture: target names a camera and works only with view=camera; " +
+                    "to look at an object use view=scene and focus_target");
+            }
+            Vector3? position = ReadPoint(p, "position");
+            Vector3? lookAt = ReadPoint(p, "lookAt");
+            float? fov = ReadFloat(p, "fov");
+            string wrong =
+                position == null ? (lookAt != null || fov != null ? "look_at and fov work only with position" : null) :
+                view != "scene" ? "position takes the picture from a point of its own: leave out view and target" :
+                (lookAt == null) == string.IsNullOrEmpty(focusTarget)
+                    ? "with position, say where to look: either look_at or focus_target" :
+                fov < 1 || fov > 179 ? "fov: 1 to 179 degrees" : null;
+            if (wrong != null) throw new McpHandlerException(ErrorCodes.InvalidParams, "camera.capture: " + wrong);
             int width = Clamp(ReadInt(p, "width", 1280), 16, 4096);
             int height = Clamp(ReadInt(p, "height", 720), 16, 4096);
             string outputPath = ResolveOutputPath(ReadString(p, "outputPath"));
+            JToken preview = p != null ? p["preview"] : null;
 
+            string ndmfPreview = await NdmfPreview.BringUpToDate(ctx.Token);
+            Texture2D picture = null;
             try
             {
-                byte[] png = Render(view, target, focusTarget, width, height);
+                picture = position == null
+                    ? Render(view, target, focusTarget, width, height, ref ndmfPreview)
+                    : RenderFrom(position.Value, lookAt ?? DrawnBounds(Focus(focusTarget)).center,
+                        fov ?? 60f, width, height);
+                byte[] png = picture.EncodeToPNG();
                 Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
                 File.WriteAllBytes(outputPath, png);
-                return Task.FromResult<object>(new
+                return new
                 {
                     path = outputPath,
                     width,
                     height,
                     bytes = png.Length,
-                });
+                    ndmfPreview,
+                    preview = preview != null && preview.Type == JTokenType.Boolean && (bool)preview
+                        ? Preview(picture) : null,
+                };
             }
             catch (McpHandlerException)
             {
@@ -61,13 +95,67 @@ namespace TunaSync.UnityMCP.Editor
                     "camera capture failed (is the editor running with -nographics / headless?): " +
                     ex.GetType().Name + ": " + ex.Message);
             }
+            finally
+            {
+                if (picture != null) UnityEngine.Object.DestroyImmediate(picture);
+            }
         }
 
-        private static byte[] Render(string view, string target, string focusTarget, int width, int height)
+        /// <summary>
+        /// The picture as a JPEG inside the answer: not every client can open the file.
+        /// It is scaled down until all of them take it. Some refuse an answer above
+        /// 1 MB, and some count these characters as tokens, of which they allow 25,000.
+        /// </summary>
+        internal static object Preview(Texture2D picture)
         {
-            GameObject focusGo = string.IsNullOrEmpty(focusTarget)
-                ? null
-                : HandlerUtil.FindSceneObjectByPath(focusTarget) ?? GameObject.Find(focusTarget);
+            const int maxChars = 90000;
+            for (int side = 1024, quality = 80; ; )
+            {
+                float scale = Mathf.Min(1f, side / (float)Mathf.Max(picture.width, picture.height));
+                int width = Mathf.Max(1, Mathf.RoundToInt(picture.width * scale));
+                int height = Mathf.Max(1, Mathf.RoundToInt(picture.height * scale));
+                Texture2D small = Shrink(picture, width, height);
+                string jpeg;
+                try { jpeg = Convert.ToBase64String(small.EncodeToJPG(quality)); }
+                finally { UnityEngine.Object.DestroyImmediate(small); }
+                if (jpeg.Length <= maxChars || side < 200)
+                {
+                    return new { data = jpeg, mimeType = "image/jpeg", width, height };
+                }
+                if (quality > 60) quality = 60;
+                else side = side * 7 / 8;
+            }
+        }
+
+        /// <summary>Halved as often as it takes: one big step would leave out most of the pixels.</summary>
+        private static Texture2D Shrink(Texture2D picture, int width, int height)
+        {
+            RenderTexture before = RenderTexture.active;
+            RenderTexture from = null;
+            try
+            {
+                for (int w = picture.width, h = picture.height; ; )
+                {
+                    w = Mathf.Max(width, (w + 1) / 2);
+                    h = Mathf.Max(height, (h + 1) / 2);
+                    RenderTexture to = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
+                    Graphics.Blit(from != null ? (Texture)from : picture, to);
+                    if (from != null) RenderTexture.ReleaseTemporary(from);
+                    from = to;
+                    if (w == width && h == height) return ReadBack(to);
+                }
+            }
+            finally
+            {
+                RenderTexture.active = before;
+                if (from != null) RenderTexture.ReleaseTemporary(from);
+            }
+        }
+
+        private static Texture2D Render(
+            string view, string target, string focusTarget, int width, int height, ref string ndmfPreview)
+        {
+            GameObject focusGo = string.IsNullOrEmpty(focusTarget) ? null : Focus(focusTarget);
 
             if (view == "scene")
             {
@@ -76,11 +164,12 @@ namespace TunaSync.UnityMCP.Editor
                 {
                     if (focusGo != null)
                     {
-                        sv.Frame(ComputeBounds(focusGo), true);
+                        sv.Frame(DrawnBounds(focusGo), true);
                     }
                     if (sv.camera != null)
                     {
-                        return RenderCameraToPng(sv.camera, width, height);
+                        if (focusGo != null) MoveCameraToView(sv);
+                        return RenderCamera(sv.camera, width, height);
                     }
                 }
                 // No scene view (batchmode/no layout): render a temp camera framing
@@ -101,7 +190,8 @@ namespace TunaSync.UnityMCP.Editor
                     throw new McpHandlerException(ErrorCodes.HandlerException,
                         "camera.capture: no active camera in the scene (view=game)");
                 }
-                return RenderCameraToPng(cam, width, height);
+                ndmfPreview = SeenBy(cam, ndmfPreview);
+                return RenderCamera(cam, width, height);
             }
 
             // view == "camera"
@@ -110,33 +200,100 @@ namespace TunaSync.UnityMCP.Editor
                 throw new McpHandlerException(ErrorCodes.InvalidParams,
                     "camera.capture: 'target' is required when view=camera");
             }
-            GameObject targetGo = HandlerUtil.FindSceneObjectByPath(target) ?? GameObject.Find(target);
+            GameObject targetGo = FirstObject(target);
             Camera targetCam = targetGo != null ? targetGo.GetComponent<Camera>() : null;
             if (targetCam == null)
             {
                 throw new McpHandlerException(ErrorCodes.InvalidParams,
                     "camera.capture: no Camera at '" + target + "'");
             }
-            return RenderCameraToPng(targetCam, width, height);
+            ndmfPreview = SeenBy(targetCam, ndmfPreview);
+            return RenderCamera(targetCam, width, height);
         }
 
-        private static byte[] RenderTempCamera(GameObject focusGo, int width, int height)
+        /// <summary>NDMF draws its preview for a camera that hangs below another object only on the screen.</summary>
+        private static string SeenBy(Camera cam, string ndmfPreview) =>
+            ndmfPreview == null || cam.transform.parent == null ? ndmfPreview :
+            "everything is drawn as it is in the scene: NDMF leaves its preview out of pictures from a camera below " +
+            "another object. With position and look_at, or view=scene, the picture shows it";
+
+        private static GameObject Focus(string pathOrName)
         {
-            Bounds bounds = focusGo != null ? ComputeBounds(focusGo) : ComputeSceneBounds();
+            GameObject found = FirstObject(pathOrName);
+            if (found != null) return found;
+            throw new McpHandlerException(ErrorCodes.InvalidParams,
+                "camera.capture: no object '" + pathOrName + "' in the open scenes (focus_target)");
+        }
+
+        /// <summary>What is drawn of an object; two metres around its place when that is nothing.</summary>
+        private static Bounds DrawnBounds(GameObject go) =>
+            HandlerUtil.DrawnBounds(go) ?? new Bounds(go.transform.position, Vector3.one * 2f);
+
+        /// <summary>
+        /// By path, else by name, inactive ones last. A picture changes nothing, so
+        /// the first of several will do.
+        /// </summary>
+        private static GameObject FirstObject(string pathOrName)
+        {
+            List<GameObject> found = HandlerUtil.FindSceneObjectsByPath(pathOrName);
+            if (found.Count > 0) return found[0];
+            GameObject active = HandlerUtil.FindActive(pathOrName);
+            if (active != null) return active;
+            foreach (GameObject root in HandlerUtil.GetAllSceneRoots())
+            {
+                foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
+                {
+                    if (t.name == pathOrName) return t.gameObject;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Frame changes the view at once, but its camera follows only when the
+        /// window is drawn again - the picture would show the old place.
+        /// </summary>
+        private static void MoveCameraToView(SceneView sv)
+        {
+            Camera cam = sv.camera;
+            float distance = sv.cameraDistance;
+            cam.transform.rotation = sv.rotation;
+            cam.transform.position = sv.pivot - sv.rotation * Vector3.forward * distance;
+            cam.nearClipPlane = Mathf.Min(cam.nearClipPlane, distance * 0.01f);
+            cam.farClipPlane = Mathf.Max(cam.farClipPlane, distance * 10f);
+            if (cam.orthographic) cam.orthographicSize = sv.size;
+        }
+
+        private static Texture2D RenderTempCamera(GameObject focusGo, int width, int height)
+        {
+            Bounds bounds = focusGo != null ? DrawnBounds(focusGo) : ComputeSceneBounds();
+            float radius = bounds.extents.magnitude;
+            if (radius < 0.001f) radius = 1f;
+            Vector3 direction = new Vector3(1f, 0.8f, -1f).normalized;
+            return RenderFrom(bounds.center + direction * radius * 2.2f, bounds.center, 60f, width, height);
+        }
+
+        /// <summary>What a camera at this point sees. The Scene view and the scene's cameras stay as they are.</summary>
+        private static Texture2D RenderFrom(Vector3 position, Vector3 aim, float fov, int width, int height)
+        {
+            float distance = Vector3.Distance(position, aim);
+            if (distance < 0.001f)
+            {
+                throw new McpHandlerException(ErrorCodes.InvalidParams,
+                    "camera.capture: position is the very point to look at");
+            }
             GameObject go = new GameObject("UnityMCP_CaptureCamera");
             go.hideFlags = HideFlags.HideAndDontSave;
             try
             {
                 Camera cam = go.AddComponent<Camera>();
                 cam.clearFlags = CameraClearFlags.Skybox;
-                float radius = bounds.extents.magnitude;
-                if (radius < 0.001f) radius = 1f;
-                Vector3 direction = new Vector3(1f, 0.8f, -1f).normalized;
-                cam.transform.position = bounds.center + direction * radius * 2.2f;
-                cam.transform.LookAt(bounds.center);
+                cam.fieldOfView = fov;
+                cam.transform.position = position;
+                cam.transform.LookAt(aim);
                 cam.nearClipPlane = 0.01f;
-                cam.farClipPlane = Mathf.Max(1000f, radius * 10f);
-                return RenderCameraToPng(cam, width, height);
+                cam.farClipPlane = Mathf.Max(1000f, distance * 5f);
+                return RenderCamera(cam, width, height);
             }
             finally
             {
@@ -144,46 +301,64 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static byte[] RenderCameraToPng(Camera cam, int width, int height)
+        private static Texture2D RenderCamera(Camera cam, int width, int height)
         {
             RenderTexture rt = new RenderTexture(width, height, 24, RenderTextureFormat.ARGB32);
             RenderTexture prevTarget = cam.targetTexture;
-            RenderTexture prevActive = RenderTexture.active;
-            Texture2D tex = null;
+            List<SkinnedMeshRenderer> fresh = PoseOnRender();
             try
             {
                 cam.targetTexture = rt;
                 cam.Render();
-                RenderTexture.active = rt;
-                tex = new Texture2D(width, height, TextureFormat.RGBA32, false);
-                tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-                tex.Apply();
-                return tex.EncodeToPNG();
+                return ReadBack(rt);
             }
             finally
             {
+                foreach (SkinnedMeshRenderer mesh in fresh) mesh.forceMatrixRecalculationPerRender = false;
                 cam.targetTexture = prevTarget;
                 cam.ResetAspect();
-                RenderTexture.active = prevActive;
-                if (tex != null) UnityEngine.Object.DestroyImmediate(tex);
                 rt.Release();
                 UnityEngine.Object.DestroyImmediate(rt);
             }
         }
 
-        private static Bounds ComputeBounds(GameObject go)
+        /// <summary>What a render texture shows, as a picture that can be written to a file. The caller destroys it.</summary>
+        private static Texture2D ReadBack(RenderTexture from)
         {
-            Renderer[] renderers = go.GetComponentsInChildren<Renderer>(true);
-            if (renderers.Length == 0)
+            RenderTexture before = RenderTexture.active;
+            Texture2D picture = new Texture2D(from.width, from.height, TextureFormat.RGBA32, false);
+            try
             {
-                return new Bounds(go.transform.position, Vector3.one * 2f);
+                RenderTexture.active = from;
+                picture.ReadPixels(new Rect(0, 0, from.width, from.height), 0, 0);
+                picture.Apply();
+                return picture;
             }
-            Bounds bounds = renderers[0].bounds;
-            for (int i = 1; i < renderers.Length; i++)
+            finally
             {
-                bounds.Encapsulate(renderers[i].bounds);
+                RenderTexture.active = before;
             }
-            return bounds;
+        }
+
+        /// <summary>
+        /// Unity poses skinned meshes once per frame, and an idle editor draws no
+        /// frame after a script moved the bones: without this the picture shows
+        /// the old pose. Returns the meshes to set back. With a preview (NDMF) it is
+        /// the meshes of the hidden scene that are drawn.
+        /// </summary>
+        private static List<SkinnedMeshRenderer> PoseOnRender()
+        {
+            List<SkinnedMeshRenderer> changed = new List<SkinnedMeshRenderer>();
+            foreach (GameObject root in HandlerUtil.GetAllSceneRoots(alsoHidden: true))
+            {
+                foreach (SkinnedMeshRenderer mesh in root.GetComponentsInChildren<SkinnedMeshRenderer>())
+                {
+                    if (mesh.forceMatrixRecalculationPerRender) continue;
+                    mesh.forceMatrixRecalculationPerRender = true;
+                    changed.Add(mesh);
+                }
+            }
+            return changed;
         }
 
         private static Bounds ComputeSceneBounds()
@@ -296,6 +471,29 @@ namespace TunaSync.UnityMCP.Editor
             if (t == null || t.Type == JTokenType.Null) return fallback;
             try { return t.Value<int>(); }
             catch { return fallback; }
+        }
+
+        private static bool IsNumber(JToken t) => t.Type == JTokenType.Integer || t.Type == JTokenType.Float;
+
+        private static float? ReadFloat(JObject p, string name)
+        {
+            JToken t = p != null ? p[name] : null;
+            if (t == null || t.Type == JTokenType.Null) return null;
+            if (IsNumber(t)) return t.Value<float>();
+            throw new McpHandlerException(ErrorCodes.InvalidParams, "camera.capture: '" + name + "' must be a number");
+        }
+
+        private static Vector3? ReadPoint(JObject p, string name)
+        {
+            JToken t = p != null ? p[name] : null;
+            if (t == null || t.Type == JTokenType.Null) return null;
+            JArray a = t as JArray;
+            if (a != null && a.Count == 3 && a.All(IsNumber))
+            {
+                return new Vector3(a[0].Value<float>(), a[1].Value<float>(), a[2].Value<float>());
+            }
+            throw new McpHandlerException(ErrorCodes.InvalidParams,
+                "camera.capture: '" + name + "' must be a point in the scene, [x, y, z]");
         }
 
         private static int Clamp(int value, int min, int max)

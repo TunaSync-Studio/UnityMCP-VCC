@@ -2,12 +2,13 @@
 // executor supports it, domain reloads).
 // - All state transitions, executor code and SessionState persistence run on
 //   the MAIN thread (executors are launched through MainThreadPump; awaits
-//   resume on the Unity SynchronizationContext). SummaryObject is the only
-//   transport-thread reader and touches no Unity API.
+//   resume on the Unity SynchronizationContext). SummaryObject, GetRecord and
+//   AllRecords are read on transport threads and touch no Unity API.
 // - Records persist as one JSON blob under SessionState key
 //   "TunaSync.UnityMCP.Jobs.v1" (every state change; progress throttled 1/s).
-//   Terminal jobs prune to the newest 20; blob capped at 256 KB by dropping
-//   oldest terminal records first, then stripping result payloads.
+//   Terminal jobs prune to the newest 20; blob capped at 256 KB: first the
+//   results that do not fit any more go, from the newest job on, then the
+//   oldest terminal records.
 // - After a reload, running jobs whose executor CanResume are resumed;
 //   everything else running/pending is failed JOB_NOT_RESUMABLE.
 using System;
@@ -57,6 +58,8 @@ namespace TunaSync.UnityMCP.Editor
         public readonly string JobId;
         public readonly JObject Params;
         public readonly CancellationToken Token;
+        /// <summary>The phase that was reported last.</summary>
+        internal string Phase { get; private set; }
         private readonly Action<double?, string, string> _report;
 
         internal JobContext(string jobId, JObject prm, CancellationToken token, Action<double?, string, string> report)
@@ -69,6 +72,7 @@ namespace TunaSync.UnityMCP.Editor
 
         public void Report(double? pct = null, string message = null, string phase = null)
         {
+            if (phase != null) Phase = phase;
             if (_report != null) _report(pct, message, phase);
         }
     }
@@ -86,7 +90,7 @@ namespace TunaSync.UnityMCP.Editor
     {
         private const string BlobKey = "TunaSync.UnityMCP.Jobs.v1";
         private const int MaxTerminalKept = 20;
-        private const int MaxBlobChars = 256 * 1024;
+        internal const int MaxBlobChars = 256 * 1024;
         private static readonly long ThrottleTicks = TimeSpan.TicksPerSecond; // 1/s
 
         private sealed class JobEntry
@@ -214,12 +218,14 @@ namespace TunaSync.UnityMCP.Editor
             return signalled;
         }
 
+        /// <summary>Any thread.</summary>
         public static JobRecord GetRecord(string jobId)
         {
             JobEntry entry;
             return jobId != null && _jobs.TryGetValue(jobId, out entry) ? entry.Record : null;
         }
 
+        /// <summary>Any thread.</summary>
         public static JobRecord[] AllRecords()
         {
             List<JobRecord> records = new List<JobRecord>();
@@ -267,28 +273,12 @@ namespace TunaSync.UnityMCP.Editor
                 PersistedBlob blob = new PersistedBlob();
                 foreach (JobEntry entry in _jobs.Values)
                 {
-                    blob.Jobs.Add(new PersistedJob { Record = entry.Record, Params = entry.Params });
+                    // What a finished job was asked for only takes the room of the results.
+                    bool over = JobState.IsTerminal(entry.Record.State);
+                    blob.Jobs.Add(new PersistedJob { Record = entry.Record, Params = over ? null : entry.Params });
                 }
                 blob.Jobs.Sort((a, b) => string.CompareOrdinal(a.Record.StartedAt, b.Record.StartedAt));
-
-                string json = Protocol.Serialize(blob);
-                while (json.Length > MaxBlobChars && RemoveOldestTerminal(blob))
-                {
-                    json = Protocol.Serialize(blob);
-                }
-                if (json.Length > MaxBlobChars)
-                {
-                    for (int i = 0; i < blob.Jobs.Count; i++)
-                    {
-                        blob.Jobs[i] = new PersistedJob
-                        {
-                            Record = StrippedClone(blob.Jobs[i].Record),
-                            Params = null,
-                        };
-                    }
-                    json = Protocol.Serialize(blob);
-                }
-                SessionState.SetString(BlobKey, json);
+                SessionState.SetString(BlobKey, Pack(blob));
             }
             catch (Exception ex)
             {
@@ -300,9 +290,27 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
+        /// <summary>The blob as JSON, with as much in it as fits into MaxBlobChars.</summary>
+        internal static string Pack(PersistedBlob blob)
+        {
+            string json = Protocol.Serialize(blob);
+            if (json.Length <= MaxBlobChars) return json;
+            DropOldResults(blob, json.Length);
+            json = Protocol.Serialize(blob);
+            while (json.Length > MaxBlobChars && RemoveOldestTerminal(blob)) json = Protocol.Serialize(blob);
+            if (json.Length <= MaxBlobChars) return json;
+            foreach (PersistedJob job in blob.Jobs)
+            {
+                job.Record = StrippedClone(job.Record);
+                job.Params = null;
+            }
+            return Protocol.Serialize(blob);
+        }
+
         /// <summary>
-        /// MAIN thread, Bootstrap, after the TCP host started. Restores the
-        /// blob; resumes what CanResume, fails the rest JOB_NOT_RESUMABLE.
+        /// MAIN thread, Bootstrap, before the TCP host starts: the first thing a
+        /// client asks after a reload is how its job ended. Restores the blob;
+        /// resumes what CanResume, fails the rest JOB_NOT_RESUMABLE.
         /// </summary>
         public static void RestoreAfterReload()
         {
@@ -312,7 +320,7 @@ namespace TunaSync.UnityMCP.Editor
             PersistedBlob blob;
             try
             {
-                blob = JsonConvert.DeserializeObject<PersistedBlob>(json, Protocol.JsonSettings);
+                blob = Protocol.Deserialize<PersistedBlob>(json, maxDepth: null);
             }
             catch (Exception ex)
             {
@@ -343,9 +351,10 @@ namespace TunaSync.UnityMCP.Editor
                     continue;
                 }
 
-                IJobExecutor executor;
+                IJobExecutor executor = null;
                 bool canResume = false;
-                if (_executors.TryGetValue(record.Method, out executor))
+                // Without Params what the job was asked for was too long to keep (Pack).
+                if (pj.Params != null && _executors.TryGetValue(record.Method, out executor))
                 {
                     try { canResume = executor.CanResume(record); }
                     catch { canResume = false; }
@@ -363,10 +372,11 @@ namespace TunaSync.UnityMCP.Editor
                 {
                     record.State = JobState.Failed;
                     record.Error = ErrorObj.Make(ErrorCodes.JobNotResumable,
-                        "job did not survive the domain reload");
+                        "job did not survive the domain reload." +
+                        UploadArmClaim.Aftermath(record.Method, record.Phase));
                     record.UpdatedAt = NowIso();
                     entry.Terminal.TrySetResult(record);
-                    Broadcast(EventKind.JobTerminal, record);
+                    if (record.Method == "vrc.upload") UploadPermission.EndedByReload(record.JobId, record.Phase);
                 }
             }
 
@@ -393,6 +403,7 @@ namespace TunaSync.UnityMCP.Editor
             JobContext ctx = new JobContext(record.JobId, entry.Params, entry.Cts.Token,
                 (pct, message, phase) => ReportProgress(entry, pct, message, phase));
 
+            DelayedCalls.Begin();
             try
             {
                 object result = resume ? await executor.Resume(record, ctx) : await executor.Run(ctx);
@@ -403,7 +414,7 @@ namespace TunaSync.UnityMCP.Editor
                 if (entry.Cts.IsCancellationRequested)
                 {
                     SetTerminal(entry, JobState.Cancelled, null,
-                        ErrorObj.Make(ErrorCodes.Cancelled, "job cancelled"));
+                        ErrorObj.Make(ErrorCodes.Cancelled, "job cancelled."));
                 }
                 else
                 {
@@ -420,6 +431,10 @@ namespace TunaSync.UnityMCP.Editor
                 ErrorObj err = ErrorObj.Make(ErrorCodes.HandlerException, ex.Message);
                 err.UnityStack = FirstLine(ex.StackTrace);
                 SetTerminal(entry, JobState.Failed, null, err);
+            }
+            finally
+            {
+                DelayedCalls.End();
             }
         }
 
@@ -460,10 +475,12 @@ namespace TunaSync.UnityMCP.Editor
         {
             JobRecord record = entry.Record;
             if (JobState.IsTerminal(record.State)) return;
-            record.State = state;
+            if (error != null) error.Message += UploadArmClaim.Aftermath(record.Method, record.Phase);
             record.Result = result;
             record.Error = error;
+            if (state == JobState.Completed) record.Pct = 100;
             record.UpdatedAt = NowIso();
+            Volatile.Write(ref record.State, state); // last: job.status may read at any time
 
             PruneTerminalsInMemory();
             PersistNow();
@@ -497,6 +514,41 @@ namespace TunaSync.UnityMCP.Editor
             {
                 JobEntry removed;
                 _jobs.TryRemove(terminal[i].Record.JobId, out removed);
+            }
+        }
+
+        /// <summary>
+        /// The newest result is the one that somebody still waits for: from there on,
+        /// each stays that fits into what is left. The records of the others stay, so
+        /// that "how did my job end" has an answer after the reload.
+        /// </summary>
+        private static void DropOldResults(PersistedBlob blob, int length)
+        {
+            const int small = 1024;
+            const int note = 128; // more than the text in its place
+            List<PersistedJob> jobs = new List<PersistedJob>(blob.Jobs);
+            jobs.Sort((a, b) => string.CompareOrdinal(b.Record.UpdatedAt, a.Record.UpdatedAt));
+            int[] lengths = new int[jobs.Count];
+            int room = MaxBlobChars - length;
+            for (int i = 0; i < lengths.Length; i++)
+            {
+                lengths[i] = Protocol.Serialize(new object[] { jobs[i].Record.Result, jobs[i].Record.Error }).Length;
+                if (lengths[i] > small) room += lengths[i] - note;
+            }
+            for (int i = 0; i < lengths.Length; i++)
+            {
+                if (lengths[i] <= small) continue;
+                if (lengths[i] - note <= room)
+                {
+                    room -= lengths[i] - note;
+                    continue;
+                }
+                JobRecord record = StrippedClone(jobs[i].Record);
+                record.Result = new JObject
+                {
+                    ["dropped"] = lengths[i] + " characters were too long to keep over a script reload",
+                };
+                jobs[i].Record = record;
             }
         }
 
@@ -559,13 +611,13 @@ namespace TunaSync.UnityMCP.Editor
             return line.Length > 0 ? line : null;
         }
 
-        private sealed class PersistedJob
+        internal sealed class PersistedJob
         {
             [JsonProperty("record")] public JobRecord Record;
             [JsonProperty("params", NullValueHandling = NullValueHandling.Ignore)] public JObject Params;
         }
 
-        private sealed class PersistedBlob
+        internal sealed class PersistedBlob
         {
             [JsonProperty("jobs")] public List<PersistedJob> Jobs = new List<PersistedJob>();
         }

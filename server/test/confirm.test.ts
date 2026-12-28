@@ -15,8 +15,6 @@ import { MockPlugin, type MockPluginOptions } from "./mock-plugin.js";
 
 interface Harness {
   mock: MockPlugin;
-  /** Pinned into cfg so the real %LOCALAPPDATA% arm state can never leak in. */
-  armFile: string;
   callTool: (name: string, args: Record<string, unknown>) => Promise<CallToolResult>;
   cleanup: () => Promise<void>;
 }
@@ -25,12 +23,10 @@ async function setup(mockOpts?: Partial<MockPluginOptions>): Promise<Harness> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-confirm-"));
   const mock = new MockPlugin({ registryDir: tmp, ...mockOpts });
   await mock.start();
-  const armFile = path.join(tmp, "vrc-upload.arm");
   const cfg: Config = {
     projectSelector: undefined,
     registryDir: tmp,
     defaultTimeoutMs: 5000,
-    armFile,
   };
   const pool = new ProjectPool(cfg);
   const recipes = new RecipeLibrary(path.join(tmp, "no-recipes-here"));
@@ -40,7 +36,6 @@ async function setup(mockOpts?: Partial<MockPluginOptions>): Promise<Harness> {
   await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
   return {
     mock,
-    armFile,
     callTool: async (name, args) =>
       (await mcp.callTool({ name, arguments: args }, undefined, {})) as CallToolResult,
     cleanup: async () => {
@@ -75,11 +70,10 @@ describe("vrc_upload confirmation gate", () => {
     expect(h.mock.received.reqs.some((r) => r.method === "job.submit")).toBe(false);
   });
 
-  it("passes confirm through when the caller opts in (and is armed)", async () => {
-    // A plugin that claims the arm itself; older plugins are refused before
-    // submit (arm.test.ts covers both the arm gate and that refusal).
-    h = await setup({ features: ["vrcUploadArmClaim"] });
-    fs.writeFileSync(h.armFile, "armed by test"); // human arm gate is covered in arm.test.ts
+  it("passes confirm through when the caller opts in", async () => {
+    // A plugin that asks for a person's permission itself; older plugins are
+    // refused before submit (permission.test.ts covers both).
+    h = await setup({ features: ["vrcUploadArmClaim", "vrcUploadVerified"] });
     await h.callTool("vrc_upload", {
       target: "avatar",
       dry_run: false,

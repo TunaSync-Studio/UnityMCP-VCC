@@ -129,6 +129,7 @@ export type ErrorCode =
   | "DOMAIN_RELOAD"
   | "BUSY_MODAL"
   | "PLAY_MODE_ACTIVE"
+  | "PERMISSION_REQUIRED"
   | "LEASE_HELD"
   | "LEASE_LOST"
   | "JOB_NOT_FOUND"

@@ -6,9 +6,9 @@ using NUnit.Framework;
 
 namespace TunaSync.UnityMCP.Editor.Tests
 {
-    // The plugin is the single consumer of the human VRChat upload arm (the
-    // npm server only pre-checks it). These guard the claim itself: one arm =
-    // one attempt, also when attempts race (L-3), and fail-safe otherwise.
+    // The plugin is the single consumer of the human VRChat upload arm. These
+    // guard the claim itself: one arm = one attempt, also when attempts race
+    // (L-3), and fail-safe otherwise.
     public sealed class UploadArmClaimTests
     {
         private string dir;
@@ -41,7 +41,7 @@ namespace TunaSync.UnityMCP.Editor.Tests
         public void WelcomeAdvertisesTheArmClaim()
         {
             // The server submits real uploads only to plugins that advertise
-            // this exact string (server/src/armGate.ts ARM_CLAIM_FEATURE).
+            // this exact string (server/src/pluginFeatures.ts ARM_CLAIM_FEATURE).
             CollectionAssert.Contains(SysHandlers.BuildFeatures(), "vrcUploadArmClaim");
         }
 
@@ -194,6 +194,20 @@ namespace TunaSync.UnityMCP.Editor.Tests
             Assert.IsNull(UploadArmClaim.TryClaim(arm, 30));
             UploadArmClaim.ClearLeftoverLock(arm); // nothing left to clear: no-op
             Assert.AreEqual(0, Directory.GetFiles(dir).Length);
+        }
+
+        // Before 2.7.0 a real upload that broke off midway read like any other failed job.
+        [TestCase("vrc.upload", "metadata", "")]
+        [TestCase("vrc.upload", null, "")]
+        [TestCase("vrc.upload", "build", "had not reported the start of the upload")]
+        [TestCase("vrc.upload", "upload", "check the content")]
+        [TestCase("vrc.upload", "verify", "check the content")]
+        [TestCase("eval.run", "upload", "")]
+        public void AnUploadThatBreaksOffSaysWhatItMayHaveLeft(string method, string phase, string expected)
+        {
+            string text = UploadArmClaim.Aftermath(method, phase);
+            StringAssert.Contains(expected, text);
+            Assert.AreEqual(expected.Length > 0, text.Contains("permission for this upload is used up"));
         }
 
         [Test]

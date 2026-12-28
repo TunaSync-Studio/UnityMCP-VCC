@@ -2,9 +2,9 @@
 name: spline_audit
 old_tool: spline_audit
 request_type: splineAudit
-description: "SplineContainer count"
+description: "List the spline containers in the open scenes."
 category: splines
-tags: [unity]
+tags: [spline, curve, list]
 params: []
 kind: recipe
 sync: sync
@@ -12,9 +12,10 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from Phase11DHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try { var splineType = FindType("UnityEngine.Splines.SplineContainer"); int count = splineType != null ? UnityEngine.Object.FindObjectsByType(splineType, FindObjectsSortMode.None).Length : 0; return new { success = true, splineContainerCount = count }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+var type = T("UnityEngine.Splines.SplineContainer");
+if (type == null) return new { success = false, error = "the package Splines is not in this project" };
+var found = UnityEngine.Object.FindObjectsByType(type, FindObjectsInactive.Include, FindObjectsSortMode.None).OfType<Component>().ToList();
+return new { success = true, count = found.Count, type = type.FullName, objects = found.Select(c => new { path = At(c.transform), component = c.GetType().Name, active = c.gameObject.activeInHierarchy }).OrderBy(c => c.path).Take(100).ToArray() };
 ```

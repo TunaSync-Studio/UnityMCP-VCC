@@ -7,13 +7,12 @@ Two pieces: a Unity **package** (in your project) and a tiny **MCP server**
 repository entry, plus a one-time consent click in the editor.
 
 > **Requirements / status**: Windows, Unity **2022.3** (verified on
-> 2022.3.22f1), Node.js 20+. This tool lets an AI run arbitrary C# in your
-> editor — use it on projects under version control. Real `vrc_upload`
-> publishing is double-gated: `confirm:true` **plus** a human-created
-> one-shot arm file (`tools/arm-vrc-upload.bat`); `dry_run` and the real
-> path are both live-verified. For screen-shared sessions,
-> `UNITY_MCP_STREAM_MODE=1` locks destructive/publishing tools and masks
-> paths (`docs/STREAMING.md`). See the README's "Before you install" section.
+> 2022.3.22f1), Node.js 20.19+. This tool lets an AI run arbitrary C# in your
+> editor — use it on projects under version control. A real `vrc_upload` is
+> double-gated: `confirm:true` **plus** the permission of a person. For
+> screen-shared sessions, `UNITY_MCP_STREAM_MODE=1` locks
+> destructive/publishing tools and masks paths (`docs/STREAMING.md`). See the
+> README's "Before you install" section.
 
 ## 1. Unity package
 
@@ -38,11 +37,10 @@ https://github.com/TunaSync-Studio/UnityMCP-VCC.git?path=/package/com.tunasync.u
 
 ### First launch
 
-The first time the package loads in a project, Unity shows a one-time
-dialog: *"Enable the local MCP bridge (listens on 127.0.0.1 only) for this
-project?"* — click **Enable**. That's the only click for that project
-(consent is per user × per project). After that the bridge starts silently
-with the editor.
+The first time the package loads in a project, Unity asks once: *"Enable the
+MCP bridge for this project?"* — click **Enable**. That's the only click for
+that project (consent is per user × per project). After that the bridge starts
+silently with the editor.
 
 - Change your mind later: `Tools > TunaSync Unity MCP > Creator Console`
   (enable/disable buttons) or drop a `UnityMCP.disabled` file at the
@@ -51,7 +49,7 @@ with the editor.
 
 ## 2. MCP server (your AI client)
 
-Requires Node.js 20+.
+Requires Node.js 20.19 or newer.
 
 **Claude Code**
 
@@ -99,22 +97,46 @@ paths. The default output omits those details and never prints registry tokens.
    `Tools > TunaSync Unity MCP > Creator Console` if curious).
 2. Talk to your AI. `unity_health_check` confirms the link; from there:
    `execute_editor_command` (run C# in the editor), `get_editor_state`,
-   `scene_query`, `camera_capture`, `find_recipe` (412 ready-made
-   editor operations), and for VRChat projects `vrc_avatar_audit`,
+   `scene_query`, `camera_capture`, `find_recipe` (412 recipes: C# to
+   run by name, and notes), and for VRChat projects `vrc_avatar_audit`,
    `ndmf_bake_run`, `vrc_upload {dry_run:true}`.
+3. **Without a running editor**, `vcc_project` (project list, installed
+   packages) and `vpm_manage` (add / update packages, create projects) work
+   too. `vpm_manage` needs [vrc-get](https://github.com/vrc-get/vrc-get); for
+   projects with VRChat's Unity 6 beta SDK that is 1.10.0-beta.1 or newer.
 
 Editor start order doesn't matter — the server discovers running editors
 automatically (multiple projects at once are fine; pass `project` to pick).
 
-## Updating the server
+## If it does not connect
 
-MCP clients fetch the tool list **once, when the client session connects**.
-After updating the server (new `npx` version / new build), restart or
-reconnect your MCP client session (`/mcp` reconnect in Claude Code) —
-otherwise the client keeps serving the old tool descriptions and may reject
-newer parameters with "Input validation error" even though the server
-supports them. `unity_health_check` prints `server:{version, build, pid,
-startedAt}` so you can always confirm which build actually answered.
+Ask your AI for `unity_health_check`, or run `npx -y tunasync-unity-mcp doctor`.
+For every Unity editor that is open, they say what is missing. The usual reasons:
+
+- **Not enabled yet**: press **Enable** in the window that Unity shows, or choose
+  `Tools > TunaSync Unity MCP > Enable For This Project`.
+- **There is no menu `Tools > TunaSync Unity MCP`**: the package is not in this
+  project (VCC > Manage Project), or a script has a compile error. Unity then loads
+  no new plugin; fix the red errors in the Console first.
+- **Unity shows a dialog, or is still importing**: answer it, or wait.
+- **The AI does not know the tools**: restart the AI client after you registered the
+  server.
+
+## Updating
+
+Update both sides, so that they are on the same release:
+
+1. **Unity package**: VCC → Manage Project → update **TunaSync Unity MCP**.
+   If Unity was open meanwhile, click on its window once: that is when it takes the new
+   version in.
+2. **Server**: restart or reconnect your MCP client session (`/mcp` reconnect
+   in Claude Code). `npx` then fetches the newest version.
+
+MCP clients fetch the tool list **once, when the client session connects**:
+without the restart, the client keeps the old tool descriptions and may reject
+newer parameters with "Input validation error". `unity_health_check` prints
+`server:{version, build, pid, startedAt}` and the plugin's version, so you can
+always see which build answered.
 
 ## Security model
 
@@ -122,6 +144,8 @@ startedAt}` so you can always confirm which build actually answered.
   nothing to the network and sends no telemetry. (Real `vrc_upload`
   publishing talks to VRChat through the VRC SDK, and `npx` fetches the
   server package from npm — those are the callers' own network actions.)
+  What the assistant asks for (file contents, logs, pictures of the scene) goes to
+  the AI service that your client uses.
 - Framed connections must present a per-session token that lives in a file
   only your OS user can read — processes running as other OS users on a
   shared machine can't attach. (Anything running as *your* user or as
@@ -130,14 +154,17 @@ startedAt}` so you can always confirm which build actually answered.
 - The AI can execute C# in your editor **only after** you enabled the
   bridge for that project and configured an MCP client yourself.
 
-## Arming a real VRChat upload (no repo checkout needed)
+## Permitting a real VRChat upload
 
-A REAL `vrc_upload` needs `confirm:true` **plus** a one-shot arm file that
-you (the human) create. The recommended path is **Creator Console > VRC upload
-safety gate > Arm one upload**; it requires a local confirmation and there is
-no MCP-callable arm method. From a repo checkout, you can instead run
-`tools/arm-vrc-upload.bat`. Installed via VCC + npx with no checkout?
-Create the marker file yourself:
+A REAL `vrc_upload` needs `confirm:true` **plus** the permission of a person.
+There are two ways, and you choose in Unity: **Tools > TunaSync Unity MCP >
+Creator Console > VRC upload safety gate**. No MCP method can do that for you.
+
+### With a button for every upload
+
+Every PC starts with this. Press **Arm one upload** there; it asks once more
+before it permits anything. From a repo checkout, you can instead run
+`tools/arm-vrc-upload.bat`, or create the marker file yourself:
 
 ```powershell
 New-Item -Force -ItemType File "$env:LOCALAPPDATA\UnityMCP\arm\vrc-upload.arm"
@@ -153,30 +180,78 @@ fails — arm again before retrying in that case. Calls refused earlier
 control panel is even opened) and `dry_run` leave it in place too. Never let
 the AI create it — the whole point is that a human touched the button.
 
-On macOS/Linux the arm lives at `~/.local/share/UnityMCP/arm/vrc-upload.arm`
-(`$XDG_DATA_HOME/UnityMCP/arm/...` when that is set) for both the server
-and the plugin. `UNITY_MCP_ARM_FILE` (an absolute path; a relative one is
-ignored) and `UNITY_MCP_ARM_TTL_MIN` (minutes, at most 1440) override the
-location and lifetime; set them for both the MCP server and the Unity
-Editor. Creator Console then arms and shows that same file, and
-`tools/*-vrc-upload.bat` honor `UNITY_MCP_ARM_FILE` too. On macOS, an editor
-started from Unity Hub does not see variables set only in your shell — set
-them where both processes see them.
-
 If real uploads keep being refused with "arm claim lock is held" (for
 example after an editor crash), disarm and arm again in Creator Console, or
 run `tools/arm-vrc-upload.bat`; both remove the leftover
 `vrc-upload.arm.lock` next to the arm file.
 
+### With your approval in the chat (2.7.0)
+
+If you tell the assistant in the chat to upload something anyway, press
+**Approve uploads in the chat from now on…** once. It holds for all projects of
+your user on this PC until you switch it back. From then on:
+
+1. The assistant does a dry run. Without errors, its answer contains a ticket.
+2. For the upload it hands over your own words and that ticket. The ticket is
+   good for one upload of the same scene, object and ID, for the same platform and
+   with the same parameters, for 60 minutes and until Unity is closed. VRChat gets
+   the scene as it is when the upload starts; what the SDK would refuse is checked
+   once more at that point.
+
+Whether your words mean this upload, only the assistant can tell. It is told that
+they count for what they name, once, and a dry run reminds it of the words that the
+last upload was made for. The Creator Console lists the last uploads with their
+result and your words.
+
+What can be uploaded stays the same: only your own private content, and nothing
+is ever made public. A dry run warns when the last upload of the same content came
+from another copy of the project or another scene.
+
+**VRChat's own question.** The SDK also wants a person to certify the rights to the
+content, in a window of its control panel: once for each content after every start
+of Unity, also for an update. The switch shows you VRChat's text, and by
+switching on you certify it for everything you approve in the chat. The window
+then does not come any more for content that VRChat has your agreement for. For
+new content it still comes, and the upload waits until somebody presses OK at the
+PC. With the button for every upload it comes as before.
+
+### Where this is kept
+
+In `%LOCALAPPDATA%\UnityMCP\arm` (macOS/Linux: `~/.local/share/UnityMCP/arm`,
+or `$XDG_DATA_HOME/UnityMCP/arm` when that is set): `vrc-upload.arm` is a press,
+`vrc-upload.arm.chat` the switch, and `vrc-upload.arm.history` the list of the
+last 200 uploads, which you can delete at any time. Nothing of it is sent anywhere.
+
+`UNITY_MCP_ARM_FILE` (an absolute path; a relative one is ignored) gives
+`vrc-upload.arm` and with it the other two another place, and
+`UNITY_MCP_ARM_TTL_MIN` (minutes, at most 1440) changes how long a press is good.
+Set them in the environment of the Unity Editor. `tools/*-vrc-upload.bat` honor
+`UNITY_MCP_ARM_FILE` too. On macOS, an editor started from Unity Hub does not see
+variables set only in your shell.
+
+### What a real upload does
+
+- It works with **private** content of the signed-in VRChat account only.
+  Updating public content is refused, new content starts private, and nothing
+  is ever made public.
+- **New worlds need your statement about generative AI**, because
+  [VRChat asks every world creator for it](https://creators.vrchat.com/worlds/ai-usage-disclosure/).
+  Tell your assistant what applies: `assets` (visuals or audio), `code`
+  (scripts or shaders), `other` (any other use, for example an AI agent
+  working in the editor) or `none`. It becomes `ai_usage`, with an optional
+  text in `ai_usage_details`. The tool has no default. An update keeps what is
+  saved with the world; change that in the VRChat SDK control panel
+  (Builder > AI Usage).
+- `dry_run:true` runs the checks without uploading. It cannot see what is
+  saved on VRChat's side.
+- One upload is for one platform, the one that Unity is switched to; the answer
+  names it. For players on Quest and Android, upload once more with Android as
+  the build target.
+- It reports success only after VRChat lists the new file. An update replaces
+  the previous version, and this tool cannot bring that one back.
+- From a Unity 6 editor, real uploads are refused: VRChat does not accept
+  updates from Unity 2022 any more for content uploaded from Unity 6.
+
 ## 日本語版
 
-フルの日本語手順は [INSTALL.ja.md](INSTALL.ja.md) にあります。クイック版:
-
-1. **Unity側**: VCC → Settings → Packages → Add Repository → 上記URL →
-   プロジェクトの Manage Project で「TunaSync Unity MCP」をインストール。
-   初回起動時のダイアログで **Enable** を1回押す (それ以降は全自動)。
-2. **AI側**: `codex mcp add unity-mcp -- npx -y tunasync-unity-mcp`
-   または `claude mcp add unity-mcp -- npx -y tunasync-unity-mcp`
-   (Node.js 20+ が必要)。
-3. Unityでプロジェクトを開いて、AIに話しかけるだけ。接続確認は
-   `Tools > TunaSync Unity MCP > Creator Console` (接続process・job・compile診断も表示)。
+日本語の手順は [INSTALL.ja.md](INSTALL.ja.md) にあります。

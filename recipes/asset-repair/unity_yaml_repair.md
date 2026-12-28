@@ -2,62 +2,42 @@
 name: unity_yaml_repair
 old_tool: unity_yaml_repair
 request_type: unityYamlRepair
-description: "Detect & repair broken Unity YAML references: m_Script:{fileID:0} (script tab broken) + missing GUID refs. Creates .mcp-backup-<timestamp> before write."
+description: "Find what is broken in a prefab, scene or asset file: lost scripts and references to files that are not in the project, with their lines. repair: true removes the lost scripts from a prefab, after a backup."
 category: asset-repair
-tags: [unity, yaml, repair, broken-refs]
+tags: [unity, yaml, repair, broken-refs, missing-script]
 params:
-  - {name: filePath, type: string, required: true, desc: ""}
-  - {name: dryRun, type: boolean, required: false, desc: ""}
+  - {name: filePath, type: string, required: true, desc: "e.g. Assets/Avatars/Milk.prefab"}
+  - {name: repair, type: boolean, required: false, desc: "Prefabs only: true = remove the scripts that are lost; default false = only report"}
 kind: recipe
 sync: sync
 requires: []
 qa: review
 ---
 ```csharp
-// requires-using: System.IO, System.Text.RegularExpressions
-try
+// requires-using: System.Text.RegularExpressions
+
+string filePath = (string)args["filePath"]; bool repair = (bool?)args["repair"] ?? false;
+if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return new { success = false, error = "filePath required: a prefab, scene or asset of this project" };
+var lines = File.ReadAllLines(filePath); if (lines.Length == 0 || !lines[0].StartsWith("%YAML")) return new { success = false, error = "this file is not in Unity's text format, so it cannot be read here" };
+bool There(string path) => path != "" && (!(path.StartsWith("Assets/") || path.StartsWith("Packages/")) || File.Exists(Path.GetFullPath(path)) || Directory.Exists(Path.GetFullPath(path))); // Unity still knows the path of an asset that was just deleted
+var known = new Dictionary<string, bool>(); var lost = new List<(string guid, int line, string text)>(); int noScript = 0;
+for (int i = 0; i < lines.Length; i++)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string filePath = argd != null && argd.TryGetValue("filePath", out var fp) && fp != null ? fp.ToString() : null;
-    bool dryRun = argd != null && argd.TryGetValue("dryRun", out var dr) && dr != null && bool.TryParse(dr.ToString(), out var drB) && drB;
-    if (string.IsNullOrEmpty(filePath)) { return new { success = false, error = "filePath required" };  }
-    if (!File.Exists(filePath)) { return new { success = false, error = "file not found" };  }
-
-    var content = File.ReadAllText(filePath);
-    int totalLines = content.Split('\n').Length;
-
-    // pattern: m_Script: {fileID: 0} or {fileID: 0, guid: 00000000...}
-    var brokenScriptPattern = new Regex(@"m_Script:\s*\{fileID:\s*0[^}]*\}");
-    int brokenMatches = brokenScriptPattern.Matches(content).Count;
-
-    // pattern: missing references {fileID: 21300000, guid: <empty or all-zero>, type: 3}
-    var missingRefPattern = new Regex(@"\{fileID:\s*\d+,\s*guid:\s*0+,\s*type:\s*\d+\}");
-    int missingRefMatches = missingRefPattern.Matches(content).Count;
-
-    int repaired = 0;
-    if (!dryRun && brokenMatches > 0)
+    if (Regex.IsMatch(lines[i], @"^\s*m_Script: \{fileID: 0\}")) noScript++;
+    foreach (Match m in Regex.Matches(lines[i], "guid: ([0-9a-f]{32})")) { string g = m.Groups[1].Value; if (!known.TryGetValue(g, out bool ok)) known[g] = ok = g.Trim('0') == "" || There(AssetDatabase.GUIDToAssetPath(g)); if (!ok) lost.Add((g, i + 1, lines[i].Trim())); }
+}
+var missing = lost.GroupBy(x => x.guid).Select(g => new { guid = g.Key, uses = g.Count(), isScript = g.Any(x => x.text.StartsWith("m_Script:")), isPrefab = g.Any(x => x.text.StartsWith("m_SourcePrefab:")), firstLine = g.First().line, text = g.First().text.Length > 160 ? g.First().text.Substring(0, 160) : g.First().text }).OrderByDescending(x => x.uses).ToArray();
+int removed = 0; string backup = null;
+if (repair)
+{
+    if (!filePath.EndsWith(".prefab")) return new { success = false, error = "repair works on prefabs. For a scene: open it, then GameObjectUtility.RemoveMonoBehavioursWithMissingScript on each object", missing };
+    var root = PrefabUtility.LoadPrefabContents(filePath);
+    try
     {
-        // Comment out broken script refs (Unity will accept)
-        var newContent = brokenScriptPattern.Replace(content, "m_Script: {fileID: 0}  # repaired by MCP");
-        var backup = filePath + ".mcp-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
-        File.Copy(filePath, backup);
-        File.WriteAllText(filePath, newContent);
-        repaired = brokenMatches;
+        foreach (var t in root.GetComponentsInChildren<Transform>(true)) removed += GameObjectUtility.RemoveMonoBehavioursWithMissingScript(t.gameObject);
+        if (removed > 0) { backup = "UnityMcpBackup/" + Path.GetFileNameWithoutExtension(filePath) + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".prefab"; Directory.CreateDirectory("UnityMcpBackup"); File.Copy(filePath, backup); PrefabUtility.SaveAsPrefabAsset(root, filePath); }
     }
-
-    return new
-    {
-        success = true,
-        filePath,
-        totalLines,
-        brokenScriptCount = brokenMatches,
-        missingRefCount = missingRefMatches,
-        repaired,
-        dryRun
-    };
+    finally { PrefabUtility.UnloadPrefabContents(root); }
 }
-catch (Exception e)
-{
-    return new { success = false, error = e.Message };
-}
+return new { success = true, filePath, ok = missing.Length + noScript == 0, scriptsWithoutReference = noScript, missingFiles = missing.Length, missing = missing.Take(50).ToArray(), removedScripts = removed, backup, hint = missing.Length > 0 ? "A missing guid often belongs to a package or shader that is not imported yet: import it before you remove anything." : null };
 ```

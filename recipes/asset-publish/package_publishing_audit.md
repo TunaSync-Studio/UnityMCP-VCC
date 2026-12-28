@@ -2,9 +2,9 @@
 name: package_publishing_audit
 old_tool: package_publishing_audit
 request_type: packagePublishingAudit
-description: "Asset Store publishing window detect"
+description: "Read whether Unity's Asset Store Publishing Tools are in the project, and their version."
 category: asset-publish
-tags: [unity]
+tags: [asset-store, publishing]
 params: []
 kind: recipe
 sync: sync
@@ -12,9 +12,6 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from Phase11DHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try { var publisherType = FindType("UnityEditor.PackageManager.UI.PackagePublishingWindow"); return new { success = true, publishingWindowAvailable = publisherType != null, note = "Asset Store publishing via Asset Store Tools package." }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath("Packages/com.unity.asset-store-tools"); var type = AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic && a.GetName().Name.StartsWith("asset-store-tools")).FirstOrDefault();
+return new { success = true, installed = package != null || type != null, version = package != null ? package.version : null, note = package == null && type == null ? "They are a free package of Unity in the Asset Store." : null };
 ```

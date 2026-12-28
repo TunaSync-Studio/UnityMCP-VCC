@@ -2,9 +2,9 @@
 name: test_runner_filter_run
 old_tool: test_runner_filter_run
 request_type: testRunnerFilterRun
-description: "Test Runner filter info"
+description: "Run only some of the project's tests: see unity_test_run."
 category: testing
-tags: [unity, doc-stub]
+tags: [test, test-runner, filter, redirect]
 params: []
 kind: doc
 sync: sync
@@ -12,5 +12,5 @@ requires: []
 qa: clean
 ---
 ```text
-Use unity_test_run with filter args. Detailed filter UI requires Test Runner window.
+Use the recipe unity_test_run with testNames, assemblyNames, categoryNames or groupNames (regular expressions).
 ```

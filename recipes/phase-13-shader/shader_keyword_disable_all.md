@@ -2,21 +2,31 @@
 name: shader_keyword_disable_all
 old_tool: shader_keyword_disable_all
 request_type: shaderKeywordDisableAll
-description: "Phase 13 / shader / ShaderKeywordDisableAll"
+description: "Turn a shader keyword off in every material of a folder that has it on."
 category: phase-13-shader
 tags: [unity, phase13]
-params: []
+params:
+  - {name: folder, type: string, required: true, desc: "e.g. Assets/MyAvatar - every material in it is changed"}
+  - {name: keyword, type: string, required: true, desc: "Shader keyword"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-Material LoadMat(string p) => AssetDatabase.LoadAssetAtPath<Material>(p);
-// --- end shims ---
-try { var a = Args(); var keyword = GetS(a, "keyword"); var folder = GetS(a, "folder"); if (string.IsNullOrEmpty(keyword)) { return new { success = false, error = "keyword required" };  } var guids = AssetDatabase.FindAssets("t:Material", folder != null ? new[] { folder } : null); int affected = 0; foreach (var g in guids) { var m = LoadMat(AssetDatabase.GUIDToAssetPath(g)); if (m == null) continue; m.DisableKeyword(keyword); EditorUtility.SetDirty(m); affected++; } AssetDatabase.SaveAssets(); return new { success = true, affected }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string folder = (string)args["folder"], keyword = (string)args["keyword"];
+if (string.IsNullOrEmpty(folder) || !AssetDatabase.IsValidFolder(folder.TrimEnd('/'))) return new { success = false, error = "folder required: an existing one, like Assets/MyAvatar. Every material in it is changed (Assets = all of them)" };
+if (string.IsNullOrEmpty(keyword)) return new { success = false, error = "keyword required, like _EMISSION" };
+int affected = 0, wasOff = 0, inModels = 0;
+foreach (var g in AssetDatabase.FindAssets("t:Material", new[] { folder.TrimEnd('/') }))
+{
+    var m = AssetDatabase.LoadAssetAtPath<Material>(AssetDatabase.GUIDToAssetPath(g));
+    if (m == null) continue;
+    if (!AssetDatabase.IsNativeAsset(m)) { inModels++; continue; } // material inside an .fbx: a change would be lost at the next import
+    if (!m.shaderKeywords.Contains(keyword)) { wasOff++; continue; }
+    Undo.RecordObject(m, "MCP " + keyword); m.DisableKeyword(keyword);
+    EditorUtility.SetDirty(m); affected++;
+}
+AssetDatabase.SaveAssets();
+return new { success = affected > 0, error = affected > 0 ? null : "the keyword is not on in any material of this folder: " + keyword, keyword, affected, wasOff, inModels };
 ```

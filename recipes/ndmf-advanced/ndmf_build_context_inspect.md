@@ -2,16 +2,21 @@
 name: ndmf_build_context_inspect
 old_tool: ndmf_build_context_inspect
 request_type: ndmfBuildContextInspect
-description: "NDMF BuildContext detect"
+description: "What an NDMF build step gets to work with (BuildContext), and how to look at the result of a build."
 category: ndmf-advanced
-tags: [unity, vrcsdk]
+tags: [vrchat, ndmf, build, context, note]
 params: []
-kind: recipe
+kind: doc
 sync: sync
-requires: [vrcsdk]
+requires: []
 qa: clean
 ---
-```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.SceneManagement
-try { var ctxType = AppDomain.CurrentDomain.GetAssemblies().SelectMany(a => { try { return a.GetTypes(); } catch { return new Type[0]; } }).FirstOrDefault(x => x.FullName == "nadena.dev.ndmf.BuildContext"); return new { success = true, buildContextAvailable = ctxType != null }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+```text
+A BuildContext exists only while NDMF builds an avatar. A step gets it as ctx:
+  ctx.AvatarRootObject, ctx.AvatarRootTransform   the copy that is being built, never the avatar in the scene
+  ctx.AvatarDescriptor                            its VRChat descriptor
+  ctx.AssetSaver                                  keeps assets that the step makes, e.g. a new mesh
+  ctx.Extension<T>()                              shared services, see the note ndmf_extension_list
+From outside: the tool ndmf_bake_run builds a copy into a prefab that you can look at, the recipe ndmf_pass_inspect lists the
+steps in their order, and Tools > NDM Framework > Show NDMF Console shows the messages of the last build.
 ```

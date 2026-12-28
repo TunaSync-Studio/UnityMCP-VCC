@@ -2,35 +2,27 @@
 name: scene_template_create
 old_tool: scene_template_create
 request_type: sceneTemplateCreate
-description: "Create empty SceneTemplateAsset at outputPath."
+description: "Save a scene as a scene template that File > New Scene offers."
 category: scene
-tags: [unity, scenetemplate]
+tags: [scene, template, create]
 params:
-  - {name: outputPath, type: string, required: true, desc: ""}
+  - {name: outputPath, type: string, required: true, desc: "New asset, like Assets/Templates/Stage.scenetemplate"}
+  - {name: scenePath, type: string, required: false, desc: "The scene to use, like Assets/Stage.unity. Default: the open scene, without unsaved changes"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.SceneManagement
-// --- injected helper shims (from MPPMSceneHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string outputPath = argd?.TryGetValue("outputPath", out var op) == true ? op?.ToString() : null;
-    if (string.IsNullOrEmpty(outputPath)) { return new { success = false, error = "outputPath required" };  }
-
-    var sceneTemplateType = FindType("UnityEditor.SceneTemplate.SceneTemplateAsset");
-    if (sceneTemplateType == null) { return new { success = false, error = "SceneTemplate API not found" };  }
-
-    var asset = ScriptableObject.CreateInstance(sceneTemplateType);
-    Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
-    AssetDatabase.CreateAsset(asset, outputPath);
-    AssetDatabase.SaveAssets();
-    return new { success = true, outputPath };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+// requires-using: UnityEditor.SceneTemplate
+string outputPath = (string)args["outputPath"];
+if (string.IsNullOrEmpty(outputPath) || !outputPath.EndsWith(".scenetemplate") || !outputPath.StartsWith("Assets/")) return new { success = false, error = "outputPath required: a new file like Assets/Templates/Stage.scenetemplate" };
+if (File.Exists(outputPath)) return new { success = false, error = outputPath + " exists already, nothing was written" };
+string scenePath = (string)args["scenePath"] ?? SceneManager.GetActiveScene().path;
+var scene = AssetDatabase.LoadAssetAtPath<SceneAsset>(scenePath);
+if (scene == null) return new { success = false, error = string.IsNullOrEmpty(scenePath) ? "the open scene has never been saved; save it or give scenePath" : "no scene at " + scenePath };
+for (int i = 0; i < SceneManager.sceneCount; i++) if (SceneManager.GetSceneAt(i).path == scenePath && SceneManager.GetSceneAt(i).isDirty) return new { success = false, error = "the scene has unsaved changes, and Unity would save them first; save or discard them yourself" };
+Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath)));
+var template = SceneTemplateService.CreateTemplateFromScene(scene, outputPath);
+return new { success = template != null, outputPath, scenePath };
 ```

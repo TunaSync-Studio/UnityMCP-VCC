@@ -2,55 +2,35 @@
 name: vrc_avatar_handoff_audit
 old_tool: vrc_avatar_handoff_audit
 request_type: vrcAvatarHandoffAudit
-description: "Comprehensive avatar audit: mesh count / material count / bone count / PhysBone count / shader list / InternalErrorShader detect."
+description: "Look an avatar over before you give it to somebody: meshes, materials, bones, PhysBones, shaders, and what is broken - missing scripts, empty material slots, shaders that do not compile. For ranks use the tool vrc_avatar_audit."
 category: vrchat-avatar
-tags: [vrchat, audit, handoff, vrcsdk]
+tags: [vrchat, audit, handoff, missing-script, vrcsdk]
 params:
-  - {name: avatarName, type: string, required: false, desc: ""}
+  - {name: avatarName, type: string, required: false, desc: "Name or path of an active object: an avatar, or only an outfit; empty = the selected object"}
 kind: recipe
 sync: sync
 requires: [vrcsdk]
 qa: clean
 ---
 ```csharp
-// requires-using: System.Reflection
-// --- injected helper shims (from ChimeraSyncHandler.cs) ---
-GameObject ResolveGo(string name) {
-            if (!string.IsNullOrEmpty(name)) { var go = GameObject.Find(name); if (go != null) return go; }
-            return Selection.activeGameObject;
-        }
-// --- end shims ---
-try
+GameObject Resolve(string n)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    var avatar = ResolveGo(argd != null && argd.TryGetValue("avatarName", out var an) ? an?.ToString() : null);
-    if (avatar == null) { return new { success = false, error = "avatar not found" };  }
-
-    int meshCount = avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true).Length + avatar.GetComponentsInChildren<MeshRenderer>(true).Length;
-    int matCount = avatar.GetComponentsInChildren<Renderer>(true).SelectMany(r => r.sharedMaterials).Where(m => m != null).Distinct().Count();
-    int boneCount = avatar.GetComponentsInChildren<Transform>(true).Length;
-
-    var pbType = AppDomain.CurrentDomain.GetAssemblies()
-        .SelectMany(a => { try { return a.GetTypes(); } catch { return new Type[0]; } })
-        .FirstOrDefault(tt => tt.Name == "VRCPhysBone");
-    int pbCount = pbType != null ? avatar.GetComponentsInChildren(pbType, true).Length : 0;
-
-    var shaders = avatar.GetComponentsInChildren<Renderer>(true).SelectMany(r => r.sharedMaterials).Where(m => m != null).Select(m => m.shader.name).Distinct().ToList();
-    bool hasError = shaders.Any(s => s == "Hidden/InternalErrorShader");
-
-    return new
-    {
-        success = true,
-        avatar = avatar.name,
-        meshRendererCount = meshCount,
-        materialCount = matCount,
-        boneCount,
-        physBoneCount = pbCount,
-        shaderCount = shaders.Count,
-        shaders,
-        hasInternalErrorShader = hasError,
-        pcOk = matCount <= 100 && pbCount <= 256
-    };
+    if (string.IsNullOrEmpty(n)) return Selection.activeGameObject;
+    var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
+    if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
+    if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
+    return same[0].t.gameObject;
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+var avatar = Resolve((string)args["avatarName"]);
+if (avatar == null) return new { success = false, error = "avatarName required, or select an object" };
+var renderers = avatar.GetComponentsInChildren<Renderer>(true); var pbType = T("VRC.Dynamics.VRCPhysBoneBase");
+var materials = renderers.SelectMany(x => x.sharedMaterials).Where(m => m != null).Distinct().ToList();
+var broken = materials.Where(m => m.shader == null || m.shader.name == "Hidden/InternalErrorShader" || ShaderUtil.ShaderHasError(m.shader)).Select(m => m.name).ToArray();
+var missing = avatar.GetComponentsInChildren<Transform>(true).Where(t => GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(t.gameObject) > 0).Select(At).ToArray();
+var empty = renderers.Where(x => !(x is ParticleSystemRenderer) && x.sharedMaterials.Any(m => m == null)).Select(x => At(x.transform)).ToArray();
+var noMesh = avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true).Where(s => s.sharedMesh == null).Select(s => At(s.transform)).ToArray();
+return new { success = true, avatar = avatar.name, ok = broken.Length + missing.Length + empty.Length + noMesh.Length == 0, skinnedMeshes = renderers.Count(x => x is SkinnedMeshRenderer), meshRenderers = renderers.Count(x => x is MeshRenderer), materials = materials.Count, bones = avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true).SelectMany(s => s.bones).Where(b => b != null).Distinct().Count(), gameObjects = avatar.GetComponentsInChildren<Transform>(true).Length, physBones = pbType == null ? 0 : avatar.GetComponentsInChildren(pbType, true).Length,
+    shaders = materials.Where(m => m.shader != null).GroupBy(m => m.shader.name).OrderByDescending(g => g.Count()).Select(g => new { shader = g.Key, materials = g.Count() }).ToArray(), brokenShaders = broken, missingScripts = missing.Take(50).ToArray(), emptyMaterialSlots = empty.Take(50).ToArray(), skinnedMeshesWithoutMesh = noMesh };
 ```

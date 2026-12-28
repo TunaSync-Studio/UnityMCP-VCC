@@ -2,17 +2,18 @@
 name: physics_default_solver_vel
 old_tool: physics_default_solver_vel
 request_type: physicsDefaultSolverVel
-description: "Phase 13 / physics / PhysicsDefaultSolverVel"
+description: "Set the project's default solver velocity iterations."
 category: phase-13-physics
-tags: [unity, phase13]
-params: []
+tags: [physics, project-settings, solver]
+params:
+  - {name: value, type: integer, required: false, desc: "default 1, as in a new project"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
+// requires-using: UnityEditor.Animations
 // --- injected helper shims (from Phase20RealHandler.cs) ---
 Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
 int GetI(Dictionary<string, object> a, string k, int def = 0) { var s = GetS(a, k); if (s != null && int.TryParse(s, out var i)) return i; return def; }

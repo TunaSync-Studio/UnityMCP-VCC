@@ -30,7 +30,7 @@ try {
   assert.equal(listed.tools.length, 19);
   assert.deepEqual(missingAnnotations, []);
   assert.ok(firstBlockLength <= 512);
-  assert.match(instructions, /Never create the vrc_upload arm file/);
+  assert.match(instructions, /Never create the files behind that yourself/);
 
   console.log(
     JSON.stringify(

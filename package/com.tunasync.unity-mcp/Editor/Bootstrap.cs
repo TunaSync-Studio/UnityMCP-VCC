@@ -6,7 +6,7 @@
 //      Consent file enabled:true       -> start.
 //   3. No consent + UNITY_MCP_AUTOCONSENT=1 -> record consent, start (fleet/CI).
 //   4. No consent + batchmode          -> off, one log line.
-//   5. No consent + GUI                -> consent dialog via delayCall (never
+//   5. No consent + GUI                -> consent dialog from the editor loop (never
 //      blocks InitializeOnLoad); Enable starts immediately.
 // StartServices is idempotent and also reachable from the menu/status window
 // so enabling mid-session needs no domain reload.
@@ -26,7 +26,7 @@ namespace TunaSync.UnityMCP.Editor
     /// </summary>
     public static class McpEditorInfo
     {
-        public const string PluginVersion = "2.6.10";
+        public const string PluginVersion = "2.7.0";
 
         private const string SessionIdKey = "TunaSync.UnityMCP.SessionId.v1";
         private const string ReloadCountKey = "TunaSync.UnityMCP.ReloadCount.v1";
@@ -162,8 +162,17 @@ namespace TunaSync.UnityMCP.Editor
                 return;
             }
 
-            // 5. GUI: ask once, off the InitializeOnLoad stack.
-            EditorApplication.delayCall += PromptForConsent;
+            // 5. GUI: ask once, off the InitializeOnLoad stack. Not with delayCall: Unity only
+            // calls that while its window is in front, and an editor that an AI has opened
+            // often starts behind the others.
+            EditorApplication.update += AskWhenIdle;
+        }
+
+        private static void AskWhenIdle()
+        {
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating) return;
+            EditorApplication.update -= AskWhenIdle;
+            PromptForConsent();
         }
 
         private static bool IsAssetImportWorker()
@@ -181,7 +190,7 @@ namespace TunaSync.UnityMCP.Editor
             return false;
         }
 
-        // Main thread (delayCall). Modal dialog is fine here.
+        // Main thread, from the editor loop. Modal dialog is fine here.
         private static void PromptForConsent()
         {
             try
@@ -189,15 +198,8 @@ namespace TunaSync.UnityMCP.Editor
                 if (_started) return;
                 if (ConsentStore.Read() != ConsentStore.ConsentState.Unknown) return; // decided meanwhile
 
-                bool enable = EditorUtility.DisplayDialog(
-                    "TunaSync Unity MCP",
-                    "Enable the local MCP bridge for this project?\n\n" +
-                    "It lets local AI tools (MCP clients) drive this Unity Editor through a " +
-                    "loopback-only socket on 127.0.0.1. Nothing is exposed to the network and " +
-                    "nothing starts without this consent.\n\n" +
-                    "You can change this anytime via Tools > TunaSync Unity MCP.",
-                    "Enable",
-                    "Not now");
+                bool enable = EditorUtility.DisplayDialog("TunaSync Unity MCP",
+                    McpLoc.Tr("dialog.consent"), McpLoc.Tr("btn.consent"), McpLoc.Tr("btn.notNow"));
                 ConsentStore.Write(enable);
                 if (enable)
                 {
@@ -237,6 +239,7 @@ namespace TunaSync.UnityMCP.Editor
                 LogCapture.Init();
                 CompileGate.Init();   // subscribes beforeAssemblyReload FIRST: reload.imminent precedes bye
                 LeaseManager.Init();
+                MainThreadPump.AddTicker(DelayedCalls.Tick);
                 EvalService.Init();   // probes Unity's Roslyn toolchain -> engine csc|none
                 JobManager.RegisterExecutor(new DemoSleepExecutor());
                 JobManager.RegisterExecutor(new EvalJobExecutor());
@@ -260,13 +263,13 @@ namespace TunaSync.UnityMCP.Editor
                 EditorApplication.quitting += OnQuitting;
             }
 
-            TcpHost host = TcpHost.Start();
-            PortRegistry.Start(host.Port, host.Token);
             if (!_jobsRestored)
             {
-                JobManager.RestoreAfterReload(); // once per domain
                 _jobsRestored = true;
+                JobManager.RestoreAfterReload(); // once per domain
             }
+            TcpHost host = TcpHost.Start();
+            PortRegistry.Start(host.Port, host.Token);
             _started = true;
 
             Debug.Log("[UnityMCP] v" + McpEditorInfo.PluginVersion +
@@ -289,7 +292,7 @@ namespace TunaSync.UnityMCP.Editor
             if (!string.IsNullOrEmpty(holder)) LeaseManager.Release(holder);
 
             TcpHost host = TcpHost.Current;
-            if (host != null) host.StopWithBye(reason ?? "disabled", null, 250);
+            if (host != null) host.StopWithBye(reason ?? "shutdown", null, 250);
             PortRegistry.DeleteNow();
             _started = false;
             return cancelled;

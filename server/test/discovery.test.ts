@@ -6,10 +6,11 @@ import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../src/config.js";
 import { UnityMcpError } from "../src/errors.js";
-import { pidAlive, resolveProject, scanRegistry } from "../src/discovery.js";
+import { pidAlive, programs, resolveProject, scanRegistry } from "../src/discovery.js";
+import { editorOpenOn, readEditorRegistry } from "../src/vcc.js";
 
 let deadPid = 0;
 
@@ -56,10 +57,59 @@ describe("discovery", () => {
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-disc-"));
     cfg = { projectSelector: undefined, registryDir: tmp, defaultTimeoutMs: 5000 };
+    // The entries carry the pid of this test process.
+    vi.spyOn(programs, "nameOf").mockReturnValue("Unity.exe");
+    programs.known.clear();
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("an entry whose process id some other program has by now is not a running editor", () => {
+    const file = writeEntry(tmp, "crashed.json", { projectPath: "C:/Proj/Crashed", projectName: "Crashed" });
+    const reason = (): string | undefined => scanRegistry(cfg)[0]?.reason;
+    const nameOf = vi.spyOn(programs, "nameOf").mockReturnValue("notepad.exe");
+    expect(reason()).toBeUndefined(); // it has a heartbeat: nobody asks
+    expect(nameOf).not.toHaveBeenCalled();
+
+    const past = new Date(Date.now() - 200_000);
+    fs.utimesSync(file, past, past);
+    expect(reason()).toBe("pid_dead");
+    expect(reason()).toBe("pid_dead");
+    expect(nameOf).toHaveBeenCalledTimes(1);
+    expect(() => resolveProject(cfg, "Crashed")).toThrow(/is not running \(its editor exited\)/);
+    vi.stubEnv("UNITY_MCP_REGISTRY_DIR", tmp);
+    try {
+      expect(editorOpenOn("C:/Proj/Crashed").open).toBe(false);
+      expect(readEditorRegistry()[0]?.alive).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    programs.known.clear();
+    nameOf.mockReturnValue(null); // the system does not say: rather a blocked editor
+    expect(reason()).toBe("unresponsive");
+
+    for (const [program, expected] of [
+      ["Unity.exe", "unresponsive"],
+      ["/Applications/Unity/Hub/Editor/2022.3.22f1/Unity.app/Contents/MacOS/Unity", "unresponsive"],
+      ["Unity Hub.exe", "pid_dead"],
+      ["UnityCrashHandler64.exe", "pid_dead"],
+      ["UnityShaderCompiler.exe", "pid_dead"],
+      ["Unity.Licensing.Client.exe", "pid_dead"],
+    ] as const) {
+      programs.known.clear();
+      nameOf.mockReturnValue(program);
+      expect(reason(), program).toBe(expected);
+    }
+  });
+
+  it("asks the system for the program behind a process id", () => {
+    vi.restoreAllMocks();
+    expect(programs.nameOf(process.pid)).toMatch(/node/i);
+    expect(programs.nameOf(deadPid)).toBeNull();
   });
 
   it("pidAlive distinguishes the live test process from a dead pid", () => {
@@ -210,15 +260,17 @@ describe("discovery", () => {
     expect(resolveProject(cfg, "C:/Projects/Avatar2").projectName).toBe("Avatar2");
   });
 
-  it("a blocked exact project reports unresponsive instead of matching a sibling", () => {
+  it("a blocked editor counts as open, and no sibling is taken in its place", () => {
     const stale = writeEntry(tmp, "a.json", { projectPath: "C:/Projects/Avatar", projectName: "Avatar" });
     const past = new Date(Date.now() - 200_000);
     fs.utimesSync(stale, past, past);
     writeEntry(tmp, "b.json", { projectPath: "C:/Projects/Avatar2", projectName: "Avatar2" });
-    const code = codeOf(() => resolveProject(cfg, "C:/Projects/Avatar"));
-    expect(code).not.toBe("no error");
-    expect(code).not.toBe("PROJECT_NOT_FOUND");
-    expect(codeOf(() => resolveProject(cfg, "Avatar"))).toBe(code);
+    expect(resolveProject(cfg, "C:/Projects/Avatar").projectName).toBe("Avatar");
+    expect(resolveProject(cfg, "Avatar").projectName).toBe("Avatar");
+    // Without a name, the other one used to be taken without a word.
+    expect(codeOf(() => resolveProject(cfg))).toBe("PROJECT_AMBIGUOUS");
+    fs.rmSync(path.join(tmp, "b.json"));
+    expect(resolveProject(cfg).projectName).toBe("Avatar");
   });
 
   it("a trailing path matches at a folder boundary only", () => {

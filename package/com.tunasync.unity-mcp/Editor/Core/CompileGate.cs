@@ -38,8 +38,12 @@ namespace TunaSync.UnityMCP.Editor
         private static volatile string _finishedAtIso;
         private static long _startedUtcTicks;
         private static bool _initialized;
+        private static int _runCount;
 
         public static GateState State => (GateState)_state;
+
+        /// <summary>Project compiles started since the last domain reload. Main thread only.</summary>
+        internal static int RunCount => _runCount;
 
         /// <summary>Diagnostics of the last finished compile (persisted across domain reload).</summary>
         public static Diagnostic[] LastDiagnostics => _lastDiagnostics;
@@ -104,6 +108,7 @@ namespace TunaSync.UnityMCP.Editor
         private static void OnCompilationStarted(object context)
         {
             _state = (int)GateState.Compiling;
+            _runCount++;
             _startedUtcTicks = DateTime.UtcNow.Ticks;
             lock (_gate) _collecting = new List<Diagnostic>();
             Broadcast(EventKind.CompileStarted, new { });
@@ -212,7 +217,7 @@ namespace TunaSync.UnityMCP.Editor
             if (string.IsNullOrEmpty(json)) return;
             try
             {
-                PersistedDiags dto = JsonConvert.DeserializeObject<PersistedDiags>(json, Protocol.JsonSettings);
+                PersistedDiags dto = Protocol.Deserialize<PersistedDiags>(json);
                 if (dto != null)
                 {
                     _finishedAtIso = dto.FinishedAt;

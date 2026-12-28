@@ -2,33 +2,17 @@
 name: terrain_paint_heightmap
 old_tool: terrain_paint_heightmap
 request_type: terrainPaintHeightmap
-description: "Report all Terrain in scene with heightmap/alphamap resolution + size. action=report only currently."
+description: "List the terrains of the open scenes, inactive ones included, with size, resolutions, layers and highest point. Changes nothing."
 category: terrain
 tags: [unity, terrain, heightmap]
-params:
-  - {name: action, type: string, required: false, desc: "enum: report"}
+params: []
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string action = argd != null && argd.TryGetValue("action", out var a) ? a?.ToString() : "report";
-
-    var terrains = UnityEngine.Object.FindObjectsByType<Terrain>(FindObjectsSortMode.None);
-    var report = terrains.Select(t2 => new Dictionary<string, object>
-    {
-        ["name"] = t2.name,
-        ["heightmapResolution"] = t2.terrainData.heightmapResolution,
-        ["size"] = new[] { t2.terrainData.size.x, t2.terrainData.size.y, t2.terrainData.size.z },
-        ["alphamapResolution"] = t2.terrainData.alphamapResolution
-    }).ToList();
-
-    return new { success = true, terrainCount = terrains.Length, report };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+var list = UnityEngine.Object.FindObjectsByType<Terrain>(FindObjectsInactive.Include, FindObjectsSortMode.None).Select(t => { var d = t.terrainData; return new { path = At(t.transform), active = t.gameObject.activeInHierarchy, data = d != null ? AssetDatabase.GetAssetPath(d) : null, size = d != null ? d.size.ToString() : null, highest = d != null ? d.bounds.max.y : 0f, heightmapResolution = d != null ? d.heightmapResolution : 0, alphamapResolution = d != null ? d.alphamapResolution : 0, layers = d != null ? d.terrainLayers.Select(l => l != null ? l.name : null).ToArray() : null }; }).ToArray();
+return new { success = true, count = list.Length, terrains = list };
 ```

@@ -3,15 +3,19 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../src/config.js";
+import { programs } from "../src/discovery.js";
 import { createMcpServer } from "../src/mcp/server.js";
+import { editorScan } from "../src/openEditors.js";
 import { RecipeLibrary } from "../src/recipes.js";
 import { ProjectPool } from "../src/unity/pool.js";
-import { MockPlugin, type MockPluginOptions } from "./mock-plugin.js";
+import { MockPlugin, MockPluginError, type MockHandler, type MockPluginOptions } from "./mock-plugin.js";
+
+editorScan.processes = async () => []; // not the editors that are open on this PC
 
 interface Harness {
   mock: MockPlugin;
@@ -132,64 +136,71 @@ describe("F-5/F-10: job_status all-jobs summarization", () => {
   });
 });
 
-describe("F-12: unresponsive editor must not read as 'not found'", () => {
+describe("F-12: an editor whose heartbeat has stopped", () => {
   let h: Harness | null = null;
 
+  beforeEach(() => {
+    // The mock editor runs in this test process.
+    vi.spyOn(programs, "nameOf").mockReturnValue("Unity.exe");
+  });
+
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (h) await h.cleanup();
     h = null;
   });
 
-  function ageRegistryFile(mock: MockPlugin, tmpDirOfHarness: string): void {
-    // Make the heartbeat look >150 s old while the pid stays alive: exactly
-    // the blocked-main-thread situation from the live retest.
-    const file = mock.writeRegistry();
+  /** The heartbeat looks more than 150 s old while the program lives: a blocked main thread. */
+  function stopHeartbeat(mock: MockPlugin): void {
     const past = new Date(Date.now() - 200_000);
-    fs.utimesSync(file, past, past);
-    void tmpDirOfHarness;
+    fs.utimesSync(mock.writeRegistry(), past, past);
   }
 
-  it("scene_query answers BUSY_MODAL (retryable, with identity), not PROJECT_NOT_FOUND", async () => {
-    h = await setup();
-    ageRegistryFile(h.mock, "");
+  /** The plugin's transport thread still answers, and knows the dialog. */
+  function showing(title: string): Record<string, MockHandler> {
+    const modal = { title, buttons: ["OK"], kind: "notice" };
+    return {
+      "sys.status": () => ({ compiling: false, lastTickAgoMs: 200_000, jobs: { running: 1 } }),
+      "sys.modal": () => ({ lastTickAgoMs: 200_000, modal, modalCount: 1, modals: [modal] }),
+      "scene.query": () => {
+        throw new MockPluginError("BUSY_MODAL", "editor main thread unresponsive for 200000 ms", true, {
+          lastTickAgoMs: 200_000,
+          modalCount: 1,
+          modal,
+        });
+      },
+    };
+  }
+
+  it("is asked like any other: it names the dialog itself", async () => {
+    h = await setup({ handlers: showing("Build failed") });
+    stopHeartbeat(h.mock);
     const res = await h.callTool("scene_query", { query: "Anything" });
     expect(res.isError).toBe(true);
-    const c = res.content[0];
-    if (!c || c.type !== "text") throw new Error("expected text");
-    expect(c.text).toContain("BUSY_MODAL");
-    expect(c.text).toContain("unresponsive");
-    const detailBlock = res.content[1];
-    if (!detailBlock || detailBlock.type !== "text") throw new Error("expected detail json");
-    const parsed = JSON.parse(detailBlock.text) as {
-      error: {
-        retryable: boolean;
-        detail: { candidates: Array<Record<string, unknown>>; heartbeatAgeMs: number };
-      };
+    expect(JSON.stringify(res.content[0])).toContain("BUSY_MODAL");
+    const { error, server } = jsonOf(res, 1) as {
+      error: { retryable: boolean; detail: { modal: { title: string } } };
+      server: { version: string };
     };
-    expect(parsed.error.retryable).toBe(true);
-    expect(parsed.error.detail.heartbeatAgeMs).toBeGreaterThan(150_000);
-    expect(parsed.error.detail.candidates[0]).toMatchObject({
-      projectName: h.mock.projectName,
-      reason: "unresponsive",
-    });
-    expect(typeof parsed.error.detail.candidates[0]?.pid).toBe("number");
+    expect(error.retryable).toBe(true);
+    expect(error.detail.modal.title).toBe("Build failed");
     // F-13 completion: error responses carry the server identity too.
-    const withServer = JSON.parse(detailBlock.text) as { server?: { version?: string } };
     const { SERVER_VERSION } = await import("../src/version.js");
-    expect(withServer.server?.version).toBe(SERVER_VERSION);
+    expect(server.version).toBe(SERVER_VERSION);
   });
 
-  it("unity_health_check reports status:unresponsive when a blocked editor exists", async () => {
-    h = await setup();
-    ageRegistryFile(h.mock, "");
-    const res = await h.callTool("unity_health_check", {});
-    const c = res.content[0];
-    if (!c || c.type !== "text") throw new Error("expected text");
-    const body = JSON.parse(c.text) as Record<string, unknown>;
-    // Zero alive entries but one blocked editor -> vocabulary matches the
-    // resolve path instead of claiming "no_unity".
+  it("still answers job_status", async () => {
+    h = await setup({ handlers: { "job.status": () => ({ jobId: "job-1", state: "running" }) } });
+    stopHeartbeat(h.mock);
+    expect(jsonOf(await h.callTool("job_status", { job_id: "job-1" })).state).toBe("running");
+  });
+
+  it("is unresponsive for unity_health_check, which shows the dialog", async () => {
+    h = await setup({ handlers: showing("Build failed") });
+    stopHeartbeat(h.mock);
+    const body = jsonOf(await h.callTool("unity_health_check", {}));
     expect(body.status).toBe("unresponsive");
-    expect(String(body.detail)).toContain("stalled heartbeat");
+    expect(body.modal).toMatchObject({ title: "Build failed" });
     // F-13: every health answer identifies the server build/process.
     const { SERVER_VERSION } = await import("../src/version.js");
     const server = body.server as Record<string, unknown>;
@@ -197,6 +208,37 @@ describe("F-12: unresponsive editor must not read as 'not found'", () => {
     expect(server.build).toBe("dev"); // vitest runs from src, not the bundle
     expect(typeof server.pid).toBe("number");
     expect(typeof server.startedAt).toBe("string");
+  });
+
+  it("is the one that was named when several are blocked, and never guessed", async () => {
+    h = await setup({ handlers: showing("Dialog of the first") });
+    const other = new MockPlugin({
+      registryDir: path.dirname(h.mock.writeRegistry()),
+      projectPath: "C:/Test/Other",
+      projectName: "Other",
+      handlers: showing("Dialog of the other"),
+    });
+    await other.start();
+    try {
+      stopHeartbeat(h.mock);
+      stopHeartbeat(other);
+      const body = jsonOf(await h.callTool("unity_health_check", { project: "C:/Test/Other" }));
+      expect(body.status).toBe("unresponsive");
+      expect(JSON.stringify(body)).toContain("Dialog of the other");
+      expect(JSON.stringify(body)).not.toContain("Dialog of the first");
+      expect(jsonOf(await h.callTool("unity_health_check", {})).status).toBe("ambiguous");
+    } finally {
+      await other.stop();
+    }
+  });
+
+  it("is unresponsive too when nothing in it answers at all", async () => {
+    h = await setup({ autoWelcome: false });
+    stopHeartbeat(h.mock);
+    const body = jsonOf(await h.callTool("unity_health_check", { timeout_s: 1 }));
+    expect(body.status).toBe("unresponsive");
+    expect(body.detail).toMatch(/^Unity is open \(pid \d+\), but does not answer: /);
+    expect(body.project).toMatchObject({ projectName: h.mock.projectName });
   });
 
   it("unity_health_check still says no_unity when the registry is truly empty-ish", async () => {
@@ -242,13 +284,13 @@ describe("F-7: log id spaces", () => {
       firstStackLine: "at EditorCommand.Execute ()",
       id: 568,
       ts: "2026-08-06T00:00:00Z",
-    });
+    })!;
     expect(e1.id).toBe(1); // server-ring id space
     expect(e1.pluginId).toBe(568); // eval-response id space
     expect(e1.stack).toBe("at EditorCommand.Execute ()");
 
     // Tolerates a plain "stack" field and a missing plugin id.
-    const e2 = ring.push({ level: "error", message: "boom", stack: "raw stack" });
+    const e2 = ring.push({ level: "error", message: "boom", stack: "raw stack" })!;
     expect(e2.pluginId).toBeUndefined();
     expect(e2.stack).toBe("raw stack");
 

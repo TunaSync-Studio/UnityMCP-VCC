@@ -2,19 +2,19 @@
 name: recorder_capture_run
 old_tool: recorder_capture_run
 request_type: recorderCaptureRun
-description: "RecorderController availability"
+description: "Stop a recording of Unity's Recorder package that was started by script, and ask whether it still runs."
 category: recorder
-tags: [unity]
+tags: [unity, recorder, movie, video, capture, note]
 params: []
-kind: recipe
+kind: doc
 sync: sync
 requires: []
 qa: clean
 ---
-```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from Phase11DHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try { var recType = FindType("UnityEditor.Recorder.RecorderController"); return new { success = true, recorderControllerAvailable = recType != null, note = "Use Recorder window to start/stop capture." }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+```text
+Start it as the note recorder_setup shows. Then, with execute_editor_command and allow_play_mode: true:
+  var recorder = (UnityEditor.Recorder.RecorderController)AppDomain.CurrentDomain.GetData("mcp.recorder");
+  return recorder?.IsRecording();                       // null: nothing was started since the last script reload
+  recorder.StopRecording(); return "the file is written";
+Stop it before you leave play mode. By hand: Window > General > Recorder > Recorder Window.
 ```

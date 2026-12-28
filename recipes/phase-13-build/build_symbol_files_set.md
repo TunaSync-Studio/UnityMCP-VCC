@@ -2,17 +2,18 @@
 name: build_symbol_files_set
 old_tool: build_symbol_files_set
 request_type: buildSymbolFilesSet
-description: "Phase 13 / build / BuildSymbolFilesSet"
+description: "Turn Symlink Sources for exported projects on or off (EditorUserBuildSettings.symlinkSources). Creates no symbol files, despite its name."
 category: phase-13-build
-tags: [unity, phase13]
-params: []
+tags: [build, export, symlink]
+params:
+  - {name: create, type: boolean, required: false, desc: "default true"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
+// requires-using: UnityEditor.Animations
 // --- injected helper shims (from Phase20RealHandler.cs) ---
 Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
 bool GetB(Dictionary<string, object> a, string k, bool def = false) { var s = GetS(a, k); if (s != null && bool.TryParse(s, out var b)) return b; return def; }

@@ -2,9 +2,9 @@
 name: editor_wake
 old_tool: editor_wake
 request_type: editorWake
-description: "Wake the Unity Editor window (SetForegroundWindow + ShowWindow restore). Required when EditorApplication.delayCall fails to fire while Editor is minimized. Returns wasMinimized + setForegroundResult."
+description: "Bring a minimized or idle Unity editor back to work. A tool now, not a recipe: unity_health_check with wake."
 category: editor-control
-tags: [unity, editor, wake, foreground, minimize, redirect]
+tags: [unity, editor, wake, minimize, background, redirect]
 params: []
 kind: redirect
 sync: sync
@@ -12,5 +12,5 @@ requires: []
 qa: clean
 ---
 ```text
-Superseded in v2. Use: unity_health_check {wake:true}
+Use the MCP tool unity_health_check {wake:true}.
 ```

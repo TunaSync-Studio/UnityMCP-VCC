@@ -2,9 +2,9 @@
 name: mcp_metric_export
 old_tool: mcp_metric_export
 request_type: mcpMetricExport
-description: "Editor process metrics (PID/memory/threads)"
+description: "Show process id, memory and running time of the Unity editor."
 category: mcp-self
-tags: [unity]
+tags: [unity, editor, process, memory]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,8 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try { var proc = System.Diagnostics.Process.GetCurrentProcess(); return new { success = true, editorPid = proc.Id, workingSetMB = proc.WorkingSet64 / 1024 / 1024, threadCount = proc.Threads.Count }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+// requires-using: Unity.Profiling, UnityEngine.Profiling
+using var process = System.Diagnostics.Process.GetCurrentProcess(); long Megabytes(long bytes) => bytes / 1048576;
+using var memory = ProfilerRecorder.StartNew(ProfilerCategory.Memory, "System Used Memory");
+return new { success = true, processId = process.Id, memoryMegabytes = Megabytes(memory.CurrentValue), ofThatUnityObjects = Megabytes(Profiler.GetTotalAllocatedMemoryLong()), ofThatScripts = Megabytes(Profiler.GetMonoUsedSizeLong()), graphicsMegabytes = Megabytes(Profiler.GetAllocatedMemoryForGraphicsDriver()), minutesRunning = Math.Round((DateTime.Now - process.StartTime).TotalMinutes), processorMinutes = Math.Round(process.TotalProcessorTime.TotalMinutes, 1), unity = Application.unityVersion };
 ```

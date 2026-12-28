@@ -71,6 +71,8 @@ export interface MockPluginOptions {
   pid?: number;
   versionMin?: number;
   versionMax?: number;
+  /** So many hellos stay without an answer, like those of an editor that is still busy starting. */
+  silentHellos?: number;
   /** false = never answer hello (client-side hello timeout tests). */
   autoWelcome?: boolean;
   /** When set, hello.client.token must match or AUTH_REQUIRED is returned. */
@@ -95,13 +97,15 @@ export interface MockPluginOptions {
   /** welcome.plugin.version; defaults to "2.0.0-mock". */
   pluginVersion?: string;
   /**
-   * Emulates the plugin-side human arm gate of a real (non-dryRun) vrc.upload
-   * job when it runs (job.wait):
+   * Emulates how the plugin asks for a person's permission for a real
+   * (non-dryRun) vrc.upload job when it runs (job.wait):
    * - "claim": fixed plugin - consumes the arm exactly once (emulated with an
    *   atomic Node rename, then delete); the job fails when the claim fails.
+   *   tickets = approval in the chat is on (2.7.0): without an arm, words and
+   *   one of them do as well, and it is used up.
    * - "check": 2.6.7-2.6.8 plugin - read-only existence check, never consumes.
    */
-  armGate?: { file: string; mode: "claim" | "check" };
+  armGate?: { file: string; mode: "claim" | "check"; tickets?: Set<string> };
 }
 
 interface InFlight {
@@ -133,7 +137,7 @@ export class MockPlugin {
 
   readonly received: {
     hellos: HelloPayload[];
-    reqs: Array<{ id: string; method: string; params: unknown }>;
+    reqs: Array<{ id: string; method: string; params: unknown; timeoutMs?: number }>;
     cancels: CancelPayload[];
   } = { hellos: [], reqs: [], cancels: [] };
 
@@ -182,21 +186,37 @@ export class MockPlugin {
   /**
    * Domain reload ritual: res DOMAIN_RELOAD for in-flight reqs, broadcast bye,
    * close sockets and listener, then rebind the SAME port after resumeMs.
+   * notStarted: say that nothing of the in-flight reqs ran (plugin 2.7.0+).
+   * byeDelayMs: time between those answers and the bye.
+   * crossed: the in-flight reqs reached the plugin too late for an answer.
    */
-  async simulateReload(opts?: { resumeMs?: number; resumeHintMs?: number }): Promise<void> {
+  async simulateReload(opts?: {
+    resumeMs?: number;
+    resumeHintMs?: number;
+    notStarted?: boolean;
+    byeDelayMs?: number;
+    crossed?: boolean;
+  }): Promise<void> {
     const resumeMs = opts?.resumeMs ?? 300;
     for (const [id, flight] of this.inFlight) {
       flight.cancelled = true;
+      if (opts?.crossed === true) continue;
       this.writeTo(flight.conn, {
         id,
         type: "res",
         payload: {
           ok: false,
-          error: { code: "DOMAIN_RELOAD", message: "domain reload", retryable: true },
+          error: {
+            code: "DOMAIN_RELOAD",
+            message: "domain reload",
+            retryable: true,
+            ...(opts?.notStarted === true ? { detail: { started: false } } : {}),
+          },
         } satisfies ResPayload,
       });
     }
     this.inFlight.clear();
+    if (opts?.byeDelayMs !== undefined) await new Promise((r) => setTimeout(r, opts.byeDelayMs));
     const bye: Envelope = {
       id: randomUUID(),
       type: "bye",
@@ -221,6 +241,20 @@ export class MockPlugin {
       });
     }, resumeMs);
     this.rebindTimer.unref?.();
+  }
+
+  /**
+   * Say bye with an arbitrary reason and hang up, leaving the registry entry
+   * in place (the listener stays closed).
+   */
+  async sayByeAndClose(reason: string): Promise<void> {
+    const bye: Envelope = { id: randomUUID(), type: "bye", payload: { reason } };
+    for (const c of this.conns) {
+      this.writeTo(c.socket, bye);
+      c.socket.end();
+    }
+    this.conns.clear();
+    await this.closeListener();
   }
 
   /** Change the enforced token at runtime (token rotation tests). */
@@ -381,6 +415,7 @@ export class MockPlugin {
         return;
       }
       if (this.opts.autoWelcome === false) return; // hello timeout test: stay silent
+      if (this.received.hellos.length <= (this.opts.silentHellos ?? 0)) return;
       this.writeTo(conn.socket, {
         v: pick,
         id: randomUUID(),
@@ -435,8 +470,8 @@ export class MockPlugin {
   }
 
   private async handleReq(conn: MockConn, frame: Envelope<ReqPayload>): Promise<void> {
-    const { method, params } = frame.payload;
-    this.received.reqs.push({ id: frame.id, method, params });
+    const { method, params, timeoutMs } = frame.payload;
+    this.received.reqs.push({ id: frame.id, method, params, ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
     const flight: InFlight = { conn: conn.socket, cancelled: false };
     this.inFlight.set(frame.id, flight);
 
@@ -545,7 +580,7 @@ export class MockPlugin {
       case "sys.compile.status":
         return { compiling: false, diagnostics: [] };
       case "editor.wake":
-        return { woken: true };
+        return { woke: true, foreground: true };
       case "state.get":
       case "scene.query":
         // Echo shape: tests assert the exact camelCase wire params.
@@ -553,7 +588,11 @@ export class MockPlugin {
       case "vrc.avatarAudit":
         return { method, echo: params, findings: [] };
       case "camera.capture":
-        return { path: "C:/Temp/mock-capture.png", echo: params };
+        return {
+          path: "C:/Temp/mock-capture.png",
+          echo: params,
+          ...(p.preview === true ? { preview: { data: "anBlZw==", mimeType: "image/jpeg", width: 8, height: 4 } } : {}),
+        };
       case "eval.run": {
         if (p.runAsJob === true) {
           const job = this.createJob("eval.run", params, {
@@ -650,16 +689,17 @@ export class MockPlugin {
     >;
     if (p.dryRun === true) return null;
     const refuse = (state: string): ErrorObj => ({
-      code: "INVALID_PARAMS",
-      message:
-        "vrc.upload: a real upload additionally requires the human-created one-shot " +
-        `arm file (${gate.file}; ${state}).`,
+      code: "PERMISSION_REQUIRED",
+      message: `vrc.upload: not started: nobody has permitted it (${gate.file}: ${state}).`,
       retryable: false,
     });
     if (gate.mode === "check") {
       return fs.existsSync(gate.file) ? null : refuse("arm file not found");
     }
-    if (!fs.existsSync(gate.file)) return refuse("arm file not found");
+    if (!fs.existsSync(gate.file)) {
+      if (p.approval && gate.tickets?.delete(String(p.ticket))) return null;
+      return refuse("arm file not found");
+    }
     const claimed = `${gate.file}.claimed-mock-${randomUUID()}`;
     try {
       fs.renameSync(gate.file, claimed);

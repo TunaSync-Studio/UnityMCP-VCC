@@ -2,44 +2,39 @@
 name: asset_bulk_move_asset
 old_tool: asset_bulk_move_asset
 request_type: assetBulkMoveAsset
-description: "Phase 13 / asset / AssetBulkMoveAsset"
+description: "Move a folder's content to another folder, or only the assets that match a filter."
 category: phase-13-asset
-tags: [unity, phase13]
-params: []
+tags: [asset, folder, move, batch]
+params:
+  - {name: fromFolder, type: string, required: true, desc: "e.g. Assets/Old"}
+  - {name: toFolder, type: string, required: true, desc: "Created when it is missing"}
+  - {name: filter, type: string, required: false, desc: "Search filter such as t:Material; also finds assets in subfolders and puts them directly into toFolder. Model files stay unless the filter is t:Model"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEngine.UI
-try
+
+string fromFolder = ((string)args["fromFolder"])?.Replace('\\', '/').TrimEnd('/'), toFolder = ((string)args["toFolder"])?.Replace('\\', '/').TrimEnd('/'), filter = (string)args["filter"] ?? "";
+if (string.IsNullOrEmpty(fromFolder) || !AssetDatabase.IsValidFolder(fromFolder)) return new { success = false, error = "fromFolder: there is no folder '" + fromFolder + "'" };
+if (string.IsNullOrEmpty(toFolder) || !(toFolder + "/").StartsWith("Assets/")) return new { success = false, error = "toFolder required: a folder in Assets/" };
+if ((toFolder + "/").StartsWith(fromFolder + "/")) return new { success = false, error = "toFolder must not be inside fromFolder" };
+// Without a filter: the folder's direct content, so subfolders move as a whole.
+// With a filter: every matching asset below fromFolder, directly into toFolder. t:Material also finds models with materials inside; those stay.
+var paths = AssetDatabase.FindAssets(filter, new[] { fromFolder }).Select(AssetDatabase.GUIDToAssetPath).Distinct();
+paths = filter == ""
+    ? paths.Where(p => Path.GetDirectoryName(p).Replace('\\', '/') == fromFolder)
+    : paths.Where(p => !AssetDatabase.IsValidFolder(p) && (filter.IndexOf("t:Model", StringComparison.OrdinalIgnoreCase) >= 0 || !filter.Contains("t:") || !(AssetImporter.GetAtPath(p) is ModelImporter)));
+var list = paths.ToList(); int moved = 0; var failed = new List<string>();
+if (list.Count == 0) return new { success = false, error = "nothing to move in " + fromFolder + (filter == "" ? "" : " for " + filter) };
+void Ensure(string f) { if (AssetDatabase.IsValidFolder(f)) return; string up = Path.GetDirectoryName(f).Replace('\\', '/'); Ensure(up); AssetDatabase.CreateFolder(up, Path.GetFileName(f)); }
+Ensure(toFolder);
+foreach (var path in list)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string fromFolder = argd?.TryGetValue("fromFolder", out var ff) == true ? ff?.ToString() : null;
-    string toFolder = argd?.TryGetValue("toFolder", out var tf) == true ? tf?.ToString() : null;
-    string filter = argd?.TryGetValue("filter", out var fl) == true ? fl?.ToString() : "";
-    if (string.IsNullOrEmpty(fromFolder) || string.IsNullOrEmpty(toFolder)) { return new { success = false, error = "fromFolder + toFolder required" };  }
-
-    if (!AssetDatabase.IsValidFolder(toFolder))
-    {
-        var parent = Path.GetDirectoryName(toFolder).Replace("\\", "/");
-        var folderName = Path.GetFileName(toFolder);
-        if (AssetDatabase.IsValidFolder(parent)) AssetDatabase.CreateFolder(parent, folderName);
-    }
-
-    var guids = AssetDatabase.FindAssets(filter ?? "", new[] { fromFolder });
-    int moved = 0;
-    foreach (var g in guids)
-    {
-        var path = AssetDatabase.GUIDToAssetPath(g);
-        var fileName = Path.GetFileName(path);
-        var newPath = $"{toFolder}/{fileName}";
-        var err = AssetDatabase.MoveAsset(path, newPath);
-        if (string.IsNullOrEmpty(err)) moved++;
-    }
-    AssetDatabase.SaveAssets();
-    return new { success = true, fromFolder, toFolder, moved };
+    var problem = AssetDatabase.MoveAsset(path, toFolder + "/" + Path.GetFileName(path));
+    if (string.IsNullOrEmpty(problem)) moved++; else failed.Add(path + ": " + problem);
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+AssetDatabase.SaveAssets();
+return new { success = failed.Count == 0, fromFolder, toFolder, moved, failed };
 ```

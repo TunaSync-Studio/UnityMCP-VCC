@@ -39,6 +39,7 @@ export const STREAM_LOCKED_TOOLS: ReadonlySet<string> = new Set([
   "vpm_manage", // modifies projects / shells out (locked whole: keep the surface zero)
   "unity_editor", // process control + enumerates every project on the machine
   "asset_import", // writes into the project (can overwrite assets)
+  "native_dialog", // presses a button in the editor (can let a blocked operation continue)
   "vcc_project", // F-27: enumerates every project on the machine (WIP names leak on stream)
 ]);
 
@@ -89,10 +90,35 @@ export function streamLockedResult(reason: string): CallToolResult {
 
 // ---- path / term masking ----------------------------------------------------
 
-// <drive>:\Users\<name> (any slash direction, tolerates JSON-escaped "\\").
-// Only the user-name path segment is masked; bare words are never touched, so
-// e.g. "TOKEN" can never be mangled by the default rules.
-const USER_DIR_RE = /([A-Za-z]:)([\\/]+Users[\\/]+)[^\\/:*?"<>|\s]+/g;
+// Any slash direction (tolerates JSON-escaped "\\"), any letter case. Only the
+// user-name path segment is masked; bare words are never touched, so e.g.
+// "TOKEN" can never be mangled by the default rules. Windows user names may
+// contain spaces (incl. U+3000), so the segment runs to the next character a
+// user name can never contain - stopping at the first space leaked "Smith" of
+// "John Smith" (and "太郎" of "田中　太郎"). It does not reach into the next path
+// of the text, whose own name would stay readable.
+const NOT_NEXT_PATH = String.raw`(?![A-Za-z]?:[\\/])`;
+const NAME = String.raw`[^\\/"[\]:;|=,+*?<>\r\n]+${NOT_NEXT_PATH}`;
+// Also as WSL names the drives.
+const USER_DIR_RE = new RegExp(String.raw`((?:[A-Za-z]:|/mnt/[A-Za-z])[\\/]+Users[\\/]+)${NAME}`, "gi");
+// The same below other folders (a backup), on another PC (\\host\Users\<name>,
+// \\host\C$\Users\<name>) and on a NAS (\\host\homes\<name>): first the whole path,
+// then the names in it. A URL is none: more than one letter before its colon. Nor is the
+// rest of a relative path, which has a double back-slash in JSON.
+const WINDOWS_PATH_RE = new RegExp(
+  String.raw`(?:(?<![A-Za-z]{2})[A-Za-z]:|(?:(?<![\w:\\/])|(?<=\\[nrt])|(?<=file:))[\\/]{2,}[^\\/\s"']+)` +
+    String.raw`(?:[\\/]+[^\\/"[\]:;|=,+?<>\r\n]+${NOT_NEXT_PATH})+`,
+  "gi",
+);
+const USER_IN_PATH_RE = new RegExp(String.raw`([\\/](?:Users|homes)[\\/]+)${NAME}`, "gi");
+// macOS /Users/<name> and Linux /home/<name>, also of another disk or a NAS that is
+// mounted there. Not inside URLs or words, but after a line break, which is "\n" in JSON.
+const MOUNTED = String.raw`(?:Volumes|mnt|media)/[^\\/\s"':]+|System/Volumes/Data|mnt|var(?:/services)?`;
+const POSIX_HOME_RE = new RegExp(
+  String.raw`(?:(?<![\w.~-])|(?<=\\[nrt]))(/(?:Users|home|Volumes/homes(?:-\d+)?|(?:${MOUNTED})/(?:Users|homes?))/)` +
+    String.raw`[^\\/\s"'<>|:;,=+*?[\]]+`,
+  "gi",
+);
 
 function jsonEscaped(term: string): string {
   return term.split("\\").join("\\\\");
@@ -100,7 +126,10 @@ function jsonEscaped(term: string): string {
 
 export function maskText(text: string, state: StreamModeState): string {
   if (!state.enabled) return text;
-  let out = text.replace(USER_DIR_RE, (_m, drive: string, mid: string) => `${drive}${mid}****`);
+  let out = text
+    .replace(USER_DIR_RE, (_m, prefix: string) => `${prefix}****`)
+    .replace(WINDOWS_PATH_RE, (p) => p.replace(USER_IN_PATH_RE, (_m, prefix: string) => `${prefix}****`))
+    .replace(POSIX_HOME_RE, (_m, prefix: string) => `${prefix}****`);
   for (const term of state.masks) {
     if (term.length === 0) continue;
     out = out.split(term).join("****");

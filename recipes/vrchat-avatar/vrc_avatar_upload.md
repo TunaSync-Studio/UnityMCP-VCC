@@ -2,18 +2,19 @@
 name: vrc_avatar_upload
 old_tool: vrc_avatar_upload
 request_type: vrcAvatarUpload
-description: "VRChat Avatar Build & Upload via IVRCSdkAvatarBuilderApi reflection direct invoke. Bypasses VRC SDK Build & Publish UI flow. Requires VRCSdkControlPanel + Avatar tab open."
+description: "Upload a VRChat avatar, or check it without uploading. A tool now, not a recipe: vrc_upload."
 category: vrchat-avatar
-tags: [vrchat, avatar, upload, sdk3a, reflection, redirect]
-params:
-  - {name: avatarName, type: string, required: false, desc: "Avatar GameObject name (defaults to Selection)"}
-  - {name: blueprintId, type: string, required: false, desc: "Existing blueprintId to update (omit for new avatar)"}
-  - {name: releaseStatus, type: string, required: false, desc: "enum: private|public"}
+tags: [vrchat, avatar, upload, publish, redirect]
+params: []
 kind: redirect
 sync: sync
 requires: []
 qa: clean
 ---
 ```text
-Superseded in v2. Use: vrc_upload {target:'avatar'}
+Check with vrc_upload {target:"avatar", object_name:"<avatar>", dry_run:true}, then upload with confirm:true.
+A new avatar also needs thumbnail_path (vrc_avatar_thumbnail makes one).
+A real upload needs the permission of a person. The dry run says under 'permission' what that is on this PC: a button in
+Tools > TunaSync Unity MCP > Creator Console, or the user's own words in the chat with the dry run's ticket.
+AI agents must never create the files behind that.
 ```

@@ -2,20 +2,24 @@
 name: anim_state_machine_copy
 old_tool: anim_state_machine_copy
 request_type: animStateMachineCopy
-description: "Phase 13 / anim / AnimStateMachineCopy"
+description: "Copy an AnimatorController asset with all its layers and states to a new path."
 category: phase-13-anim
-tags: [unity, phase13]
-params: []
+tags: [animator, controller, copy]
+params:
+  - {name: fromPath, type: string, required: true, desc: "Asset path of the original controller"}
+  - {name: toPath, type: string, required: true, desc: "New asset path for the copy; an existing file is not replaced"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-// --- end shims ---
-try { var a = Args(); var fp = GetS(a, "fromPath"); var tp = GetS(a, "toPath"); if (string.IsNullOrEmpty(fp) || string.IsNullOrEmpty(tp)) { return new { success = false, error = "fromPath + toPath required" };  } var ok = AssetDatabase.CopyAsset(fp, tp); return new { success = ok, fromPath = fp, toPath = tp }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+// requires-using: UnityEditor.Animations
+string fromPath = (string)args["fromPath"], toPath = (string)args["toPath"];
+if (AssetDatabase.LoadAssetAtPath<AnimatorController>(fromPath) == null) return new { success = false, error = "fromPath: no Animator Controller at '" + fromPath + "'" };
+if (string.IsNullOrEmpty(toPath) || !toPath.StartsWith("Assets/") || !toPath.EndsWith(".controller")) return new { success = false, error = "toPath required: a new file like Assets/Anim/FX.controller" };
+if (File.Exists(toPath)) return new { success = false, error = toPath + " exists already, nothing was copied" };
+Directory.CreateDirectory(Path.GetDirectoryName(toPath));
+AssetDatabase.Refresh();
+return new { success = AssetDatabase.CopyAsset(fromPath, toPath), fromPath, toPath };
 ```

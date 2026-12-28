@@ -2,9 +2,9 @@
 name: vrc_preupload_check
 old_tool: vrc_preupload_check
 request_type: vrcPreUploadCheck
-description: "VRChat World pre-upload 13-point verify: VRCSceneDescriptor / SpawnPoints / ReferenceCamera / RespawnHeightY / PipelineManager.blueprintId / AudioListener count / EventSystem / scriptCompilationFailed / BuildTarget / ColorSpace / Lightmap state / Layer anomaly / InternalErrorShader. Returns errors[] + warnings[] + info{}."
+description: "Check a VRChat world before uploading: descriptor, spawns, layers, blueprint id, thumbnail, AI usage. A tool now, not a recipe: vrc_upload with dry_run."
 category: vrchat
-tags: [vrchat, world, preupload, validation, audit, redirect]
+tags: [vrchat, world, preupload, validation, check, redirect]
 params: []
 kind: redirect
 sync: sync
@@ -12,11 +12,9 @@ requires: []
 qa: clean
 ---
 ```text
-Superseded in v2. Use the MCP tool: vrc_upload {target:"world", dry_run:true}
-Coverage note (v2.3.7): the dry run checks SceneDescriptor / PipelineManager+blueprintId /
-AudioListener count / spawns / ReferenceCamera / RespawnHeightY /
-scriptCompilationFailed / BuildTarget / ColorSpace / thumbnail existence, and reports
-info counts (audioListenerCount / canvasCount / eventSystemCount - a VRChat world
-normally has no EventSystem; the client supplies input).
-NOT covered (run manually if needed): Lightmap state, Layer anomaly, InternalErrorShader scan.
+Use the MCP tool vrc_upload {target:"world", dry_run:true} with the arguments of the upload you plan.
+It checks: scene descriptor, spawns, reference camera, respawn height, number of PipelineManagers and blueprint id,
+VRChat layers and collision matrix, audio listeners, compile errors, play mode, build target, color space, thumbnail and
+AI usage. It counts Canvas and EventSystem objects; a world normally has no EventSystem.
+Not covered: baked lighting, and materials whose shader is missing (material.shader.name is "Hidden/InternalErrorShader").
 ```

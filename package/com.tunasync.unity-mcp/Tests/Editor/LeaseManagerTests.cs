@@ -48,6 +48,17 @@ namespace TunaSync.UnityMCP.Editor.Tests
             Assert.AreEqual(30000, LeaseManager.CurrentTtlMs());
         }
 
+        // A client that had asked for an hour lost the lease two minutes after a script change.
+        [Test]
+        public void TheTtlIsStillThereAfterAReload()
+        {
+            Assert.IsTrue(LeaseManager.TryAcquire(Session));
+            Assert.IsTrue(LeaseManager.TryAcquire(Session, 900000));
+            LeaseManager.Restore();
+            Assert.AreEqual(Session, LeaseManager.CurrentHolder());
+            Assert.AreEqual(900000, LeaseManager.CurrentTtlMs());
+        }
+
         [Test]
         public void NewAcquisitionWithoutTtlUsesDefault()
         {

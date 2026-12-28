@@ -2,22 +2,25 @@
 name: anim_clip_loop_set
 old_tool: anim_clip_loop_set
 request_type: animClipLoopSet
-description: "Phase 13 / anim / AnimClipLoopSet"
+description: "Turn Loop Time of an AnimationClip on or off."
 category: phase-13-anim
-tags: [unity, phase13]
-params: []
+tags: [animation, clip, loop]
+params:
+  - {name: clipPath, type: string, required: true, desc: "Asset path of the .anim clip"}
+  - {name: loop, type: boolean, required: true, desc: "true = on, false = off"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-bool GetB(Dictionary<string, object> a, string k, bool def = false) { var s = GetS(a, k); if (s != null && bool.TryParse(s, out var b)) return b; return def; }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-AnimationClip LoadClip(string p) => AssetDatabase.LoadAssetAtPath<AnimationClip>(p);
-// --- end shims ---
-try { var a = Args(); var c = LoadClip(GetS(a, "clipPath")); var loop = GetB(a, "loop"); if (c == null) { return new { success = false, error = "clip not found" };  } var s = AnimationUtility.GetAnimationClipSettings(c); s.loopTime = loop; AnimationUtility.SetAnimationClipSettings(c, s); EditorUtility.SetDirty(c); AssetDatabase.SaveAssets(); return new { success = true, loop }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string clipPath = (string)args["clipPath"];
+var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(clipPath);
+if (clip == null) return new { success = false, error = "clipPath: no animation clip at '" + clipPath + "'" };
+if (args["loop"] == null) return new { success = false, error = "loop required: true or false" };
+if (!AssetDatabase.IsNativeAsset(clip)) return new { success = false, error = "this clip is inside a model file, a change would be lost at the next import: duplicate the clip first (Ctrl+D), or change it in the model's Animation tab" };
+var settings = AnimationUtility.GetAnimationClipSettings(clip); settings.loopTime = (bool)args["loop"];
+AnimationUtility.SetAnimationClipSettings(clip, settings);
+EditorUtility.SetDirty(clip); AssetDatabase.SaveAssets();
+return new { success = true, clipPath, loop = settings.loopTime };
 ```

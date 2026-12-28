@@ -2,16 +2,18 @@
 name: asset_metadata_inspect
 old_tool: asset_metadata_inspect
 request_type: assetMetadataInspect
-description: "AssetImporter userData inspect"
+description: "Show what Unity keeps about an asset besides its content: GUID, importer, labels, asset bundle, and the text that tools have stored in its import settings (userData)."
 category: asset-metadata
-tags: [unity]
-params: []
+tags: [unity, asset, importer, guid, label]
+params:
+  - {name: assetPath, type: string, required: true, desc: "Asset path"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try { var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); string assetPath = argd?.TryGetValue("assetPath", out var ap) == true ? ap?.ToString() : null; if (string.IsNullOrEmpty(assetPath)) { return new { success = false, error = "assetPath required" };  } var importer = AssetImporter.GetAtPath(assetPath); return new { success = importer != null, importerType = importer?.GetType().Name, userData = importer?.userData }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string assetPath = (string)args["assetPath"]; var importer = string.IsNullOrEmpty(assetPath) ? null : AssetImporter.GetAtPath(assetPath); if (importer == null) return new { success = false, error = "assetPath required: there is no asset at '" + assetPath + "'" };
+var main = AssetDatabase.LoadMainAssetAtPath(assetPath);
+return new { success = true, assetPath, guid = AssetDatabase.AssetPathToGUID(assetPath), type = main != null ? main.GetType().Name : null, importerType = importer.GetType().Name, labels = AssetDatabase.GetLabels(new GUID(AssetDatabase.AssetPathToGUID(assetPath))), assetBundle = importer.assetBundleName == "" ? null : importer.assetBundleName, userData = importer.userData == "" ? null : importer.userData };
 ```

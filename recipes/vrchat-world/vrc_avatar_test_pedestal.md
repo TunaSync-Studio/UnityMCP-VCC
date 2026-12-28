@@ -2,44 +2,24 @@
 name: vrc_avatar_test_pedestal
 old_tool: vrc_avatar_test_pedestal
 request_type: vrcAvatarTestPedestal
-description: "Spawn VRCAvatarPedestal GameObject with blueprintId — test avatar in world."
+description: "Put the SDK's avatar pedestal into the world scene and set the avatar it shows. Others can use it only when the avatar is public."
 category: vrchat-world
 tags: [vrchat, pedestal]
 params:
-  - {name: blueprintId, type: string, required: false, desc: ""}
+  - {name: blueprintId, type: string, required: true, desc: "Avatar ID, avtr_ and 36 characters"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.Reflection
-// --- injected helper shims (from VRCWorldExtHandler.cs) ---
-Type FindType(string name) {
-            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                Type[] types; try { types = a.GetTypes(); } catch { continue; }
-                var t = types.FirstOrDefault(x => x.Name == name || x.FullName == name);
-                if (t != null) return t;
-            }
-            return null;
-        }
-// --- end shims ---
-try
-{
-    var pedestalType = FindType("VRCAvatarPedestal");
-    if (pedestalType == null) { return new { success = false, error = "VRCAvatarPedestal type not found" };  }
-
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string blueprintId = argd != null && argd.TryGetValue("blueprintId", out var bp) ? bp?.ToString() : "avtr_test";
-
-    var go = new GameObject("Avatar Pedestal");
-    Undo.RegisterCreatedObjectUndo(go, "MCP pedestal");
-    var pedestal = Undo.AddComponent(go, pedestalType);
-    var idField = pedestalType.GetField("blueprintId");
-    idField?.SetValue(pedestal, blueprintId);
-
-    return new { success = true, name = go.name, blueprintId };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+string id = ((string)args["blueprintId"])?.Trim();
+if (id == null || !System.Text.RegularExpressions.Regex.IsMatch(id, "^avtr_[0-9a-fA-F-]{36}$")) return new { success = false, error = "blueprintId required: avtr_ and 36 characters" };
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+var type = T("VRC.SDK3.Components.VRCAvatarPedestal"); var prefab = AssetDatabase.LoadAssetAtPath<GameObject>("Packages/com.vrchat.worlds/Samples/UdonExampleScene/Prefabs/AvatarPedestal.prefab");
+if (type == null || prefab == null) return new { success = false, error = "the VRChat Worlds SDK is not in this project" };
+var go = (GameObject)PrefabUtility.InstantiatePrefab(prefab); Undo.RegisterCreatedObjectUndo(go, "MCP avatar pedestal"); var part = go.GetComponentInChildren(type, true);
+if (id != null) { var so = new SerializedObject(part); so.FindProperty("blueprintId").stringValue = id; so.ApplyModifiedProperties(); }
+if (SceneView.lastActiveSceneView != null) SceneView.lastActiveSceneView.MoveToView(go.transform);
+return new { success = true, name = go.name, blueprintId = id, position = go.transform.position.ToString() };
 ```

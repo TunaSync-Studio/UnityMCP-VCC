@@ -2,7 +2,7 @@
 name: navmesh_bake
 old_tool: navmesh_bake
 request_type: navMeshBake
-description: "Trigger NavMeshBuilder.BuildNavMesh (legacy NavMesh API)."
+description: "Bake the NavMesh of the open scene with Unity's built-in baker. It uses only objects marked Navigation Static; scenes with NavMeshSurface components bake from there."
 category: navigation
 tags: [unity, navmesh]
 params: []
@@ -12,17 +12,11 @@ requires: []
 qa: review
 ---
 ```csharp
-// requires-using: System.Reflection, UnityEngine.AI, UnityEngine.UI
-try
-{
-    var navBuilderType = AppDomain.CurrentDomain.GetAssemblies()
-        .SelectMany(a => { try { return a.GetTypes(); } catch { return new Type[0]; } })
-        .FirstOrDefault(tt => tt.FullName == "UnityEditor.AI.NavMeshBuilder");
-    if (navBuilderType == null) { return new { success = false, error = "NavMeshBuilder not found" };  }
+// requires-using: UnityEngine.AI
 
-    var bakeMethod = navBuilderType.GetMethod("BuildNavMesh", BindingFlags.Public | BindingFlags.Static);
-    bakeMethod?.Invoke(null, null);
-    return new { success = true, triggered = true };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+#pragma warning disable 618
+UnityEditor.AI.NavMeshBuilder.BuildNavMesh();
+#pragma warning restore 618
+int triangles = NavMesh.CalculateTriangulation().indices.Length / 3;
+return new { success = triangles > 0, error = triangles > 0 ? null : "the NavMesh is empty: mark the floors as Navigation Static first", triangles };
 ```

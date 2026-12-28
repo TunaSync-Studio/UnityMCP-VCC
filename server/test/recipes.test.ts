@@ -4,7 +4,9 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseRecipe } from "../src/recipeRun.js";
 import { RecipeLibrary } from "../src/recipes.js";
 
 const BAKE_BODY = "# bake_lighting\n\nBake scene lighting with the progressive GPU lightmapper.\n";
@@ -90,6 +92,29 @@ describe("RecipeLibrary", () => {
     expect(lib.readBody(hit!.entry)).toBe(HAIR_BODY);
   });
 
+  it("finds a recipe by its name, with or without the category", () => {
+    writeFixture(tmp);
+    const lib = new RecipeLibrary(tmp);
+    for (const name of ["hair_material", " Hair_Material ", "materials/hair_material", "recipe://materials/hair_material"]) {
+      expect(lib.byName(name)?.name, name).toBe("hair_material");
+    }
+    for (const name of ["hair", "avatar/hair_material", ""]) expect(lib.byName(name), name).toBeNull();
+  });
+
+  // execute_editor_command {recipe, args} depends on the form of these files.
+  it("every recipe of the library can be taken apart", () => {
+    const dir = fileURLToPath(new URL("../../recipes", import.meta.url));
+    const lib = new RecipeLibrary(dir);
+    expect(lib.count).toBeGreaterThan(400);
+    for (const entry of lib.list()) {
+      const markdown = lib.readBody(entry);
+      const { params, code, text } = parseRecipe(markdown);
+      expect(entry.kind === "recipe" ? code : text, entry.name).toBeTruthy();
+      expect(params, entry.name).toHaveLength(markdown.split("\n").filter((l) => /^\s*- \{name:/.test(l)).length);
+      if (code !== null && params.length > 0) expect(code, entry.name).toMatch(/\bargs\b/);
+    }
+  });
+
   it("exact match is case-insensitive", () => {
     writeFixture(tmp);
     const lib = new RecipeLibrary(tmp);
@@ -109,15 +134,25 @@ describe("RecipeLibrary", () => {
     expect(res.hits[0]!.score).toBeGreaterThan(res.hits[1]!.score);
   });
 
-  it("applies the AND-boost when every token hits", () => {
+  it("finds other forms of a word, words with the same meaning, and Japanese words", () => {
     writeFixture(tmp);
     const lib = new RecipeLibrary(tmp);
-    // "bake lighting" - both tokens hit bake_lighting (name+tag+desc).
-    const res = lib.search("bake lighting");
-    expect(res.hits[0]?.entry.name).toBe("bake_lighting");
-    // name(3+3) + tag(3) + desc(2+2) ... exact arithmetic aside, the boost
-    // must put it well above a single-token hit baseline.
-    expect(res.hits[0]!.score).toBeGreaterThanOrEqual(10);
+    const first = (query: string): string | undefined => lib.search(query).hits[0]?.entry.name;
+    expect(first("baked lights")).toBe("bake_lighting");
+    expect(first("phys bones")).toBe("physbone_setup");
+    expect(first("materials of the hair")).toBe("hair_material");
+    expect(first("揺れものを直して")).toBe("physbone_setup");
+    expect(first("ライトベイク")).toBe("bake_lighting");
+  });
+
+  it("takes no word for a part of another one, and says which words are nowhere", () => {
+    writeFixture(tmp);
+    const lib = new RecipeLibrary(tmp);
+    expect(lib.search("air").hits).toHaveLength(0); // hair, chains
+    const res = lib.search("the occlusion of hair");
+    expect(res.hits[0]?.entry.name).toBe("hair_material");
+    expect(res.unknown).toEqual(["occlusion"]);
+    expect(lib.search("階段").unknown).toEqual(["階段"]);
   });
 
   it("filters by required tags", () => {

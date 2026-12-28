@@ -2,9 +2,9 @@
 name: editor_pref_import
 old_tool: editor_pref_import
 request_type: editorPrefImport
-description: "EditorPrefs import info (manual)"
+description: "How to write back the values that editor_pref_export saved."
 category: editor-settings
-tags: [unity, doc-stub]
+tags: [editorprefs, settings, import, note]
 params: []
 kind: doc
 sync: sync
@@ -12,5 +12,6 @@ requires: []
 qa: clean
 ---
 ```text
-Use editor_pref_export output JSON to inspect; manual EditorPrefs.SetString import for safety.
+EditorPrefs belong to the user and to all projects, not to this one. Read the JSON, show the user which keys would
+change, and set only those: EditorPrefs.SetString, SetInt, SetFloat or SetBool (key, value).
 ```

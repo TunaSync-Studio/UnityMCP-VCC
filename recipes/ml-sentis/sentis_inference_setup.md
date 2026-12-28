@@ -2,19 +2,19 @@
 name: sentis_inference_setup
 old_tool: sentis_inference_setup
 request_type: sentisInferenceSetup
-description: "Sentis IWorker detect"
+description: "Which package runs neural networks in Unity, and how the two generations of Sentis differ."
 category: ml-sentis
-tags: [unity]
+tags: [unity, sentis, inference, onnx, neural-network, note]
 params: []
-kind: recipe
+kind: doc
 sync: sync
 requires: []
 qa: clean
 ---
-```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from Phase11CHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try { var workerType = FindType("Unity.Sentis.IWorker"); return new { success = true, sentisWorkerAvailable = workerType != null }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+```text
+Unity 2022: package com.unity.sentis 1.x, namespace Unity.Sentis, WorkerFactory.CreateWorker(backend, model).
+  The recipe sentis_input_template writes a script for it.
+Unity 6:    package com.unity.ai.inference (also called Sentis), namespace Unity.InferenceEngine, new Worker(model, backend).
+  The note sentis_inference_run shows the code.
+Both import .onnx files as a ModelAsset; the recipe sentis_model_list finds them. Neither runs inside VRChat.
 ```

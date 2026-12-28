@@ -2,22 +2,26 @@
 name: shader_property_add_float
 old_tool: shader_property_add_float
 request_type: shaderPropertyAddFloat
-description: "Phase 13 / shader / ShaderPropertyAddFloat"
+description: "Set a float property of a material asset. The shader must have the property; none is added."
 category: phase-13-shader
-tags: [unity, phase13]
-params: []
+tags: [material, shader, property, float]
+params:
+  - {name: materialPath, type: string, required: true, desc: "Asset path of the material"}
+  - {name: name, type: string, required: true, desc: "Shader property, e.g. _Glossiness"}
+  - {name: value, type: number, required: true, desc: "New value"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-float GetF(Dictionary<string, object> a, string k, float def = 0) { var s = GetS(a, k); if (s != null && float.TryParse(s, out var f)) return f; return def; }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-Material LoadMat(string p) => AssetDatabase.LoadAssetAtPath<Material>(p);
-// --- end shims ---
-try { var a = Args(); var p = GetS(a, "materialPath"); var n = GetS(a, "name"); var v = GetF(a, "value"); var m = LoadMat(p); if (m == null || string.IsNullOrEmpty(n)) { return new { success = false, error = "materialPath + name required" };  } if (m.HasProperty(n)) { m.SetFloat(n, v); EditorUtility.SetDirty(m); AssetDatabase.SaveAssets(); return new { success = true, materialPath = p, name = n, value = v }; } else return new { success = false, error = $"property {n} not found in shader {m.shader.name}" }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string materialPath = (string)args["materialPath"], name = (string)args["name"];
+var m = AssetDatabase.LoadAssetAtPath<Material>(materialPath);
+if (m == null) return new { success = false, error = "materialPath: no material at '" + materialPath + "'" };
+if (string.IsNullOrEmpty(name) || !(m.HasFloat(name) || m.HasInteger(name))) return new { success = false, error = "the shader " + m.shader.name + " has no number property " + name };
+if (args["value"] == null) return new { success = false, error = "value required: a number" };
+float value = (float)args["value"];
+Undo.RecordObject(m, "MCP " + name); if (m.HasInteger(name)) m.SetInteger(name, Mathf.RoundToInt(value)); else m.SetFloat(name, value);
+EditorUtility.SetDirty(m); AssetDatabase.SaveAssets();
+return new { success = true, materialPath, name, value = m.HasInteger(name) ? m.GetInteger(name) : m.GetFloat(name) };
 ```

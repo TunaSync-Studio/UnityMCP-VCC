@@ -2,75 +2,50 @@
 name: material_property_set
 old_tool: material_property_set
 request_type: materialPropertySet
-description: "Batch-set material properties (float / Color [r,g,b,a]). Useful for lilToon batch tuning. Color must be 4-element array [r,g,b,a]; unsupported value types are reported as skipped, never silently altered."
+description: "Set several shader properties on several materials, or on copies of them: a colour variant of clothes, hair or a body, also from materials that a package holds. A property that the shader does not have, or a value of the wrong kind, is listed as skipped."
 category: material
-tags: [unity, material, lilToon, batch]
+tags: [unity, material, lilToon, batch, color, copy, duplicate, variant, recolor]
 params:
-  - {name: materialPaths, type: array, required: true, desc: ""}
-  - {name: properties, type: object, required: true, desc: "{\"_propName\": value, \"_color\": [1,0.5,0,1]}"}
+  - {name: materialPaths, type: array, required: true, desc: "Asset paths of the materials"}
+  - {name: properties, type: object, required: true, desc: "Property names with their values: a number, #RRGGBB or [r, g, b, a] for a color, four numbers for a vector, e.g. {_Glossiness: 0.2, _Color: #FFD0E0}"}
+  - {name: copyTo, type: string, required: false, desc: "Folder below Assets: change copies there, the materials themselves stay as they are"}
+  - {name: suffix, type: string, required: false, desc: "For copyTo: goes behind the names of the copies, e.g. _Pink"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO
-try
+var paths = (args["materialPaths"] as Newtonsoft.Json.Linq.JArray)?.Select(x => (string)x).ToList();
+var properties = args["properties"] as Newtonsoft.Json.Linq.JObject; string copyTo = ((string)args["copyTo"])?.TrimEnd('/'), suffix = (string)args["suffix"] ?? "";
+if (paths == null || paths.Count == 0) return new { success = false, error = "materialPaths required: a list of asset paths" };
+if (properties == null || properties.Count == 0) return new { success = false, error = "properties required: names with their values" };
+if (copyTo != null && copyTo != "Assets" && !copyTo.StartsWith("Assets/", StringComparison.Ordinal)) return new { success = false, error = "copyTo: a folder below Assets" };
+void Folder(string f) { if (AssetDatabase.IsValidFolder(f)) return; string above = Path.GetDirectoryName(f).Replace('\\', '/'); Folder(above); AssetDatabase.CreateFolder(above, Path.GetFileName(f)); }
+int affected = 0; var report = new List<object>();
+foreach (var path in paths)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    if (argd == null || !argd.TryGetValue("materialPaths", out var mpObj) || mpObj == null)
+    var m = AssetDatabase.LoadAssetAtPath<Material>(path); string copy = m == null || copyTo == null ? null : copyTo + "/" + m.name + suffix + ".mat";
+    if (m == null) { report.Add(new { path, error = "no material there" }); continue; }
+    if (copy != null && AssetDatabase.LoadMainAssetAtPath(copy) != null) { report.Add(new { path, error = copy + " exists already: to change it, give its own path and no copyTo" }); continue; }
+    var set = new List<string>(); var skipped = new List<string>();
+    if (copy != null) m = new Material(m); else Undo.RecordObject(m, "MCP material properties");
+    foreach (var p in properties.Properties())
     {
-        return new { success = false, error = "materialPaths array required" };
-
+        var v = p.Value; bool isNumber = v.Type == Newtonsoft.Json.Linq.JTokenType.Integer || v.Type == Newtonsoft.Json.Linq.JTokenType.Float;
+        var four = v is Newtonsoft.Json.Linq.JArray a && a.Count == 4 ? a.Select(x => (float)x).ToArray() : null;
+        if (isNumber && m.HasInteger(p.Name)) m.SetInteger(p.Name, Mathf.RoundToInt((float)v));
+        else if (isNumber && m.HasFloat(p.Name)) m.SetFloat(p.Name, (float)v);
+        else if (four != null && m.HasColor(p.Name)) m.SetColor(p.Name, new Color(four[0], four[1], four[2], four[3]));
+        else if (v.Type == Newtonsoft.Json.Linq.JTokenType.String && m.HasColor(p.Name) && ColorUtility.TryParseHtmlString((string)v, out var html)) { if (((string)v).Length < 9) html.a = m.GetColor(p.Name).a; m.SetColor(p.Name, html); }
+        else if (four != null && m.HasVector(p.Name)) m.SetVector(p.Name, new Vector4(four[0], four[1], four[2], four[3]));
+        else { skipped.Add(p.Name + (m.HasProperty(p.Name) ? ": wrong kind of value" : ": the shader has no such property")); continue; }
+        set.Add(p.Name);
     }
-    var materialPaths = (mpObj as Newtonsoft.Json.Linq.JArray)?.Select(t => t.ToString()).ToList() ?? new List<string>();
-
-    if (!argd.TryGetValue("properties", out var propsObj) || propsObj == null)
-    {
-        return new { success = false, error = "properties dict required" };
-
-    }
-    var props = (propsObj as Newtonsoft.Json.Linq.JObject)?.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-
-    int affected = 0;
-    var report = new List<Dictionary<string, object>>();
-    foreach (var mp in materialPaths)
-    {
-        var mat = AssetDatabase.LoadAssetAtPath<Material>(mp);
-        if (mat == null) { report.Add(new Dictionary<string, object> { ["path"] = mp, ["success"] = false, ["error"] = "not found" }); continue; }
-        int changed = 0;
-        var skipped = new List<string>();
-        foreach (var kv in props)
-        {
-            string name = kv.Key;
-            var val = kv.Value;
-            if (!mat.HasProperty(name)) { skipped.Add(name + " (no such property)"); continue; }
-            if (val is double d) { mat.SetFloat(name, (float)d); changed++; }
-            else if (val is long l) { mat.SetFloat(name, (float)l); changed++; }
-            else if (val is Newtonsoft.Json.Linq.JArray ja && ja.Count == 4)
-            {
-                var c = new Color(ja[0].ToObject<float>(), ja[1].ToObject<float>(), ja[2].ToObject<float>(), ja[3].ToObject<float>());
-                mat.SetColor(name, c);
-                changed++;
-            }
-            else { skipped.Add(name + " (unsupported value type - use float or [r,g,b,a])"); }
-        }
-        EditorUtility.SetDirty(mat);
-        report.Add(new Dictionary<string, object> { ["path"] = mp, ["success"] = true, ["changedProps"] = changed, ["skippedProps"] = skipped });
-        affected++;
-    }
-    AssetDatabase.SaveAssets();
-
-    return new
-    {
-        success = true,
-        materialCount = materialPaths.Count,
-        affected,
-        report
-    };
+    if (copy != null && set.Count > 0) { Folder(copyTo); AssetDatabase.CreateAsset(m, copy); } else if (set.Count > 0) EditorUtility.SetDirty(m);
+    if (set.Count > 0) affected++; else if (copy != null) { UnityEngine.Object.DestroyImmediate(m); copy = null; }
+    report.Add(new { path, copy, set, skipped });
 }
-catch (Exception e)
-{
-    return new { success = false, error = e.Message };
-}
+AssetDatabase.SaveAssets();
+return new { success = affected > 0, materials = paths.Count, affected, report };
 ```

@@ -2,22 +2,27 @@
 name: anim_layer_blending_set
 old_tool: anim_layer_blending_set
 request_type: animLayerBlendingSet
-description: "Phase 13 / anim / AnimLayerBlendingSet"
+description: "Set an AnimatorController layer to Override or Additive blending."
 category: phase-13-anim
-tags: [unity, phase13]
-params: []
+tags: [animator, controller, layer, blending]
+params:
+  - {name: controllerPath, type: string, required: true, desc: "Asset path of the .controller"}
+  - {name: layerIndex, type: integer, required: false, desc: "Layer number from the top, default 0"}
+  - {name: blending, type: string, required: true, desc: "Override or Additive"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-int GetI(Dictionary<string, object> a, string k, int def = 0) { var s = GetS(a, k); if (s != null && int.TryParse(s, out var i)) return i; return def; }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-AnimatorController LoadAC(string p) => AssetDatabase.LoadAssetAtPath<AnimatorController>(p);
-// --- end shims ---
-try { var a = Args(); var ac = LoadAC(GetS(a, "controllerPath")); var idx = GetI(a, "layerIndex"); var blend = GetS(a, "blending") ?? "Override"; if (ac == null || idx >= ac.layers.Length) { return new { success = false, error = "args required" };  } var ls = ac.layers; if (Enum.TryParse<AnimatorLayerBlendingMode>(blend, out var bm)) ls[idx].blendingMode = bm; ac.layers = ls; EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets(); return new { success = true, blending = blend }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+// requires-using: UnityEditor.Animations
+string controllerPath = (string)args["controllerPath"];
+var ac = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
+if (ac == null) return new { success = false, error = "controllerPath: no Animator Controller at '" + controllerPath + "'" };
+int layerIndex = (int?)args["layerIndex"] ?? 0;
+if (layerIndex < 0 || layerIndex >= ac.layers.Length) return new { success = false, error = "layerIndex: 0 to " + (ac.layers.Length - 1) };
+if (!Enum.TryParse<AnimatorLayerBlendingMode>((string)args["blending"], true, out var mode) || !Enum.IsDefined(typeof(AnimatorLayerBlendingMode), mode)) return new { success = false, error = "blending: Override or Additive" };
+var layers = ac.layers; layers[layerIndex].blendingMode = mode; ac.layers = layers; // layers is a copy
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+return new { success = true, layer = layers[layerIndex].name, blending = mode.ToString() };
 ```

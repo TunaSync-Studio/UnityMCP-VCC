@@ -4,11 +4,12 @@
 // automation surface). New/changed asset paths are captured by an
 // AssetPostprocessor collector scoped to the import window.
 // A package that contains scripts triggers a compile + domain reload: the
-// in-flight request then answers DOMAIN_RELOAD (retryable) while the import
-// itself completes - verify afterwards instead of re-importing blindly.
+// in-flight request then answers DOMAIN_RELOAD while the import itself
+// completes - verify afterwards instead of re-importing blindly.
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
@@ -17,12 +18,18 @@ namespace TunaSync.UnityMCP.Editor
 {
     internal static class AssetHandlers
     {
+        /// <summary>
+        /// Ends when the last requested import has ended. Imports run one at a
+        /// time: Unity's callbacks do not say which request they belong to.
+        /// </summary>
+        private static Task _lastImport = Task.CompletedTask;
+
         public static void RegisterAll()
         {
             Dispatcher.RegisterMethod("asset.importPackage", true, ImportPackage);
         }
 
-        private static Task<object> ImportPackage(JObject p, RequestContext ctx)
+        private static async Task<object> ImportPackage(JObject p, RequestContext ctx)
         {
             JToken pathTok = p != null ? p["path"] : null;
             string file = pathTok != null && pathTok.Type != JTokenType.Null
@@ -45,84 +52,109 @@ namespace TunaSync.UnityMCP.Editor
                     "asset.importPackage: not a .unitypackage: " + full);
             }
 
-            TaskCompletionSource<object> tcs = new TaskCompletionSource<object>();
-            AssetImportCollector.Begin();
-            AssetDatabase.ImportPackageCallback completed = null;
-            AssetDatabase.ImportPackageFailedCallback failed = null;
-            completed = (packageName) =>
+            Task before = _lastImport;
+            TaskCompletionSource<bool> ended = new TaskCompletionSource<bool>();
+            _lastImport = ended.Task;
+            await before;
+            try
             {
-                AssetDatabase.importPackageCompleted -= completed;
-                AssetDatabase.importPackageFailed -= failed;
-                List<string> assets = AssetImportCollector.End();
-                tcs.TrySetResult(new
-                {
-                    imported = true,
-                    package = packageName,
-                    // `package` is Unity's callback value (name without the
-                    // extension); echo what the caller actually passed so the
-                    // answer can be matched to the request.
-                    packagePath = full,
-                    assetCount = assets.Count,
-                    assets,
-                    // Two ways this list misleads, both named rather than fixed:
-                    // 0 read identically to "empty package" / "failed", and the
-                    // collector is a global AssetPostprocessor - anything Unity
-                    // imported during the window lands here, package or not.
-                    note = assets.Count == 0
-                        ? "no assets were imported or changed: the package content already matches the project (Unity skips identical assets). This is success, not an empty or failed package."
-                        : "assets[] lists everything Unity imported while this package was importing - a busy editor can add unrelated entries (e.g. ProjectSettings after a domain reload); it is not a manifest of the package.",
-                });
-            };
-            failed = (packageName, error) =>
+                ctx.Token.ThrowIfCancellationRequested();
+                return await ImportNow(full, ctx.Token);
+            }
+            finally
             {
-                AssetDatabase.importPackageCompleted -= completed;
-                AssetDatabase.importPackageFailed -= failed;
-                AssetImportCollector.End();
-                tcs.TrySetException(new McpHandlerException(ErrorCodes.HandlerException,
-                    "asset.importPackage failed for '" + packageName + "': " + error));
+                ended.SetResult(true);
+            }
+        }
+
+        /// <summary>
+        /// Whether one of Unity's import callbacks is about this file. The user or a script
+        /// can import another package in the same moment. Unity names a package by its path
+        /// without the extension.
+        /// </summary>
+        internal static bool IsAbout(string file, string unityName)
+        {
+            if (string.IsNullOrEmpty(unityName)) return true;
+            string mine = Path.ChangeExtension(file, null).Replace('\\', '/');
+            string said = unityName.Replace('\\', '/');
+            return string.Equals(said, mine, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(said, mine.Substring(mine.LastIndexOf('/') + 1), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static async Task<object> ImportNow(string full, CancellationToken token)
+        {
+            TaskCompletionSource<bool> done = new TaskCompletionSource<bool>();
+            List<string> assets = new List<string>();
+            AssetDatabase.ImportPackageCallback started = name =>
+            {
+                if (IsAbout(full, name)) assets.Clear(); // what came before belongs to another package
             };
+            AssetDatabase.ImportPackageCallback completed = name =>
+            {
+                if (IsAbout(full, name)) done.TrySetResult(true);
+            };
+            AssetDatabase.ImportPackageFailedCallback failed = (name, error) =>
+            {
+                if (!IsAbout(full, name)) return;
+                done.TrySetException(new McpHandlerException(ErrorCodes.HandlerException,
+                    "asset.importPackage failed for '" + full + "': " + error));
+            };
+            ImportedAssets.Collecting = assets;
+            AssetDatabase.importPackageStarted += started;
             AssetDatabase.importPackageCompleted += completed;
             AssetDatabase.importPackageFailed += failed;
             try
             {
-                AssetDatabase.ImportPackage(full, false);
+                // The deadline ends the wait for a file Unity never answers for.
+                using (token.Register(() => done.TrySetCanceled()))
+                {
+                    AssetDatabase.ImportPackage(full, false);
+                    await done.Task;
+                    return new
+                    {
+                        imported = true,
+                        package = Path.GetFileNameWithoutExtension(full),
+                        packagePath = full,
+                        assetCount = assets.Count,
+                        assets,
+                        // Two ways this list misleads, both named rather than fixed:
+                        // 0 read identically to "empty package" / "failed", and the
+                        // collector is a global AssetPostprocessor - anything Unity
+                        // imported during the window lands here, package or not.
+                        note = assets.Count == 0
+                            ? "no assets were imported or changed: the package content already matches the project (Unity skips identical assets). This is success, not an empty or failed package."
+                            : "assets[] lists everything Unity imported while this package was importing - a busy editor can add unrelated entries (e.g. ProjectSettings after a domain reload); it is not a manifest of the package.",
+                    };
+                }
             }
-            catch (Exception)
+            finally
             {
-                // L-23 (audit): a synchronous throw here used to leave both
-                // callbacks subscribed forever (and the collector open).
+                AssetDatabase.importPackageStarted -= started;
                 AssetDatabase.importPackageCompleted -= completed;
                 AssetDatabase.importPackageFailed -= failed;
-                AssetImportCollector.End();
-                throw;
+                ImportedAssets.Collecting = null;
             }
-            return tcs.Task;
         }
     }
 
-    /// <summary>Collects imported asset paths while an import window is open.</summary>
+    /// <summary>
+    /// Where the asset paths go while a package is importing. Not a field of the
+    /// postprocessor: Unity 6 lists static fields in those as a risk for
+    /// repeatable imports.
+    /// </summary>
+    internal static class ImportedAssets
+    {
+        internal static List<string> Collecting;
+    }
+
     internal sealed class AssetImportCollector : AssetPostprocessor
     {
-        private static List<string> _collecting;
-
-        internal static void Begin()
-        {
-            _collecting = new List<string>();
-        }
-
-        internal static List<string> End()
-        {
-            List<string> got = _collecting != null ? _collecting : new List<string>();
-            _collecting = null;
-            return got;
-        }
-
         private static void OnPostprocessAllAssets(
             string[] importedAssets, string[] deletedAssets,
             string[] movedAssets, string[] movedFromAssetPaths)
         {
-            if (_collecting == null) return;
-            _collecting.AddRange(importedAssets);
+            ImportedAssets.Collecting?.AddRange(importedAssets);
+            RemadeAssets.AfterImport(importedAssets);
         }
     }
 }

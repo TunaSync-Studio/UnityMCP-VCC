@@ -1,6 +1,8 @@
 // Wire protocol contract - mirror of docs/PROTOCOL.md and server/src/protocol.ts.
 // Any change lands in all three or not at all.
 using System;
+using System.Globalization;
+using System.IO;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
@@ -11,6 +13,8 @@ namespace TunaSync.UnityMCP.Editor
     {
         public const int Version = 1;
         public const int MaxFrameBytes = 64 * 1024 * 1024;
+        /// <summary>The first frame comes before the token check.</summary>
+        public const int MaxHelloBytes = 64 * 1024;
         public const int MaxInFlight = 32;
         public const int HelloTimeoutMs = 5000;
         public const int PortBase = 47700;
@@ -26,9 +30,31 @@ namespace TunaSync.UnityMCP.Editor
             },
             NullValueHandling = NullValueHandling.Ignore,
             Formatting = Formatting.None,
+            CheckAdditionalContent = true,
         };
 
-        public static string Serialize(object o) => JsonConvert.SerializeObject(o, JsonSettings);
+        // Not JsonConvert: it mixes in JsonConvert.DefaultSettings, which any
+        // package of the project can replace (type names, converters, strictness).
+        internal static readonly JsonSerializer Json = JsonSerializer.Create(JsonSettings);
+
+        public static string Serialize(object o)
+        {
+            StringWriter text = new StringWriter(CultureInfo.InvariantCulture);
+            using (JsonTextWriter writer = new JsonTextWriter(text)) Json.Serialize(writer, o);
+            return text.ToString();
+        }
+
+        /// <summary>Texts stay texts: by default Json.NET rewrites every one that looks like a date.</summary>
+        /// <param name="maxDepth">Null, for what the plugin itself has written: no limit.</param>
+        public static T Deserialize<T>(string json, int? maxDepth = 64)
+        {
+            using (JsonTextReader reader = new JsonTextReader(new StringReader(json)))
+            {
+                reader.DateParseHandling = DateParseHandling.None;
+                reader.MaxDepth = maxDepth;
+                return Json.Deserialize<T>(reader);
+            }
+        }
 
         /// <summary>fnv1a32 over the normalized project path (port slot + registry filename).</summary>
         public static uint Fnv1a32(string input)
@@ -83,7 +109,7 @@ namespace TunaSync.UnityMCP.Editor
         public const string Timeout = "TIMEOUT";
         public const string Cancelled = "CANCELLED";
         public const string DomainReload = "DOMAIN_RELOAD";   // retryable
-        public const string BusyModal = "BUSY_MODAL";         // retryable
+        public const string BusyModal = "BUSY_MODAL";         // retryable; nothing of the request ran
         public const string LeaseHeld = "LEASE_HELD";
         public const string LeaseLost = "LEASE_LOST";
         public const string JobNotFound = "JOB_NOT_FOUND";
@@ -93,6 +119,7 @@ namespace TunaSync.UnityMCP.Editor
         public const string EvalEngineUnavailable = "EVAL_ENGINE_UNAVAILABLE";
         public const string AuthRequired = "AUTH_REQUIRED";
         public const string PlayModeActive = "PLAY_MODE_ACTIVE";
+        public const string PermissionRequired = "PERMISSION_REQUIRED"; // vrc.upload: a person has to permit it
     }
 
     public static class EventKind

@@ -2,74 +2,43 @@
 name: vrc_avatar_dynamics_setup
 old_tool: vrc_avatar_dynamics_setup
 request_type: vrcAvatarDynamicsSetup
-description: "VRC SDK 3.10 Avatar Dynamics audit/convert: report PhysBone/Contact/Constraint counts, optionally convert Unity IConstraint → VRCConstraint via AvatarDynamicsSetup.ConvertUnityConstraint reflection."
+description: "Count PhysBones, colliders, contacts and constraints of an avatar, or replace its Unity constraints by VRChat constraints the way the SDK does. Undo brings them back."
 category: vrchat-avatar
 tags: [vrchat, physbone, constraint, dynamics, vrcsdk]
 params:
-  - {name: avatarName, type: string, required: false, desc: ""}
-  - {name: mode, type: string, required: false, desc: "enum: report|convert"}
+  - {name: avatarName, type: string, required: false, desc: "Name of the avatar's active object, or of any object in it; empty = the selected object"}
+  - {name: mode, type: string, required: false, desc: "enum: report|convert - default report"}
+  - {name: convertClips, type: boolean, required: false, desc: "For convert: also change the avatar's animation clips that drive the replaced constraints, default true"}
 kind: recipe
 sync: sync
 requires: [vrcsdk]
 qa: review
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from VRChatExtHandler.cs) ---
-Type FindType(string name) {
-            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                Type[] types;
-                try { types = a.GetTypes(); } catch { continue; }
-                var t = types.FirstOrDefault(x => x.Name == name || x.FullName == name);
-                if (t != null) return t;
-            }
-            return null;
-        }
-GameObject ResolveGo(string name) {
-            if (!string.IsNullOrEmpty(name)) { var go = GameObject.Find(name); if (go != null) return go; }
-            return Selection.activeGameObject;
-        }
-// --- end shims ---
-try
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+GameObject Avatar(string n)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    var avatar = ResolveGo(argd != null && argd.TryGetValue("avatarName", out var an) ? an?.ToString() : null);
-    if (avatar == null) { return new { success = false, error = "avatar not found" };  }
-
-    string mode = argd != null && argd.TryGetValue("mode", out var m) ? m?.ToString() : "report";
-    var pbType = FindType("VRCPhysBone");
-    var ccType = FindType("VRCContactSender") ?? FindType("VRCContactReceiver");
-    var constraintType = FindType("VRCParentConstraint");
-
-    int pbCount = pbType != null ? avatar.GetComponentsInChildren(pbType, true).Length : 0;
-    int ccCount = ccType != null ? avatar.GetComponentsInChildren(ccType, true).Length : 0;
-    int constraintCount = constraintType != null ? avatar.GetComponentsInChildren(constraintType, true).Length : 0;
-
-    int converted = 0;
-    if (mode == "convert")
+    var type = T("VRC.SDK3.Avatars.Components.VRCAvatarDescriptor"); if (type == null) throw new ArgumentException("the VRChat Avatars SDK is not in this project");
+    var g = Selection.activeGameObject; if (string.IsNullOrEmpty(n) && g == null) throw new ArgumentException("avatarName required, or select the avatar");
+    if (!string.IsNullOrEmpty(n))
     {
-        var setupType = FindType("AvatarDynamicsSetup");
-        var convertMethod = setupType?.GetMethod("ConvertUnityConstraint", BindingFlags.Public | BindingFlags.Static);
-        if (convertMethod != null)
-        {
-            foreach (var unityCon in avatar.GetComponentsInChildren<UnityEngine.Animations.IConstraint>(true))
-            {
-                try { convertMethod.Invoke(null, new object[] { unityCon }); converted++; } catch { }
-            }
-        }
+        var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
+        if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
+        if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
+        g = same[0].t.gameObject;
     }
-
-    return new
-    {
-        success = true,
-        avatar = avatar.name,
-        physBoneCount = pbCount,
-        contactCount = ccCount,
-        parentConstraintCount = constraintCount,
-        convertedToVRC = converted,
-        mode
-    };
+    var d = g.GetComponentInParent(type, true); if (d == null) throw new ArgumentException(g.name + " is not part of an avatar: there is no VRCAvatarDescriptor on it or above it"); return d.gameObject;
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+var avatar = Avatar((string)args["avatarName"]);
+string mode = (string)args["mode"] ?? "report"; int N(string type) { var t = T(type); return t == null ? 0 : avatar.GetComponentsInChildren(t, true).Length; }
+if (mode != "report" && mode != "convert") return new { success = false, error = "mode: report or convert" };
+UnityEngine.Animations.IConstraint[] Unity() => avatar.GetComponentsInChildren<UnityEngine.Animations.IConstraint>(true);
+object Count() => new { physBones = N("VRC.Dynamics.VRCPhysBoneBase"), physBoneColliders = N("VRC.Dynamics.VRCPhysBoneColliderBase"), contacts = N("VRC.Dynamics.ContactBase"), vrcConstraints = N("VRC.Dynamics.VRCConstraintBase"), unityConstraints = Unity().Length };
+var before = Count(); var old = Unity();
+if (mode == "report" || old.Length == 0) return new { success = true, avatar = avatar.name, mode, converted = 0, now = before };
+var convert = T("VRC.SDK3.Avatars.AvatarDynamicsSetup")?.GetMethod("DoConvertUnityConstraints");
+if (convert == null) return new { success = false, error = "this SDK cannot convert constraints: it needs 3.7.0 or newer" };
+bool issues = (bool)convert.Invoke(null, new object[] { old, avatar.GetComponent(T("VRC.SDK3.Avatars.Components.VRCAvatarDescriptor")), (bool?)args["convertClips"] ?? true });
+int left = Unity().Length;
+return new { success = left == 0, error = left == 0 ? null : left + " Unity constraints are left, see the console", avatar = avatar.name, mode, converted = old.Length - left, before, now = Count(), warning = issues ? "the SDK reported issues in the console, for example two constraints of one type on the same object" : null };
 ```

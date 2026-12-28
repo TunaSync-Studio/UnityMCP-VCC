@@ -1,9 +1,12 @@
 // Dockable operator console for connection, jobs, compilation, client setup,
-// diagnostics and the human-only VRC upload arm gate.  IMGUI is intentional:
+// diagnostics and the human-only VRC upload gate.  IMGUI is intentional:
 // Unity 2022.3 compatibility and a single battle-tested implementation matter
 // more here than a parallel UI Toolkit surface.
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEngine;
 
@@ -16,6 +19,8 @@ namespace TunaSync.UnityMCP.Editor
         private double _toastUntil;
         private string _toast;
         private McpClientPreset _preset = McpClientPreset.Codex;
+        private List<JObject> _uploads = new List<JObject>();
+        private DateTime _uploadsWritten;
         private GUIStyle _wrapped;
         private GUIStyle _section;
 
@@ -42,9 +47,21 @@ namespace TunaSync.UnityMCP.Editor
         {
             if (EditorApplication.timeSinceStartup < _nextPoll) return;
             _nextPoll = EditorApplication.timeSinceStartup + 1.0;
+            ReadUploads();
             // One hertz keeps relative times, job progress, arm TTL and toast
             // expiry truthful without restoring the old always-repaint bug.
             Repaint();
+        }
+
+        private void ReadUploads()
+        {
+            string armFile = McpUiModel.UploadArmPath;
+            DateTime written = File.GetLastWriteTimeUtc(UploadHistory.FileFor(armFile));
+            if (written == _uploadsWritten) return;
+            _uploadsWritten = written;
+            _uploads = UploadHistory.Read(armFile);
+            _uploads.Reverse();
+            if (_uploads.Count > 5) _uploads.RemoveRange(5, _uploads.Count - 5);
         }
 
         private void EnsureStyles()
@@ -58,7 +75,7 @@ namespace TunaSync.UnityMCP.Editor
         {
             EnsureStyles();
             TcpHost host = TcpHost.Current;
-            bool disabled = System.IO.File.Exists(McpMenu.MarkerPath());
+            bool disabled = File.Exists(McpMenu.MarkerPath());
             bool consentGated = !disabled && host == null &&
                 ConsentStore.Read() != ConsentStore.ConsentState.Enabled;
 
@@ -70,7 +87,7 @@ namespace TunaSync.UnityMCP.Editor
             DrawCompile();
             DrawControls(host, disabled, consentGated);
             DrawSetup();
-            DrawUploadArm();
+            DrawUploads();
 
             if (!string.IsNullOrEmpty(_toast) && EditorApplication.timeSinceStartup < _toastUntil)
             {
@@ -121,7 +138,7 @@ namespace TunaSync.UnityMCP.Editor
                     : "127.0.0.1:" + host.Port + "  ·  " + EvalService.EngineName);
                 MainThreadPump.Snapshot snap = MainThreadPump.Current;
                 string editor = CompileGate.State.ToString() + "  ·  " +
-                    ((snap != null && snap.IsPlaying) ? "Play Mode" : "Edit Mode") +
+                    (snap != null && snap.PlayMode != "edit" ? "Play Mode" : "Edit Mode") +
                     "  ·  reload #" + McpEditorInfo.DomainReloadCount;
                 Row(McpLoc.Tr("label.editor"), editor);
                 string last = Dispatcher.LastRequestMethod;
@@ -265,7 +282,7 @@ namespace TunaSync.UnityMCP.Editor
             {
                 if (GUILayout.Button(McpLoc.Tr("btn.openRegistry")))
                 {
-                    System.IO.Directory.CreateDirectory(PortRegistry.RegistryDir);
+                    Directory.CreateDirectory(PortRegistry.RegistryDir);
                     EditorUtility.RevealInFinder(PortRegistry.RegistryDir);
                 }
                 if (GUILayout.Button(McpLoc.Tr("btn.openDocs")))
@@ -292,15 +309,70 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private void DrawUploadArm()
+        private void DrawUploads()
         {
             Section(McpLoc.Tr("section.upload"));
             UploadArmSnapshot arm = McpUiModel.ReadUploadArm();
+            UploadChat chat = UploadChat.Read(arm.Path);
+            if (chat != null) DrawUploadChat(arm.Path, chat);
+            // With the chat on, no press is needed, but one that was made still counts.
+            if (chat == null || arm.Exists || arm.LockLeft) DrawUploadArm(arm);
+            if (chat == null && GUILayout.Button(McpLoc.Tr("btn.chatOn"), GUILayout.Height(25f)))
+            {
+                SwitchChatOn(arm.Path);
+            }
+            if (_uploads.Count == 0) return;
+            EditorGUILayout.LabelField(McpLoc.Tr("upload.last"), EditorStyles.miniBoldLabel);
+            foreach (JObject upload in _uploads) EditorGUILayout.LabelField(McpUiModel.UploadLine(upload), _wrapped);
+        }
+
+        private void DrawUploadChat(string armFile, UploadChat chat)
+        {
+            // Null in a project without the SDK, where nothing can be uploaded anyway.
+            string agreement = VrcCopyright.Text;
+            bool asks = agreement != null && chat.Agreement != agreement;
+            EditorGUILayout.HelpBox(
+                string.Format(McpLoc.Tr("upload.chat"), McpUiModel.LocalTime(chat.Since, "yyyy-MM-dd")) + "\n" +
+                McpLoc.Tr("upload.chatExplain") + (asks ? "\n" + McpLoc.Tr("upload.chatAsks") : ""), MessageType.Info);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (asks && GUILayout.Button(McpLoc.Tr("btn.chatAgreement"), GUILayout.Height(25f)))
+                {
+                    SwitchChatOn(armFile);
+                }
+                if (GUILayout.Button(McpLoc.Tr("btn.chatOff"), GUILayout.Height(25f)))
+                {
+                    UploadChat.SwitchOff(armFile);
+                    Toast(McpLoc.Tr("toast.chatOff"));
+                }
+            }
+        }
+
+        private void SwitchChatOn(string armFile)
+        {
+            string agreement = VrcCopyright.Text;
+            string question = McpLoc.Tr("dialog.chatOn");
+            List<string> parts = agreement == null
+                ? McpUiModel.DialogParts(McpUiModel.DialogBytes, question)
+                : McpUiModel.DialogParts(McpUiModel.DialogBytes, question,
+                    string.Format(McpLoc.Tr("dialog.chatAgreement"), agreement));
+            for (int i = 1; i <= parts.Count; i++)
+            {
+                string page = parts.Count == 1 ? "" : "\n\n(" + i + "/" + parts.Count + ")";
+                if (!EditorUtility.DisplayDialog("VRC Upload Safety Gate", parts[i - 1] + page,
+                    McpLoc.Tr(i == parts.Count ? "btn.switchOn" : "btn.next"), McpLoc.Tr("btn.notNow"))) return;
+            }
+            UploadChat.SwitchOnHumanOnly(armFile, agreement);
+            Toast(McpLoc.Tr("toast.chatOn"));
+        }
+
+        private void DrawUploadArm(UploadArmSnapshot arm)
+        {
             MessageType type = (arm.Exists && !arm.Expired) || arm.LockLeft ? MessageType.Warning : MessageType.Info;
             string state = !arm.Exists ? McpLoc.Tr("upload.disarmed")
                 : arm.Expired ? McpLoc.Tr("upload.expired")
-                : McpLoc.Tr("upload.armed") + "  ·  " +
-                    Math.Max(1, (int)Math.Ceiling(arm.Remaining.TotalMinutes)) + " min";
+                : string.Format(McpLoc.Tr("upload.armed"),
+                    Math.Max(1, (int)Math.Ceiling(arm.Remaining.TotalMinutes)));
             string text = state + "\n" + McpLoc.Tr("upload.file") + ": " + arm.DisplayPath + "\n" +
                 McpLoc.Tr("upload.explain");
             if (arm.LockLeft) text += "\n" + McpLoc.Tr("upload.lockLeft");

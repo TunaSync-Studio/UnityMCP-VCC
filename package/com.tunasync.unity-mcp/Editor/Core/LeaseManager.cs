@@ -4,8 +4,8 @@
 //   from transport threads and therefore never touches SessionState).
 // - Takeover notifies the old holder with a lease.lost event and resolves its
 //   in-flight mutating reqs with LEASE_LOST.
-// - Holder id is persisted to SessionState (survives domain reload; TTL
-//   restarts fresh after reload). Reads never need the lease.
+// - Holder and its TTL are persisted to SessionState: after a domain reload
+//   the same holder has the lease for a full TTL. Reads never need the lease.
 using System;
 using UnityEditor;
 
@@ -17,6 +17,7 @@ namespace TunaSync.UnityMCP.Editor
         public const long MinTtlMs = 5000;
         public const long MaxTtlMs = 3600000;
         private const string HolderKey = "TunaSync.UnityMCP.Lease.v1";
+        private const string TtlKey = "TunaSync.UnityMCP.Lease.TtlMs";
 
         private static readonly object _gate = new object();
         private static string _holder;
@@ -26,20 +27,24 @@ namespace TunaSync.UnityMCP.Editor
         private static long _holderTtlTicks = TtlTicks;
         private static bool _initialized;
 
-        /// <summary>Main thread only. Restores the persisted holder with a fresh TTL.</summary>
+        /// <summary>Main thread only. Restores the persisted holder; its TTL begins anew.</summary>
         public static void Init()
         {
             if (_initialized) return;
             _initialized = true;
+            Restore();
+        }
+
+        internal static void Restore()
+        {
             string holder = SessionState.GetString(HolderKey, "");
-            if (!string.IsNullOrEmpty(holder))
+            if (string.IsNullOrEmpty(holder)) return;
+            long ttlTicks = ClampTtlTicks(SessionState.GetInt(TtlKey, 0));
+            lock (_gate)
             {
-                lock (_gate)
-                {
-                    _holder = holder;
-                    _holderTtlTicks = TtlTicks; // custom TTLs do not survive reload
-                    _expiresUtcTicks = DateTime.UtcNow.Ticks + TtlTicks;
-                }
+                _holder = holder;
+                _holderTtlTicks = ttlTicks;
+                _expiresUtcTicks = DateTime.UtcNow.Ticks + ttlTicks;
             }
         }
 
@@ -95,6 +100,7 @@ namespace TunaSync.UnityMCP.Editor
                     // F-6: implicit refresh (no explicit ttl) by the same
                     // holder must not overwrite a custom TTL with the default.
                     long ttlTicks = (ttlMs <= 0 && !changed) ? _holderTtlTicks : requestedTtlTicks;
+                    changed |= ttlTicks != _holderTtlTicks;
                     _holder = sessionId;
                     _holderTtlTicks = ttlTicks;
                     _expiresUtcTicks = now + ttlTicks;
@@ -198,12 +204,18 @@ namespace TunaSync.UnityMCP.Editor
             return new { holder, ttlMsRemaining = remainingMs };
         }
 
-        /// <summary>Persist holder id. MAIN THREAD ONLY (SessionState).</summary>
+        /// <summary>Persist the holder and its TTL. MAIN THREAD ONLY (SessionState).</summary>
         public static void PersistNow()
         {
             string holder;
-            lock (_gate) holder = _holder;
+            long ttlTicks;
+            lock (_gate)
+            {
+                holder = _holder;
+                ttlTicks = _holderTtlTicks;
+            }
             SessionState.SetString(HolderKey, holder ?? "");
+            SessionState.SetInt(TtlKey, (int)(ttlTicks / TimeSpan.TicksPerMillisecond)); // an hour at most
         }
 
         private static string EffectiveHolderLocked(long nowTicks)

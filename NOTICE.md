@@ -12,12 +12,17 @@ repository or any published artifact.
 
 ## Bundled third-party code (npm package)
 
-The published npm bundle (`build/index.js`) statically includes:
+The published npm bundle (`build/index.js`) statically includes code from:
 
-- [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk)
-  — MIT License, Copyright (c) 2024 Anthropic, PBC.
-- [zod](https://github.com/colinhacks/zod) — MIT License,
-  Copyright (c) 2020 Colin McDonnell.
+- [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk) (MIT)
+- [zod](https://github.com/colinhacks/zod) (MIT)
+- [zod-to-json-schema](https://github.com/StefanTerdell/zod-to-json-schema) (ISC)
+- [ajv](https://github.com/ajv-validator/ajv) and
+  [ajv-formats](https://github.com/ajv-validator/ajv-formats) (MIT)
+- [fast-deep-equal](https://github.com/epoberezkin/fast-deep-equal) and
+  [json-schema-traverse](https://github.com/epoberezkin/json-schema-traverse) (MIT)
+- [fast-uri](https://github.com/fastify/fast-uri) (BSD-3-Clause)
 
-Their license texts are of the same MIT form as `LICENSE`; original
-notices are preserved in the packages' repositories linked above.
+Their full licence texts ship next to the bundle in
+`build/THIRD_PARTY_LICENSES.txt`, which the build generates from the packages
+that actually went into it.

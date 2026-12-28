@@ -2,9 +2,9 @@
 name: build_player_settings_export
 old_tool: build_player_settings_export
 request_type: buildPlayerSettingsExport
-description: "PlayerSettings export (productName / version / scriptingBackend)"
+description: "Read the main player settings of the project: product, company, version, colour space, scripting backend and API level."
 category: build-target
-tags: [unity]
+tags: [unity, player-settings, build]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,6 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Build
-try { return new { success = true, productName = PlayerSettings.productName, companyName = PlayerSettings.companyName, version = PlayerSettings.bundleVersion, scriptingBackend = PlayerSettings.GetScriptingBackend(NamedBuildTarget.Standalone).ToString() }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+var target = UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(EditorUserBuildSettings.selectedBuildTargetGroup);
+return new { success = true, PlayerSettings.productName, PlayerSettings.companyName, version = PlayerSettings.bundleVersion, colorSpace = PlayerSettings.colorSpace.ToString(), buildTarget = target.TargetName, scriptingBackend = PlayerSettings.GetScriptingBackend(target).ToString(), apiLevel = PlayerSettings.GetApiCompatibilityLevel(target).ToString() };
 ```

@@ -2,20 +2,21 @@
 name: build_define_symbols_remove
 old_tool: build_define_symbols_remove
 request_type: buildDefineSymbolsRemove
-description: "Phase 13 / build / BuildDefineSymbolsRemove"
+description: "Remove a scripting define symbol for desktop builds; all scripts recompile. Android and iOS have their own lists."
 category: phase-13-build
-tags: [unity, phase13]
-params: []
+tags: [build, scripting-define, symbol, remove]
+params:
+  - {name: symbol, type: string, required: true, desc: "e.g. MY_FEATURE"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-// --- end shims ---
-try { var a = Args(); var sym = GetS(a, "symbol"); var current = PlayerSettings.GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.Standalone); var list = current.Split(';').Where(s => !string.IsNullOrEmpty(s) && s != sym).ToList(); PlayerSettings.SetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.Standalone, string.Join(";", list)); return new { success = true, symbols = list }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string symbol = ((string)args["symbol"])?.Trim(); var target = UnityEditor.Build.NamedBuildTarget.Standalone;
+if (string.IsNullOrEmpty(symbol) || !System.Text.RegularExpressions.Regex.IsMatch(symbol, @"^[A-Za-z_]\w*$")) return new { success = false, error = "symbol required: one name like MY_FEATURE" };
+var list = PlayerSettings.GetScriptingDefineSymbols(target).Split(';').Where(s => s != "").ToList();
+if (!list.Contains(symbol)) return new { success = false, error = "the list has no symbol " + symbol, symbols = list };
+list.Remove(symbol); PlayerSettings.SetScriptingDefineSymbols(target, string.Join(";", list));
+return new { success = true, changed = true, symbols = list };
 ```

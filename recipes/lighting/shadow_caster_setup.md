@@ -2,9 +2,9 @@
 name: shadow_caster_setup
 old_tool: shadow_caster_setup
 request_type: shadowCasterSetup
-description: "Shadow casting Light count"
+description: "List the lights of the open scenes that cast shadows, inactive ones included. Only reads."
 category: lighting
-tags: [unity]
+tags: [shadow, light, audit]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,8 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Build
-try { var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsSortMode.None); int castShadow = lights.Count(l => l.shadows != LightShadows.None); return new { success = true, totalLights = lights.Length, shadowCasters = castShadow }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+
+return new { success = true, totalLights = lights.Length, withShadows = lights.Where(l => l.shadows != LightShadows.None).Select(l => new { path = At(l.transform), shadows = l.shadows.ToString(), mode = l.lightmapBakeType.ToString() }).ToArray() };
 ```

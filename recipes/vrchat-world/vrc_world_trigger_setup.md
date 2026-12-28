@@ -2,29 +2,28 @@
 name: vrc_world_trigger_setup
 old_tool: vrc_world_trigger_setup
 request_type: vrcWorldTriggerSetup
-description: "Add isTrigger BoxCollider (or set existing collider's isTrigger=true). Combine with udonsharp_template_gen for handler."
+description: "Give an object a trigger zone: adds a Box Collider with Is Trigger if it has no trigger yet. Its solid colliders stay solid."
 category: vrchat-world
-tags: [vrchat, trigger, udon]
+tags: [vrchat, world, trigger, collider, udon]
 params:
-  - {name: targetName, type: string, required: false, desc: ""}
+  - {name: targetName, type: string, required: false, desc: "Name or path of an active GameObject; empty = the selected one"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.Reflection
-try
+GameObject Resolve(string n)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string targetName = argd?.TryGetValue("targetName", out var tn) == true ? tn?.ToString() : null;
-    GameObject target = !string.IsNullOrEmpty(targetName) ? GameObject.Find(targetName) : Selection.activeGameObject;
-    if (target == null) { return new { success = false, error = "target required" };  }
-
-    if (target.GetComponent<Collider>() == null) { var c = Undo.AddComponent<BoxCollider>(target); c.isTrigger = true; }
-    else if (target.GetComponent<Collider>() is Collider cc) { Undo.RecordObject(cc, "MCP trigger"); cc.isTrigger = true; }
-
-    return new { success = true, target = target.name, note = "Use udonsharp_template_gen for OnEnter/OnInteract handler." };
+    if (string.IsNullOrEmpty(n)) return Selection.activeGameObject;
+    var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
+    if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
+    if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
+    return same[0].t.gameObject;
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+var go = Resolve((string)args["targetName"]);
+if (go == null) return new { success = false, error = "targetName required, or select an object" };
+var zone = go.GetComponents<Collider>().FirstOrDefault(c => c.isTrigger); bool had = zone != null; int solid = go.GetComponents<Collider>().Count(c => !c.isTrigger);
+if (!had) { var box = Undo.AddComponent<BoxCollider>(go); box.isTrigger = true; zone = box; }
+return new { success = true, target = go.name, added = !had, zone = zone.GetType().Name, size = zone.bounds.size.ToString(), solidColliders = solid, next = "In an UdonSharp script on this object: OnPlayerTriggerEnter(VRCPlayerApi player) for players, OnTriggerEnter(Collider other) for objects with a Rigidbody." };
 ```

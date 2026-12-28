@@ -2,39 +2,52 @@
 name: workflow_promo1
 old_tool: workflow_promo1
 request_type: workflowPromo1
-description: "Phase 14 / workflow / WorkflowPromo1"
+description: "Save what the main camera sees as a 1920x1080 PNG. The camera_capture tool does more: it frames an object and shows changed poses."
 category: phase-14-workflow
-tags: [unity, phase14]
-params: []
+tags: [camera, screenshot, render, promo]
+params:
+  - {name: outputPath, type: string, required: false, desc: "PNG file. Default Temp/mcp-promo.png in the project"}
+  - {name: overwrite, type: boolean, required: false, desc: "Replace an existing file. Default false"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEngine.UI
-try
+object Capture(Camera cam, string outputPath, int width, int height)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string outputPath = argd?.TryGetValue("outputPath", out var op) == true ? op?.ToString() : Path.Combine(Application.dataPath, "..", "Temp", "mcp-promo.png");
-    int width = 1920, height = 1080;
-    Camera cam = Camera.main ?? UnityEngine.Object.FindFirstObjectByType<Camera>();
-    if (cam == null) { return new { success = false, error = "no Camera" };  }
+    int max = SystemInfo.maxTextureSize;
+    if (width < 1 || height < 1 || width > max || height > max) return new { success = false, error = "width and height: 1 to " + max };
     outputPath = Path.GetFullPath(outputPath);
     Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
-    var rt = new RenderTexture(width, height, 24);
-    cam.targetTexture = rt;
-    cam.Render();
-    RenderTexture.active = rt;
-    var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
-    tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-    tex.Apply();
-    cam.targetTexture = null;
-    RenderTexture.active = null;
-    UnityEngine.Object.DestroyImmediate(rt);
-    File.WriteAllBytes(outputPath, tex.EncodeToPNG());
-    UnityEngine.Object.DestroyImmediate(tex);
-    return new { success = true, outputPath, width, height };
+    var target = new RenderTexture(width, height, 24) { antiAliasing = 4 };
+    var image = new Texture2D(width, height, TextureFormat.RGB24, false);
+    var targetBefore = cam.targetTexture;
+    var activeBefore = RenderTexture.active;
+    try
+    {
+        cam.targetTexture = target;
+        cam.Render();
+        RenderTexture.active = target;
+        image.ReadPixels(new Rect(0, 0, width, height), 0, 0);
+        image.Apply();
+        byte[] png = image.EncodeToPNG();
+        File.WriteAllBytes(outputPath, png);
+        return new { success = true, outputPath, cameraName = cam.name, width, height, bytes = png.Length };
+    }
+    finally
+    {
+        cam.targetTexture = targetBefore;
+        RenderTexture.active = activeBefore;
+        UnityEngine.Object.DestroyImmediate(target);
+        UnityEngine.Object.DestroyImmediate(image);
+    }
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+
+Camera cam = Camera.main ?? UnityEngine.Object.FindFirstObjectByType<Camera>();
+if (cam == null) return new { success = false, error = "no active camera in the open scenes" };
+string outputPath = (string)args["outputPath"];
+if (outputPath != null && File.Exists(outputPath) && !((bool?)args["overwrite"] ?? false)) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
+outputPath = outputPath ?? "Temp/mcp-promo.png";
+return Capture(cam, outputPath, 1920, 1080);
 ```

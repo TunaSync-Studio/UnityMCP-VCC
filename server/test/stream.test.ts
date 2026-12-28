@@ -25,6 +25,11 @@ describe("stream locks the VCC layer", () => {
     expect(streamLockReason("vpm_manage", {}, on)).toContain("locked");
     expect(streamLockReason("get_editor_state", {}, on)).toBeNull();
   });
+
+  it("native_dialog is refused too: it presses a button in the editor", () => {
+    const on = { enabled: true, masks: [] };
+    expect(streamLockReason("native_dialog", {}, on)).toContain("locked");
+  });
 });
 
 // F-17: the stream-mode refusal carries the same {error, server} JSON block
@@ -50,6 +55,7 @@ describe("streamLockedResult server identity", () => {
 
 interface Harness {
   mock: MockPlugin;
+  mcp: Client;
   callTool: (name: string, args: Record<string, unknown>) => Promise<CallToolResult>;
   cleanup: () => Promise<void>;
 }
@@ -75,6 +81,7 @@ async function setup(
   await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
   return {
     mock,
+    mcp,
     callTool: async (name, args) =>
       (await mcp.callTool({ name, arguments: args }, undefined, {})) as CallToolResult,
     cleanup: async () => {
@@ -176,6 +183,18 @@ describe("stream mode masking", () => {
     expect(text).not.toContain("SecretProj");
     expect(text).toContain("****");
   });
+
+  it("masks recipe resource reads too (they bypass the tool wrapper)", async () => {
+    // The unavailable-library message lists the absolute paths it probed.
+    h = await setup(["no-recipes-here"]);
+    const err = await h.mcp.readResource({ uri: "recipe://x/y" }).then(
+      () => null,
+      (e: unknown) => e as Error,
+    );
+    expect(err).not.toBeNull();
+    expect(String(err?.message)).toContain("not built yet");
+    expect(String(err?.message)).not.toContain("no-recipes-here");
+  });
 });
 
 describe("maskText unit behavior", () => {
@@ -188,6 +207,79 @@ describe("maskText unit behavior", () => {
     expect(maskText("C:\\\\Users\\\\exampleuser\\\\x.txt", state)).toBe(
       "C:\\\\Users\\\\****\\\\x.txt",
     );
+  });
+
+  it("masks whole user names with spaces, any case, and POSIX home dirs", () => {
+    expect(maskText("C:\\Users\\John Smith\\Documents\\a.txt", state)).toBe(
+      "C:\\Users\\****\\Documents\\a.txt",
+    );
+    expect(maskText("C:\\Users\\田中\u3000太郎\\Unity", state)).toBe("C:\\Users\\****\\Unity");
+    expect(maskText("c:/users/alice/x", state)).toBe("c:/users/****/x");
+    expect(maskText("save to C:/Users/alice, then retry", state)).toBe(
+      "save to C:/Users/****, then retry",
+    );
+    expect(maskText("/Users/alice/Library and /home/bob/proj", state)).toBe(
+      "/Users/****/Library and /home/****/proj",
+    );
+    expect(maskText("\\\\nas\\Users\\John Smith\\x and //pc/C$/Users/alice/y", state)).toBe(
+      "\\\\nas\\Users\\****\\x and //pc/C$/Users/****/y",
+    );
+    expect(maskText("\\\\\\\\nas\\\\Users\\\\alice\\\\x", state), "JSON form").toBe(
+      "\\\\\\\\nas\\\\Users\\\\****\\\\x",
+    );
+    for (const url of ["https://example.com/users/alice", "https://example.com/a/homes/alice"]) {
+      expect(maskText(url, state)).toBe(url);
+    }
+    // Not a home dir: URL path segments are left alone.
+    expect(maskText("https://example.com/home/page", state)).toBe("https://example.com/home/page");
+  });
+
+  it("masks user names on a NAS, below other folders and after a line break", () => {
+    for (const [path, masked] of [
+      ["\\\\nas\\homes\\John Smith\\x", "\\\\nas\\homes\\****\\x"],
+      ["//nas/homes/alice/Unity", "//nas/homes/****/Unity"],
+      ["Z:\\homes\\alice\\x", "Z:\\homes\\****\\x"],
+      ["\\\\pc\\D\\Users\\alice\\x", "\\\\pc\\D\\Users\\****\\x"],
+      ["\\\\pc\\backup\\old pc\\Users\\alice\\x", "\\\\pc\\backup\\old pc\\Users\\****\\x"],
+      ["D:\\Backup\\Users\\alice\\x", "D:\\Backup\\Users\\****\\x"],
+      ["C:\\Users\\alice\\old\\Users\\bob\\x", "C:\\Users\\****\\old\\Users\\****\\x"],
+      ["/Volumes/homes/alice/x", "/Volumes/homes/****/x"],
+      ["/Volumes/homes-1/alice/x", "/Volumes/homes-1/****/x"],
+      ["/Volumes/Backup/Users/alice/x", "/Volumes/Backup/Users/****/x"],
+      ["/System/Volumes/Data/Users/alice/x", "/System/Volumes/Data/Users/****/x"],
+      ["/mnt/c/Users/John Smith/x", "/mnt/c/Users/****/x"],
+      ["/mnt/homes/alice/x", "/mnt/homes/****/x"],
+      ["/var/services/homes/alice/x", "/var/services/homes/****/x"],
+      ["/var/home/alice/x", "/var/home/****/x"],
+      ["/Users/alice", "/Users/****"],
+      ["C:\\Users\\alice", "C:\\Users\\****"],
+      ["file://nas/homes/alice/x", "file://nas/homes/****/x"],
+    ] as const) {
+      expect(maskText(path, state)).toBe(masked);
+      // In a tool answer it is JSON: a quote and a line break are two characters there.
+      const json = (p: string): string => JSON.stringify(`"${p}" moved to\n${p}`);
+      expect(maskText(json(path), state)).toBe(json(masked));
+    }
+    for (const path of [
+      "C:\\Projects\\Avatar\\Assets\\a.png",
+      "//nas/share/Avatar/b.png",
+      "Assets\\Homes\\Kitchen.cs",
+      "Assets\\\\Homes\\\\Kitchen.cs", // in JSON
+      "Assets/Media/Users/x.cs",
+    ]) {
+      expect(maskText(path, state)).toBe(path);
+    }
+  });
+
+  it("masks the names of all paths that stand in one line", () => {
+    for (const [text, masked] of [
+      ["C:\\Users\\alice C:\\Users\\bob", "C:\\Users\\**** C:\\Users\\****"],
+      ["C:/Users/alice/a b D:/Backup/Users/bob/x", "C:/Users/****/a b D:/Backup/Users/****/x"],
+      ["C:\\x to D:\\old\\Users\\John Smith E:\\homes\\bob", "C:\\x to D:\\old\\Users\\**** E:\\homes\\****"],
+    ] as const) {
+      expect(maskText(text, state)).toBe(masked);
+      expect(maskText(JSON.stringify(text), state)).toBe(JSON.stringify(masked));
+    }
   });
 
   it("never touches bare words (TOKEN survives the default rules)", () => {

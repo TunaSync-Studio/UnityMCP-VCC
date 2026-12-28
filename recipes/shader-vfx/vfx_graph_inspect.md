@@ -12,7 +12,6 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
 try
 {
     var guids = AssetDatabase.FindAssets("t:VisualEffectAsset");

@@ -2,43 +2,33 @@
 name: animator_state_create
 old_tool: animator_state_create
 request_type: animatorStateCreate
-description: "Create AnimatorState in given controller layer with optional clip motion."
+description: "Add a state to a layer of an Animator Controller, with an animation clip if you give one."
 category: animation-animator
 tags: [unity, animator, state]
 params:
-  - {name: controllerPath, type: string, required: true, desc: ""}
-  - {name: stateName, type: string, required: true, desc: ""}
-  - {name: layerIndex, type: number, required: false, desc: ""}
-  - {name: clipPath, type: string, required: false, desc: ""}
+  - {name: controllerPath, type: string, required: true, desc: "Animator Controller, e.g. Assets/MyAvatar/FX.controller"}
+  - {name: stateName, type: string, required: true, desc: "Name of the new state; must not exist in the layer yet"}
+  - {name: layerIndex, type: integer, required: false, desc: "Layer number from the top, default 0"}
+  - {name: clipPath, type: string, required: false, desc: "Animation clip, e.g. Assets/Anim/Idle.anim"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, UnityEditor.Animations
-// --- injected helper shims (from AnimatorGraphHandler.cs) ---
-AnimatorController Load(string path) => AssetDatabase.LoadAssetAtPath<AnimatorController>(path);
-// --- end shims ---
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string ctrlPath = argd?.TryGetValue("controllerPath", out var c) == true ? c?.ToString() : null;
-    string stateName = argd?.TryGetValue("stateName", out var s) == true ? s?.ToString() : null;
-    int layerIndex = argd?.TryGetValue("layerIndex", out var li) == true && int.TryParse(li?.ToString(), out var l) ? l : 0;
-    string clipPath = argd?.TryGetValue("clipPath", out var cp) == true ? cp?.ToString() : null;
-    if (string.IsNullOrEmpty(ctrlPath) || string.IsNullOrEmpty(stateName)) { return new { success = false, error = "controllerPath + stateName required" };  }
-
-    var ac = Load(ctrlPath);
-    if (ac == null) { return new { success = false, error = "controller not found" };  }
-    if (layerIndex >= ac.layers.Length) { return new { success = false, error = "layerIndex out of range" };  }
-
-    var sm = ac.layers[layerIndex].stateMachine;
-    var st = sm.AddState(stateName);
-    if (!string.IsNullOrEmpty(clipPath)) { var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(clipPath); if (clip != null) st.motion = clip; }
-    EditorUtility.SetDirty(ac);
-    AssetDatabase.SaveAssets();
-    return new { success = true, controllerPath = ctrlPath, layer = ac.layers[layerIndex].name, stateName };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+// requires-using: UnityEditor.Animations
+string controllerPath = (string)args["controllerPath"];
+var ac = AssetDatabase.LoadAssetAtPath<AnimatorController>(controllerPath);
+if (ac == null) return new { success = false, error = "controllerPath: no Animator Controller at '" + controllerPath + "'" };
+int layerIndex = (int?)args["layerIndex"] ?? 0;
+if (layerIndex < 0 || layerIndex >= ac.layers.Length) return new { success = false, error = "layerIndex: 0 to " + (ac.layers.Length - 1) };
+string stateName = (string)args["stateName"], clipPath = (string)args["clipPath"];
+if (string.IsNullOrEmpty(stateName)) return new { success = false, error = "stateName required" };
+var clip = string.IsNullOrEmpty(clipPath) ? null : AssetDatabase.LoadAssetAtPath<AnimationClip>(clipPath);
+if (clip == null && !string.IsNullOrEmpty(clipPath)) return new { success = false, error = "clipPath: no animation clip at '" + clipPath + "', nothing was added" };
+var machine = ac.layers[layerIndex].stateMachine;
+if (machine.states.Any(s => s.state.name == stateName)) return new { success = false, error = "the layer has a state with this name already: " + stateName };
+var state = machine.AddState(stateName); state.motion = clip;
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+return new { success = true, controllerPath, layer = ac.layers[layerIndex].name, stateName = state.name, clip = clip != null ? clip.name : null, isDefaultState = machine.defaultState == state };
 ```

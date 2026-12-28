@@ -2,16 +2,23 @@
 name: sentis_inference_run
 old_tool: sentis_inference_run
 request_type: sentisInferenceRun
-description: "Sentis WorkerFactory detect"
+description: "Code that runs a neural network with Sentis in Unity 6 and reads the result."
 category: ai-sentis
-tags: [unity]
+tags: [unity, sentis, inference, worker, tensor, note]
 params: []
-kind: recipe
+kind: doc
 sync: sync
 requires: []
 qa: clean
 ---
-```csharp
-// requires-using: System.IO, System.Reflection
-try { var ws_t = AppDomain.CurrentDomain.GetAssemblies().SelectMany(a => { try { return a.GetTypes(); } catch { return new Type[0]; } }).FirstOrDefault(x => x.FullName == "Unity.Sentis.WorkerFactory"); return new { success = true, workerFactoryAvailable = ws_t != null, note = "Use sentis_input_template + ModelLoader.Load + WorkerFactory.CreateWorker." }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+```text
+using Unity.InferenceEngine;   // package com.unity.ai.inference, Unity 6
+
+var model = ModelLoader.Load(modelAsset);                       // ModelAsset, an imported .onnx file
+using var worker = new Worker(model, BackendType.GPUCompute);   // or BackendType.CPU
+using var input = new Tensor<float>(new TensorShape(1, 1), new[] { 43f });
+worker.Schedule(input);
+var output = worker.PeekOutput() as Tensor<float>;              // belongs to the worker
+float[] values = output.DownloadToArray();                      // waits for the GPU; ReadbackAndCloneAsync does not
+For Sentis 1.x in Unity 2022 see the note sentis_inference_setup.
 ```

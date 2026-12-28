@@ -2,9 +2,9 @@
 name: build_i_o_s_settings
 old_tool: build_i_o_s_settings
 request_type: buildIOSSettings
-description: "iOS BuildTarget support detect"
+description: "Read whether this editor has the iOS build module, which VRChat uploads for iOS need, whether iOS is the active target, and the iOS settings of the project."
 category: build-target
-tags: [unity]
+tags: [unity, ios, build-target]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,5 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Build
-try { return new { success = true, currentTarget = EditorUserBuildSettings.activeBuildTarget.ToString(), iOSSupported = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.iOS, BuildTarget.iOS) }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+return new { success = true, moduleInstalled = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.iOS, BuildTarget.iOS), active = EditorUserBuildSettings.activeBuildTarget == BuildTarget.iOS, activeTarget = EditorUserBuildSettings.activeBuildTarget.ToString(), bundleIdentifier = PlayerSettings.GetApplicationIdentifier(UnityEditor.Build.NamedBuildTarget.iOS), minimumOS = PlayerSettings.iOS.targetOSVersionString };
 ```

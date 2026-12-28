@@ -6,15 +6,14 @@ description: "Set AssetImporter.assetBundleName for given asset path."
 category: asset-assetbundle
 tags: [unity, assetbundle]
 params:
-  - {name: assetPath, type: string, required: true, desc: ""}
-  - {name: bundleName, type: string, required: true, desc: ""}
+  - {name: assetPath, type: string, required: true, desc: "e.g. Assets/MyAvatar/Avatar.prefab"}
+  - {name: bundleName, type: string, required: true, desc: "Name of the bundle, lower case"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO
 try
 {
     var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();

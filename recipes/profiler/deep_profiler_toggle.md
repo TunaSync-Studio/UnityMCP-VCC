@@ -2,9 +2,9 @@
 name: deep_profiler_toggle
 old_tool: deep_profiler_toggle
 request_type: deepProfilerCapture
-description: "Report Profiler.enabled state. Deep Profile toggle requires manual Editor menu."
+description: "Turn the Profiler's Deep Profile on or off by script."
 category: profiler
-tags: [unity, deep-profiler, doc-stub]
+tags: [profiler, deep-profile, performance, note]
 params: []
 kind: doc
 sync: sync
@@ -12,5 +12,6 @@ requires: []
 qa: clean
 ---
 ```text
-Deep profiler toggle requires Editor menu (Window > Analysis > Profiler > Deep Profile).
+UnityEditorInternal.ProfilerDriver.deepProfiling = true; EditorUtility.RequestScriptReload(); return "reloading";
+It measures every method call and makes the editor much slower. Set it to false the same way afterwards.
 ```

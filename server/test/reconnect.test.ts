@@ -5,7 +5,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../src/config.js";
 import { UnityMcpError } from "../src/errors.js";
 import { Connection, type ConnectionEvents } from "../src/transport/connection.js";
@@ -68,6 +68,106 @@ describe("reconnect", () => {
     expect(result).toEqual({ heldCall: true });
     expect(client.getState()).toBe("ready");
     expect(mock.connectionCount).toBe(2);
+  });
+
+  it("sends a request again when a reload hit before anything of it ran", async () => {
+    let calls = 0;
+    mock = new MockPlugin({
+      registryDir: tmp,
+      handlers: {
+        "eval.run": async (params, ctx) => {
+          calls += 1;
+          if (calls === 1) await ctx.delay(60_000); // waits for the compile, then the reload hits
+          return { ran: calls, params };
+        },
+      },
+    });
+    await mock.start();
+    client = new UnityClient({ config: cfg, backoffMs: [50, 100, 200], heartbeatMs: 0 });
+
+    const call = client.call("eval.run", { code: "x" }, { timeoutMs: 10_000 });
+    await waitFor(() => calls === 1);
+    const reload = mock.simulateReload({ resumeMs: 200, notStarted: true, byeDelayMs: 150 });
+    await sleep(50);
+    // Between that answer and the bye the old connection takes nothing any more.
+    const later = client.call("sys.echo", { later: true }, { timeoutMs: 10_000 });
+    await reload;
+
+    expect(await call).toEqual({ ran: 2, params: { code: "x" } });
+    expect(await later).toEqual({ later: true });
+    expect(mock.connectionCount).toBe(2);
+    const ids = mock.received.reqs.filter((r) => r.method === "eval.run").map((r) => r.id);
+    expect(new Set(ids).size).toBe(2);
+    expect(mock.received.reqs.filter((r) => r.method === "sys.echo")).toHaveLength(1);
+  });
+
+  it("sends a request again that crossed the bye of a reload", async () => {
+    let calls = 0;
+    mock = new MockPlugin({
+      registryDir: tmp,
+      handlers: {
+        "eval.run": async (_params, ctx) => {
+          calls += 1;
+          if (calls === 1) await ctx.delay(60_000);
+          return { ran: calls };
+        },
+      },
+    });
+    await mock.start();
+    client = new UnityClient({ config: cfg, backoffMs: [50, 100, 200], heartbeatMs: 0 });
+
+    const call = client.call("eval.run", { code: "x" }, { timeoutMs: 10_000 });
+    await waitFor(() => calls === 1);
+    await mock.simulateReload({ resumeMs: 100, crossed: true });
+    expect(await call).toEqual({ ran: 2 });
+  });
+
+  it("never repeats a request that may have run", async () => {
+    let calls = 0;
+    mock = new MockPlugin({
+      registryDir: tmp,
+      handlers: {
+        "eval.run": async (_params, ctx) => {
+          calls += 1;
+          await ctx.delay(60_000);
+        },
+      },
+    });
+    await mock.start();
+    client = new UnityClient({ config: cfg, backoffMs: [50, 100, 200], heartbeatMs: 0 });
+
+    const call = client.call("eval.run", { code: "x" }, { timeoutMs: 10_000 });
+    const outcome = expect(call).rejects.toMatchObject({ code: "DOMAIN_RELOAD", retryable: true });
+    await waitFor(() => calls === 1);
+    await mock.simulateReload({ resumeMs: 100 });
+    await outcome;
+    await waitFor(() => client!.getState() === "ready", 8000);
+    expect(calls).toBe(1);
+  });
+
+  it("a request held for a second try can still be cancelled", async () => {
+    let calls = 0;
+    mock = new MockPlugin({
+      registryDir: tmp,
+      handlers: {
+        "eval.run": async (_params, ctx) => {
+          calls += 1;
+          await ctx.delay(60_000);
+        },
+      },
+    });
+    await mock.start();
+    client = new UnityClient({ config: cfg, backoffMs: [50, 100, 200], heartbeatMs: 0 });
+
+    const abort = new AbortController();
+    const call = client.call("eval.run", { code: "x" }, { timeoutMs: 10_000, signal: abort.signal });
+    const outcome = expect(call).rejects.toMatchObject({ code: "CANCELLED" });
+    await waitFor(() => calls === 1);
+    await mock.simulateReload({ resumeMs: 600, notStarted: true });
+    abort.abort();
+    await outcome;
+    await waitFor(() => client!.getState() === "ready", 8000);
+    expect(calls).toBe(1);
   });
 
   it("ghost regression (Connection level): destroying conn A leaves conn B fully working", async () => {
@@ -180,52 +280,120 @@ describe("reconnect", () => {
     expect(client.getState()).toBe("failed");
   });
 
-  it("fails fast with UNITY_UNREACHABLE while failed, before any grace", async () => {
+  it("a held call that cannot be transmitted answers at once instead of sitting out its deadline", async () => {
     mock = new MockPlugin({ registryDir: tmp });
     await mock.start();
-    // Point the client at a selector that exists, then stop the listener but
-    // keep a registry file with a live pid and a dead port.
+    client = new UnityClient({ config: cfg, backoffMs: [50, 100], heartbeatMs: 0 });
+    await client.call("sys.echo", { warm: 1 });
+    await mock.simulateReload({ resumeMs: 200, resumeHintMs: 100 });
+    await waitFor(() => client!.getState() !== "ready");
+
+    // The new socket races shut between the handshake and the queue flush.
+    const realSend = Connection.prototype.send;
+    const send = vi.spyOn(Connection.prototype, "send").mockImplementation(function (
+      this: Connection,
+      env: Envelope,
+    ): boolean {
+      if (env.type === "req") return false;
+      return realSend.call(this, env);
+    });
+    try {
+      const started = Date.now();
+      const err = await client.call("sys.echo", { held: true }, { timeoutMs: 20_000 }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect((err as UnityMcpError).code).toBe("UNITY_UNREACHABLE");
+      expect((err as UnityMcpError).obj.retryable).toBe(true);
+      expect(Date.now() - started).toBeLessThan(5000);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  it("treats an unknown bye reason (plugin operator stop) as terminal, not a 30 s grace", async () => {
+    mock = new MockPlugin({ registryDir: tmp });
+    await mock.start();
     client = new UnityClient({ config: cfg, backoffMs: [50], heartbeatMs: 0 });
     await client.call("sys.echo", { warm: 1 });
-    const deadPort = mock.port;
-    await mock.stop();
-    mock = new MockPlugin({ registryDir: tmp }); // placeholder so afterEach stop() works
-    // Rewrite a registry entry pointing at the now-closed port.
-    fs.mkdirSync(tmp, { recursive: true });
-    fs.writeFileSync(
-      path.join(tmp, "deadbeef.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        port: deadPort,
-        projectPath: "C:/Test/MockProject",
-        projectName: "MockProject",
-        pid: process.pid,
-        unityVersion: "x",
-        pluginVersion: "x",
-        protocolV: 1,
-        startedAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
-
-    // The close was unexpected (no bye): 30 s grace would normally apply, but
-    // with the tiny backoff the attempts run and fail quickly; instead just
-    // verify that a call in failed state fails fast without hanging.
-    client.dispose();
-    client = new UnityClient({
-      config: cfg,
-      backoffMs: [50],
-      graceCloseMs: 200,
-      heartbeatMs: 0,
-    });
+    // 2.6.x plugins send this reason from Tools > Disable; the registry
+    // entry (still pointing at a live pid) is left behind here on purpose.
+    await mock.sayByeAndClose("disabled_by_operator");
+    await waitFor(() => client!.getState() === "failed", 2000);
     const started = Date.now();
     const err = await client.call("sys.echo", {}, { timeoutMs: 30_000 }).then(
       () => null,
       (e: unknown) => e,
     );
-    expect(err).toBeInstanceOf(UnityMcpError);
     expect((err as UnityMcpError).code).toBe("UNITY_UNREACHABLE");
-    expect(Date.now() - started).toBeLessThan(5000);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("a timeout longer than a timer can hold does not end a held call at once", async () => {
+    mock = new MockPlugin({ registryDir: tmp });
+    await mock.start();
+    client = new UnityClient({ config: cfg, backoffMs: [50], heartbeatMs: 0 });
+    // Held until the first connection is up.
+    const result = await client.call("sys.echo", { held: 1 }, { timeoutMs: 2 ** 31 });
+    expect(result).toEqual({ held: 1 });
+  });
+
+  it("the first call waits for an editor that is reloading when it comes", async () => {
+    mock = new MockPlugin({ registryDir: tmp });
+    await mock.start();
+    await mock.simulateReload({ resumeMs: 500 }); // the entry stays, nobody listens
+    client = new UnityClient({ config: cfg, backoffMs: [50, 100], heartbeatMs: 0 });
+    expect(await client.call("sys.echo", { first: 1 }, { timeoutMs: 10_000 })).toEqual({ first: 1 });
+    expect(client.getState()).toBe("ready");
+  });
+
+  it("the first call waits for an editor that takes the connection but does not get to answer yet", async () => {
+    mock = new MockPlugin({ registryDir: tmp, silentHellos: 2 });
+    await mock.start();
+    client = new UnityClient({ config: cfg, backoffMs: [20], helloTimeoutMs: 150, heartbeatMs: 0 });
+    expect(await client.call("sys.echo", { first: 1 }, { timeoutMs: 10_000 })).toEqual({ first: 1 });
+    expect(mock.received.hellos).toHaveLength(3);
+  });
+
+  it("a held call that runs out of time says why, and that nothing of it ran", async () => {
+    mock = new MockPlugin({ registryDir: tmp });
+    await mock.start();
+    await mock.simulateReload({ resumeMs: 60_000 });
+    client = new UnityClient({ config: cfg, backoffMs: [50], heartbeatMs: 0 });
+    const err = (await client.call("sys.echo", {}, { timeoutMs: 400 }).catch((e: unknown) => e)) as UnityMcpError;
+    expect(err).toMatchObject({ code: "TIMEOUT", retryable: true });
+    expect(err.message).toMatch(/takes no connection.*ECONNREFUSED/);
+    expect(err.obj.detail).toEqual({ started: false });
+  });
+
+  it("an editor that never listens gets one wait, then calls fail fast until it writes a new entry", async () => {
+    mock = new MockPlugin({ registryDir: tmp });
+    await mock.start();
+    await mock.simulateReload({ resumeMs: 60_000 });
+    client = new UnityClient({
+      config: cfg,
+      backoffMs: [50],
+      graceReloadMs: 300,
+      heartbeatMs: 0,
+      rediscoverMs: 60_000,
+    });
+    const refused = (): Promise<UnityMcpError> =>
+      client!.call("sys.echo", {}, { timeoutMs: 30_000 }).then(
+        () => Promise.reject(new Error("it answered")),
+        (e: unknown) => e as UnityMcpError,
+      );
+    const first = await refused();
+    expect(first.code).toBe("RECONNECT_TIMEOUT");
+    expect(first.message).toMatch(/ECONNREFUSED/);
+    expect(first.obj.detail).toEqual({ started: false });
     expect(client.getState()).toBe("failed");
+
+    const started = Date.now();
+    expect((await refused()).code).toBe("UNITY_UNREACHABLE");
+    expect(Date.now() - started).toBeLessThan(2500); // Windows takes 2 s to refuse
+    expect(client.getState()).toBe("failed");
+
+    mock.writeRegistry({ startedAt: "2026-01-01T00:00:00Z" }); // the editor was started again
+    expect((await refused()).code).toBe("RECONNECT_TIMEOUT");
   });
 });

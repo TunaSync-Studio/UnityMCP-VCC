@@ -2,9 +2,9 @@
 name: coverage_report
 old_tool: coverage_report
 request_type: coverageReport
-description: "CodeCoverage package detect"
+description: "Read whether Unity's Code Coverage package is in the project, and its version."
 category: testing
-tags: [unity]
+tags: [testing, coverage]
 params: []
 kind: recipe
 sync: sync
@@ -12,9 +12,6 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Build
-// --- injected helper shims (from Phase11BHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try { var coverage = FindType("UnityEditor.TestTools.CodeCoverage.CodeCoveragePackage"); return new { success = true, codeCoverageInstalled = coverage != null }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath("Packages/com.unity.testtools.codecoverage");
+return new { success = true, installed = package != null, version = package != null ? package.version : null, use = package != null ? "Window > Analysis > Code Coverage: Enable Code Coverage, then run the tests" : null };
 ```

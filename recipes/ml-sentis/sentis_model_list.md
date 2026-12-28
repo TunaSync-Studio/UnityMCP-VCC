@@ -2,9 +2,9 @@
 name: sentis_model_list
 old_tool: sentis_model_list
 request_type: sentisModelList
-description: "Sentis ModelAsset list"
+description: "List the neural network models (ModelAsset) of Unity's inference package, Sentis or Inference Engine."
 category: ml-sentis
-tags: [unity]
+tags: [sentis, neural-network, onnx, model]
 params: []
 kind: recipe
 sync: sync
@@ -12,9 +12,9 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from Phase11CHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try { var modelType = FindType("Unity.Sentis.ModelAsset"); var guids = modelType != null ? AssetDatabase.FindAssets($"t:{modelType.Name}") : new string[0]; return new { success = true, sentisInstalled = modelType != null, modelCount = guids.Length }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+
+var type = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("Unity.Sentis.ModelAsset") ?? a.GetType("Unity.InferenceEngine.ModelAsset")).FirstOrDefault(t => t != null);
+if (type == null) return new { success = false, error = "Unity's inference package (Sentis) is not in this project" };
+var paths = AssetDatabase.FindAssets("t:ModelAsset").Select(AssetDatabase.GUIDToAssetPath).Distinct().OrderBy(p => p).ToArray();
+return new { success = true, count = paths.Length, models = paths };
 ```

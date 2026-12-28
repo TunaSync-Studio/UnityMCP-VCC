@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 const ARG = process.argv[2];
 if (!ARG) { console.error("usage: node smoke-p1.mjs <projectPathSubstring>"); process.exit(2); }
 const SUBSTR = ARG.toLowerCase();
-const REG_DIR = path.join(process.env.LOCALAPPDATA, "UnityMCP", "registry");
+const REG_DIR = process.env.UNITY_MCP_REGISTRY_DIR ?? path.join(process.env.LOCALAPPDATA, "UnityMCP", "registry");
 
 function findEntry() {
   if (!fs.existsSync(REG_DIR)) return null;
@@ -99,11 +99,16 @@ class Client {
     return (await p).payload;
   }
   async req(method, params = {}, ms = 15000) {
-    const id = randomUUID();
-    const p = this.waitFor(id, ms);
-    this.send({ id, type: "req", payload: { method, params } });
-    const res = await p;
-    return { id, res };
+    // Busy (import, compile, the seconds after a script reload): nothing of the
+    // request ran, so it is sent again, as the server does.
+    for (const end = Date.now() + 60000; ; await new Promise((r) => setTimeout(r, 1000))) {
+      const id = randomUUID();
+      const p = this.waitFor(id, ms);
+      this.send({ id, type: "req", payload: { method, params } });
+      const res = await p;
+      const error = res.payload && res.payload.error;
+      if (!error || error.code !== "BUSY_MODAL" || Date.now() > end) return { id, res };
+    }
   }
   close() { try { this.sock.destroy(); } catch { /* noop */ } }
 }

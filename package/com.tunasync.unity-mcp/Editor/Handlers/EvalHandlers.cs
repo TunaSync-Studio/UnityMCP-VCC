@@ -1,6 +1,6 @@
 // P2 method surface: eval.run and job.*.
 // eval.run and job.submit are mutating (requiresLease: true); job reads are
-// lease-free. eval.run {code, captureLogs?, runAsJob?}: inline honors the
+// lease-free. eval.run {code, args?, captureLogs?, runAsJob?}: inline honors the
 // request deadline; runAsJob submits through JobManager and returns {jobId}.
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -11,9 +11,10 @@ namespace TunaSync.UnityMCP.Editor
     {
         public static void RegisterAll()
         {
-            Dispatcher.RegisterMethod("eval.run", true, EvalRun);
+            Dispatcher.RegisterMethod("eval.run", true, EvalRun, startsLate: true);
             Dispatcher.RegisterMethod("job.submit", true, JobSubmit);
-            Dispatcher.RegisterMethod("job.status", false, JobStatus);
+            // Off the main thread: a job that keeps Unity busy is the one people ask about.
+            Dispatcher.RegisterMethod("job.status", false, JobStatus, offMainThread: true);
             Dispatcher.RegisterMethod("job.wait", false, JobWait);
             Dispatcher.RegisterMethod("job.cancel", false, JobCancel);
         }
@@ -25,18 +26,35 @@ namespace TunaSync.UnityMCP.Editor
             {
                 throw new McpHandlerException(ErrorCodes.InvalidParams, "eval.run: 'code' is required");
             }
+            JObject args = ReadArgs(p);
             bool captureLogs = ReadBool(p, "captureLogs", true);
             bool runAsJob = ReadBool(p, "runAsJob", false);
-            ThrowIfPlayModeBlocked(ReadBool(p, "allowPlayMode", false));
+            bool allowPlayMode = ReadBool(p, "allowPlayMode", false);
+            ThrowIfPlayModeBlocked(allowPlayMode);
 
             if (runAsJob)
             {
+                ctx.MarkStarted();
                 string jobId = JobManager.Submit("eval.run", p, ctx.SessionId);
                 return new { jobId };
             }
 
             return await EvalService.RunAsync(code, captureLogs, ctx.Token,
-                (pct, message, phase) => ctx.Progress(pct, message, phase));
+                (pct, message, phase) => ctx.Progress(pct, message, phase), () =>
+                {
+                    ThrowIfPlayModeBlocked(allowPlayMode); // it may have begun while this one waited and compiled
+                    ctx.MarkStarted();
+                }, args);
+        }
+
+        /// <summary>A copy: the snippet may change it. Null when the caller gave none.</summary>
+        internal static JObject ReadArgs(JObject p)
+        {
+            JToken args = p["args"];
+            if (args == null || args.Type == JTokenType.Null) return null;
+            if (args.Type == JTokenType.Object) return (JObject)args.DeepClone();
+            throw new McpHandlerException(ErrorCodes.InvalidParams,
+                "eval.run: 'args' must be an object, like {\"avatarName\":\"Fox\"}");
         }
 
         /// <summary>
@@ -138,7 +156,7 @@ namespace TunaSync.UnityMCP.Editor
         }
     }
 
-    /// <summary>Runs eval.run as a background job (code re-runs are not resumable).</summary>
+    /// <summary>Runs eval.run as a background job.</summary>
     internal sealed class EvalJobExecutor : IJobExecutor
     {
         public string Method => "eval.run";
@@ -170,12 +188,17 @@ namespace TunaSync.UnityMCP.Editor
             // submit, when play mode has started in the meantime.
             EvalHandlers.ThrowIfPlayModeBlocked(allowPlayMode);
             return EvalService.RunAsync(code, captureLogs, ctx.Token,
-                (pct, message, phase) => ctx.Report(pct, message, phase));
+                (pct, message, phase) => ctx.Report(pct, message, phase),
+                () => EvalHandlers.ThrowIfPlayModeBlocked(allowPlayMode),
+                EvalHandlers.ReadArgs(ctx.Params));
         }
 
-        public bool CanResume(JobRecord record) => false;
+        /// <summary>
+        /// A snippet that waited for Unity's compile, or was itself being compiled, when the
+        /// scripts were reloaded has done nothing yet. One that had begun is never repeated.
+        /// </summary>
+        public bool CanResume(JobRecord record) => record.Phase != EvalService.Running;
 
-        public Task<object> Resume(JobRecord record, JobContext ctx)
-            => throw new System.NotSupportedException("eval.run jobs do not resume");
+        public Task<object> Resume(JobRecord record, JobContext ctx) => Run(ctx);
     }
 }

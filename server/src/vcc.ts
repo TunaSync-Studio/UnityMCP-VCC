@@ -9,11 +9,12 @@
 //     reimplement dependency resolution.
 //
 // Everything here is plain filesystem/process work: no TCP, no plugin.
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { localDataDir } from "./config.js";
+import { editorAlive, pidAlive } from "./discovery.js";
+import { MAX_TIMEOUT_MS, localDataDir, windowsProgram } from "./config.js";
 
 export interface VccProjectEntry {
   path: string;
@@ -38,49 +39,48 @@ export function vccSettingsPath(): string {
   return path.join(localAppData, "VRChatCreatorCompanion", "settings.json");
 }
 
-function readUnityVersion(projectPath: string): string | null {
-  try {
-    const t = fs.readFileSync(
-      path.join(projectPath, "ProjectSettings", "ProjectVersion.txt"),
-      "utf8",
-    );
-    const m = /m_EditorVersion:\s*(\S+)/.exec(t);
-    return m?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
-
 function entryFor(projectPath: string): VccProjectEntry {
   const exists = fs.existsSync(path.join(projectPath, "ProjectSettings"));
   return {
     path: projectPath.replaceAll("\\", "/"),
     name: path.basename(projectPath),
     exists,
-    unityVersion: exists ? readUnityVersion(projectPath) : null,
+    unityVersion: exists ? projectEditorVersion(projectPath) : null,
     hasVpmManifest: fs.existsSync(path.join(projectPath, "Packages", "vpm-manifest.json")),
   };
 }
 
-/** List the projects VCC knows about (settings.json userProjects). */
+/**
+ * List the projects VCC knows about (settings.json userProjects). When that
+ * list could not be read, `warning` says why: "no projects" would be wrong.
+ */
 export function listProjects(settingsFile: string = vccSettingsPath()): {
   settingsPath: string;
   projects: VccProjectEntry[];
+  warning?: string;
 } {
+  const unknown = (reason: string): ReturnType<typeof listProjects> => ({
+    settingsPath: settingsFile,
+    projects: [],
+    warning: `the project list is unknown: ${reason}`,
+  });
   let raw: string;
   try {
     raw = fs.readFileSync(settingsFile, "utf8");
   } catch {
-    return { settingsPath: settingsFile, projects: [] };
+    return unknown(
+      "VCC's settings.json was not found there. VCC keeps it in that place on Windows; " +
+        "set UNITY_MCP_VCC_SETTINGS if yours is elsewhere (a VCC beta keeps it next to the program)",
+    );
   }
   try {
-    const parsed = JSON.parse(raw) as { userProjects?: string[] };
-    const projects = (parsed.userProjects ?? []).map(entryFor);
-    return { settingsPath: settingsFile, projects };
+    const { userProjects } = JSON.parse(raw) as { userProjects?: string[] };
+    if (!Array.isArray(userProjects)) return unknown("settings.json has no userProjects");
+    return { settingsPath: settingsFile, projects: userProjects.map(entryFor) };
   } catch {
     // VCC can briefly expose a partial file while rewriting settings.json.
     // Reads stay non-fatal and, critically, never overwrite that file.
-    return { settingsPath: settingsFile, projects: [] };
+    return unknown("settings.json could not be parsed (VCC may be writing it; try again)");
   }
 }
 
@@ -114,33 +114,50 @@ export function templatesDir(): string {
   return path.join(path.dirname(vccSettingsPath()), "VRCTemplates");
 }
 
-export function listTemplates(dir: string = templatesDir()): string[] {
+/** Unity version of new projects unless the caller names another: VRChat's stable SDK (December 2026). */
+export const STABLE_UNITY = "2022.3";
+
+export interface VccTemplate {
+  name: string;
+  /** The Unity version a project made from it has. */
+  unityVersion: string | null;
+}
+
+export function listTemplates(dir: string = templatesDir()): VccTemplate[] {
   try {
     return fs
       .readdirSync(dir, { withFileTypes: true })
       .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-      .sort();
+      .map((e) => ({ name: e.name, unityVersion: projectEditorVersion(path.join(dir, e.name)) }))
+      .sort((a, b) => (a.name < b.name ? -1 : 1));
   } catch {
     return [];
   }
 }
 
-/** Case-insensitive template lookup; throws with the available list. */
-export function resolveTemplate(name: string, dir: string = templatesDir()): string {
-  const all = listTemplates(dir);
-  const hit = all.find((t) => t.toLowerCase() === name.toLowerCase());
-  if (!hit) {
-    throw new Error(
-      `template '${name}' not found. Available: ${all.length > 0 ? all.join(", ") : "(none - is VCC installed?)"}`,
-    );
-  }
-  return path.join(dir, hit);
+/**
+ * Case-insensitive template lookup; throws with the available list. The Unity
+ * version is checked because VCC can give a familiar name to a newer template:
+ * VCC 2.5 brings Unity 6 ones next to those for 2022.3.
+ */
+export function resolveTemplate(name: string, unity: string = STABLE_UNITY): VccTemplate {
+  const all = listTemplates();
+  const hit = all.find((t) => t.name.toLowerCase() === name.toLowerCase());
+  if (hit && (hit.unityVersion ?? unity).startsWith(unity)) return hit;
+  const available = all.map((t) => `${t.name} (Unity ${t.unityVersion ?? "version unknown"})`);
+  throw new Error(
+    (hit
+      ? `template '${hit.name}' makes a Unity ${hit.unityVersion} project, not ${unity}: choose ` +
+        "another template, or pass 'unity' if the user wants that version. "
+      : `template '${name}' not found. `) +
+      `Available: ${available.length > 0 ? available.join(", ") : "(none - is VCC installed?)"}`,
+  );
 }
 
 export interface CreateProjectResult {
   projectPath: string;
   template: string;
+  unityVersion: string | null;
   copiedFiles: number;
 }
 
@@ -148,16 +165,11 @@ export interface CreateProjectResult {
  * Copies a VCC template to a NEW directory. Refuses to touch an existing
  * one - creation never overwrites.
  */
-export function createProject(
-  templateName: string,
-  projectPath: string,
-  dir: string = templatesDir(),
-): CreateProjectResult {
-  const src = resolveTemplate(templateName, dir);
+export function createProject(template: VccTemplate, projectPath: string): CreateProjectResult {
   if (fs.existsSync(projectPath)) {
     throw new Error(`destination already exists: ${projectPath} (creation never overwrites)`);
   }
-  fs.cpSync(src, projectPath, { recursive: true });
+  fs.cpSync(path.join(templatesDir(), template.name), projectPath, { recursive: true });
   let copied = 0;
   const walk = (p: string): void => {
     for (const e of fs.readdirSync(p, { withFileTypes: true })) {
@@ -168,7 +180,8 @@ export function createProject(
   walk(projectPath);
   return {
     projectPath: projectPath.replaceAll("\\", "/"),
-    template: path.basename(src),
+    template: template.name,
+    unityVersion: template.unityVersion,
     copiedFiles: copied,
   };
 }
@@ -196,12 +209,18 @@ export function registerInVcc(
   try {
     const parsed = JSON.parse(raw) as { userProjects?: string[] } & Record<string, unknown>;
     const winPath = projectPath.replaceAll("/", "\\");
-    const list = parsed.userProjects ?? [];
+    const list = parsed.userProjects;
+    // Writing a new list would leave VCC with this one project.
+    if (!Array.isArray(list)) {
+      return {
+        registered: false,
+        reason: "VCC's settings.json has no project list (userProjects); add the project in VCC",
+      };
+    }
     if (list.some((p) => p.toLowerCase() === winPath.toLowerCase())) {
       return { registered: true, reason: "already registered" };
     }
     list.unshift(winPath);
-    parsed.userProjects = list;
     fs.copyFileSync(settingsFile, settingsFile + ".bak-unity-mcp");
     // L-10 (audit): a direct overwrite could destroy VCC's settings on a
     // mid-write crash. Temp + rename is atomic on one volume.
@@ -226,12 +245,17 @@ export type VrcGetRunner = (args: string[], timeoutMs: number) => Promise<VrcGet
 
 export const VRC_GET_INSTALL_HINT =
   "vrc-get not found on PATH. Install it: winget install anatawa12.vrc-get " +
-  "(or scoop install vrc-get / cargo install vrc-get), then retry. " +
+  "(or scoop install vrc-get / cargo install vrc-get), then retry; if it is still " +
+  "not found, restart the AI client (a running program keeps its old PATH). " +
   "Read-only project inspection (vcc_project) works without it.";
 
-let cachedVrcGet: string | null | undefined;
+let cachedVrcGet: string | undefined;
 
-/** Locate vrc-get on PATH (cached per process). */
+/**
+ * Locate vrc-get on PATH. A hit is cached per process; a miss is NOT, so the
+ * install hint's "install it, then retry" works without restarting the MCP
+ * server (the scan is a handful of access() calls).
+ */
 export function findVrcGet(): string | null {
   if (cachedVrcGet !== undefined) return cachedVrcGet;
   // L-1 (audit): .cmd/.bat cannot be started by execFile (no shell) - finding
@@ -251,7 +275,6 @@ export function findVrcGet(): string | null {
       }
     }
   }
-  cachedVrcGet = null;
   return null;
 }
 
@@ -270,7 +293,7 @@ export const defaultRunner: VrcGetRunner = (args, timeoutMs) =>
     execFile(
       exe,
       args,
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+      { timeout: Math.min(timeoutMs, MAX_TIMEOUT_MS), windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
           // Non-zero exit lands here with a numeric err.code - that is a
@@ -319,33 +342,78 @@ export interface VpmActionSpec {
 }
 
 /**
+ * L-2 (audit): a leading "-" would be parsed by vrc-get as a FLAG, not a
+ * value (argument injection through package/version/project). Reject rather
+ * than insert "--": vrc-get's own flag parsing varies per subcommand. Every
+ * caller-supplied value that reaches a vrc-get argv goes through this. A blank
+ * value is refused as well: an upgrade without a package upgrades everything.
+ */
+export function rejectFlagLike(action: string, label: string, v: string): string {
+  if (v.trim() === "") throw new Error(`vpm_manage ${action}: '${label}' is empty`);
+  if (v.startsWith("-")) {
+    throw new Error(`vpm_manage ${action}: '${label}' may not start with '-' (got '${v}')`);
+  }
+  return v;
+}
+
+/**
+ * Unity version (major.minor) an exact VRChat SDK version is made for, from
+ * the package list VCC and vrc-get keep; null when it is not known.
+ */
+function sdkUnityVersion(id: string, version: string): string | null {
+  if (!/^com\.vrchat\.(base|avatars|worlds)$/.test(id)) return null;
+  try {
+    const list = path.join(path.dirname(vccSettingsPath()), "Repos", "vrc-official.json");
+    const { repo } = JSON.parse(fs.readFileSync(list, "utf8")) as {
+      repo: { packages: Record<string, { versions: Record<string, { unity?: string }> }> };
+    };
+    return repo.packages[id]?.versions[version]?.unity ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Maps a vpm_manage action to a vrc-get invocation. Throws on unknown
  * actions or missing required params - the tool layer converts that to
- * INVALID_PARAMS.
+ * INVALID_PARAMS. `unity`: version of the project when it does not exist yet.
  */
 export function vpmActionSpec(
   action: string,
-  opts: { project?: string; package?: string; version?: string },
+  opts: {
+    project?: string;
+    package?: string;
+    version?: string;
+    prerelease?: boolean;
+    unity?: string | null;
+  },
 ): VpmActionSpec {
-  // L-2 (audit): a leading "-" would be parsed by vrc-get as a FLAG, not a
-  // value (argument injection through package/version). Reject rather than
-  // insert "--": vrc-get's own flag parsing varies per subcommand.
-  const noFlag = (label: string, v: string): string => {
-    if (v.startsWith("-")) {
-      throw new Error(`vpm_manage ${action}: '${label}' may not start with '-' (got '${v}')`);
-    }
-    return v;
-  };
+  const noFlag = (label: string, v: string): string => rejectFlagLike(action, label, v);
   const project = opts.project;
   const needProject = (): string => {
     if (!project) throw new Error(`vpm_manage ${action}: 'project' is required`);
     return noFlag("project", project);
   };
   const needPackage = (): string => {
-    if (!opts.package) throw new Error(`vpm_manage ${action}: 'package' is required`);
-    return noFlag("package", opts.package);
+    if (opts.package === undefined) throw new Error(`vpm_manage ${action}: 'package' is required`);
+    return opts.package;
   };
+  if (opts.package !== undefined) noFlag("package", opts.package);
   if (opts.version !== undefined) noFlag("version", opts.version);
+  const prerelease = opts.prerelease === true ? ["--prerelease"] : [];
+  /** The named version. vrc-get only asks before it installs an SDK for another Unity, and -y says yes. */
+  const wantedVersion = (): string[] => {
+    if (!opts.version) return [];
+    const needs = sdkUnityVersion(needPackage(), opts.version);
+    const has = opts.unity ?? projectEditorVersion(needProject());
+    if (needs !== null && has !== null && !has.startsWith(`${needs}.`)) {
+      throw new Error(
+        `vpm_manage ${action}: ${opts.package} ${opts.version} is the SDK for Unity ${needs}, ` +
+          `this project is Unity ${has}`,
+      );
+    }
+    return [opts.version];
+  };
   switch (action) {
     case "repos":
       return { args: ["repo", "list"], json: false, write: false };
@@ -358,9 +426,12 @@ export function vpmActionSpec(
         write: false,
       };
     case "add": {
-      const a = ["install", "-y", "--project", needProject(), needPackage()];
-      if (opts.version) a.push(opts.version);
-      return { args: a, json: false, write: true };
+      const target = ["--project", needProject(), needPackage()];
+      return {
+        args: ["install", "-y", ...prerelease, ...target, ...wantedVersion()],
+        json: false,
+        write: true,
+      };
     }
     case "remove":
       return {
@@ -377,10 +448,14 @@ export function vpmActionSpec(
       // waives vrc-get's conflict confirmation, so the caller MUST surface
       // stdout/stderr verbatim - a liltoon-style conflict warning sailing
       // through silently is exactly the failure mode this note guards.
-      const a = ["upgrade", "--project", needProject()];
+      const a = ["upgrade", ...prerelease, "--project", needProject()];
       if (opts.package) {
-        a.push(opts.package);
-        if (opts.version) a.push(opts.version);
+        a.push(needPackage(), ...wantedVersion());
+      } else if (opts.version !== undefined || opts.prerelease === true) {
+        throw new Error(
+          "vpm_manage upgrade: 'version' and 'prerelease' need 'package' " +
+            "(without a package every package is upgraded)",
+        );
       }
       a.push("-y");
       return { args: a, json: false, write: true };
@@ -409,15 +484,21 @@ function samePath(a: string, b: string): boolean {
 
 /**
  * Unity's own per-project lock: `<project>/Temp/UnityLockfile` exists while an
- * editor has the project open - independent of whether our plugin compiled.
- * Can be left behind by a hard crash (stale lockfile), which errs in the safe
- * direction for every caller (refuse to clean / refuse to double-launch).
+ * editor or a batch run has the project open - independent of whether our
+ * plugin compiled. A crash leaves the file behind. On Windows a running Unity
+ * keeps it open for itself alone (measured: EBUSY), so a file that can be
+ * opened is such a left-over. Elsewhere the file itself has to do, which errs in
+ * the safe direction for every caller (refuse to clean / to double-launch).
  */
-export function unityLockfilePresent(projectPath: string): boolean {
+export function unityLockHeld(projectPath: string): boolean {
+  const lock = path.join(projectPath, "Temp", "UnityLockfile");
+  if (process.platform !== "win32") return fs.existsSync(lock);
   try {
-    return fs.existsSync(path.join(projectPath, "Temp", "UnityLockfile"));
-  } catch {
+    fs.closeSync(fs.openSync(lock, "r+"));
     return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
   }
 }
 
@@ -445,20 +526,35 @@ export function pickUnityEditorPid(
   const hits: number[] = [];
   for (const { pid, cmd } of lines) {
     if (!Number.isFinite(pid) || pid <= 0) continue;
-    const lower = cmd.toLowerCase();
-    if (lower.includes("-batchmode") || lower.includes("assetimportworker")) continue;
-    const m = /-projectpath\s+(?:"([^"]*)"|([^\s"]+))/i.exec(cmd);
-    const value = m?.[1] ?? m?.[2];
-    if (value === undefined || value.length === 0) continue;
-    if (samePath(value, projectPath)) hits.push(pid);
+    const value = editorProjectOf(cmd);
+    if (value && samePath(value, projectPath)) hits.push(pid);
   }
   return hits.length === 1 ? hits[0] : undefined;
+}
+
+/**
+ * The project of an editor with windows, from its command line. null: it does not say
+ * (or cannot be read: Unity runs as administrator and this server does not).
+ * undefined: a batch run or an AssetImportWorker, not an editor somebody works in.
+ */
+export function editorProjectOf(cmd: string): string | null | undefined {
+  const lower = cmd.toLowerCase();
+  if (lower.includes("-batchmode") || lower.includes("assetimportworker")) return undefined;
+  return projectArgument(cmd);
+}
+
+function projectArgument(cmd: string): string | null {
+  // Not \s: a folder name can have a full-width space, for which Unity Hub writes no quotes.
+  const m = /-projectpath[ \t]+(?:"([^"]*)"|([^ \t"]+))/i.exec(cmd);
+  return m?.[1] || m?.[2] || null;
 }
 
 export interface NativeDialog {
   title: string;
   buttons: string[];
   text?: string;
+  /** The plugin's words for it (ModalProbe): "progress" closes by itself, the others wait for somebody. */
+  kind?: "progress" | "human-only" | "decision";
 }
 
 export interface NativeDialogClickResult {
@@ -471,6 +567,11 @@ export interface NativeDialogClickResult {
   reason?: string;
 }
 
+// The window's own flag. IsWindowVisible also asks the desktop behind it, and that is
+// hidden in a session without a screen (ssh, a service): no dialog was ever seen there.
+const SHOWN_CS = `[DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h, int i);
+  public static bool Shown(IntPtr h){ return (GetWindowLongW(h, -16) & 0x10000000) != 0; }`;
+
 // F-15: BUSY_MODAL can only name a dialog once the PLUGIN is loaded. A modal
 // that blocks Unity *during startup* - the New Input System backend prompt on
 // a world project, a Safe Mode question, an upgrade confirm - therefore hits
@@ -480,6 +581,7 @@ export interface NativeDialogClickResult {
 // side, so it should say which. Detection only - never presses a button.
 const DIALOG_PROBE_PS = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
 Add-Type @"
 using System; using System.Text; using System.Runtime.InteropServices;
 public class McpDlg {
@@ -489,7 +591,7 @@ public class McpDlg {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  ${SHOWN_CS}
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, StringBuilder l, uint f, uint t, out IntPtr r);
   public static string C(IntPtr h){ var sb=new StringBuilder(256); GetClassNameW(h,sb,256); return sb.ToString(); }
   public static string T(IntPtr h){ var sb=new StringBuilder(512); GetWindowTextW(h,sb,512); return sb.ToString(); }
@@ -501,18 +603,20 @@ $out = New-Object System.Collections.ArrayList
 $null = [McpDlg]::EnumWindows({ param($h,$l)
   $p = 0; [void][McpDlg]::GetWindowThreadProcessId($h, [ref]$p)
   if ($p -ne $target) { return $true }
-  if (-not [McpDlg]::IsWindowVisible($h)) { return $true }
+  if (-not [McpDlg]::Shown($h)) { return $true }
   if ([McpDlg]::C($h) -ne '#32770') { return $true }
   $btns = New-Object System.Collections.ArrayList
+  $bars = New-Object System.Collections.ArrayList
   # Collected in a shared list: a plain "$body = ..." inside the nested
   # callback would write a different scope and the text would always be empty.
   $texts = New-Object System.Collections.ArrayList
   $null = [McpDlg]::EnumChildWindows($h, { param($c,$m)
     $cls = [McpDlg]::C($c)
     if ($cls -match 'Button') { $null = $btns.Add((([McpDlg]::T($c)) -replace '&','')) }
+    elseif ($cls -eq 'msctls_progress32') { $null = $bars.Add(1) }
     elseif ($cls -match 'Edit|Static') { $t = [McpDlg]::Body($c); if ($t.Trim().Length -gt 0) { $null = $texts.Add($t) } }
     return $true }, [IntPtr]::Zero)
-  $null = $out.Add([pscustomobject]@{ title = [McpDlg]::T($h); buttons = @($btns); text = (@($texts) -join "\`n") })
+  $null = $out.Add([pscustomobject]@{ title = [McpDlg]::T($h); buttons = @($btns); text = (@($texts) -join "\`n"); progress = ($bars.Count -gt 0) })
   return $true }, [IntPtr]::Zero)
 ConvertTo-Json @($out) -Depth 4 -Compress
 `;
@@ -524,6 +628,7 @@ ConvertTo-Json @($out) -Depth 4 -Compress
 // checks before this script, and the script repeats them at the OS boundary.
 const DIALOG_CLICK_PS = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
 Add-Type @"
 using System; using System.Text; using System.Runtime.InteropServices;
 public class McpDlgClick {
@@ -533,7 +638,7 @@ public class McpDlgClick {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  ${SHOWN_CS}
   [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r);
   [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] public static extern IntPtr SendTextW(IntPtr h, uint m, IntPtr w, StringBuilder l, uint f, uint t, out IntPtr r);
   public static string C(IntPtr h){ var sb=new StringBuilder(256); GetClassNameW(h,sb,256); return sb.ToString(); }
@@ -549,7 +654,7 @@ $refuseText = $env:UNITY_MCP_DIALOG_REFUSE_TEXT
 $dialogs = New-Object System.Collections.ArrayList
 $null = [McpDlgClick]::EnumWindows({ param($h,$l)
   $p = 0; [void][McpDlgClick]::GetWindowThreadProcessId($h, [ref]$p)
-  if ($p -ne $target -or -not [McpDlgClick]::IsWindowVisible($h)) { return $true }
+  if ($p -ne $target -or -not [McpDlgClick]::Shown($h)) { return $true }
   if ([McpDlgClick]::C($h) -cne '#32770' -or [McpDlgClick]::T($h) -cne $expectedTitle) { return $true }
   $buttons = New-Object System.Collections.ArrayList
   $allButtons = New-Object System.Collections.ArrayList
@@ -647,11 +752,11 @@ export function nativeDialogClickRefusal(d: {
  * by the modal loop. It never guesses a title/button and never clicks a
  * negative or destructive choice.
  */
-export function clickNativeDialogButton(
+export async function clickNativeDialogButton(
   pid: number,
   title: string,
   button: string,
-): NativeDialogClickResult {
+): Promise<NativeDialogClickResult> {
   const base = { pid, title, button, dialogMatches: 0, buttonMatches: 0 };
   if (process.platform !== "win32") {
     return { ...base, clicked: false, reason: "native dialog clicking is Windows-only" };
@@ -665,28 +770,16 @@ export function clickNativeDialogButton(
   if (!isAllowedNativeDialogButton(button)) {
     return { ...base, clicked: false, reason: "only the exact OK button is allowed" };
   }
+  const stdout = await runPowerShell(DIALOG_CLICK_PS, {
+    UNITY_MCP_DIALOG_PID: String(pid),
+    UNITY_MCP_DIALOG_TITLE: title,
+    UNITY_MCP_DIALOG_BUTTON: button,
+    UNITY_MCP_DIALOG_REFUSE_TITLE: NATIVE_DIALOG_REFUSE_TITLE,
+    UNITY_MCP_DIALOG_REFUSE_TEXT: NATIVE_DIALOG_REFUSE_TEXT,
+  });
+  if (stdout === null) return { ...base, clicked: false, reason: "dialog click helper failed" };
   try {
-    const r = spawnSync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", DIALOG_CLICK_PS],
-      {
-        encoding: "utf8",
-        timeout: 20_000,
-        windowsHide: true,
-        env: {
-          ...process.env,
-          UNITY_MCP_DIALOG_PID: String(pid),
-          UNITY_MCP_DIALOG_TITLE: title,
-          UNITY_MCP_DIALOG_BUTTON: button,
-          UNITY_MCP_DIALOG_REFUSE_TITLE: NATIVE_DIALOG_REFUSE_TITLE,
-          UNITY_MCP_DIALOG_REFUSE_TEXT: NATIVE_DIALOG_REFUSE_TEXT,
-        },
-      },
-    );
-    if (r.status !== 0 || !r.stdout) {
-      return { ...base, clicked: false, reason: "dialog click helper failed" };
-    }
-    const parsed = JSON.parse(r.stdout.trim().replace(/^﻿/, "")) as {
+    const parsed = JSON.parse(stdout.trim().replace(/^\uFEFF/, "")) as {
       clicked?: unknown;
       dialogMatches?: unknown;
       buttonMatches?: unknown;
@@ -708,76 +801,136 @@ export function clickNativeDialogButton(
   }
 }
 
-/**
- * Visible standard dialogs owned by a pid, read from the OS (no plugin
- * needed). Empty on any failure or on non-Windows - a diagnostic must never
- * break the path it decorates.
- */
-export function describeNativeDialogs(pid: number): NativeDialog[] {
-  if (process.platform !== "win32") return [];
-  try {
-    const r = spawnSync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", DIALOG_PROBE_PS.replace("__PID__", String(pid))],
-      { encoding: "utf8", timeout: 20_000, windowsHide: true },
+/** What a script printed; null when it failed. The server goes on meanwhile. */
+function runPowerShell(script: string, env: Record<string, string> = {}): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      windowsProgram("powershell"),
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      { encoding: "utf8", timeout: 20_000, windowsHide: true, env: { ...process.env, ...env } },
+      (err, stdout) => resolve(err ? null : stdout),
     );
-    if (r.status !== 0 || !r.stdout) return [];
-    const parsed: unknown = JSON.parse(r.stdout.trim().replace(/^﻿/, ""));
-    const arr = Array.isArray(parsed) ? parsed : [parsed];
-    const out: NativeDialog[] = [];
-    for (const d of arr) {
-      if (typeof d !== "object" || d === null) continue;
-      const o = d as { title?: unknown; buttons?: unknown; text?: unknown };
-      if (typeof o.title !== "string" || o.title.length === 0) continue;
-      const body = typeof o.text === "string" ? o.text.trim() : "";
-      out.push({
-        title: o.title,
-        buttons: Array.isArray(o.buttons) ? o.buttons.filter((b): b is string => typeof b === "string") : [],
-        ...(body.length > 0 ? { text: body.slice(0, 1000) } : {}),
-      });
-    }
-    return out;
-  } catch {
-    return [];
-  }
+  });
 }
 
-/** Raw OS process list (Unity-related only), platform-specific. */
-function listUnityProcesses(): OsProcessLine[] {
-  if (process.platform === "win32") {
-    const r = spawnSync(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "Get-CimInstance Win32_Process -Filter \"Name='Unity.exe'\" | " +
-          'ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }',
-      ],
-      { encoding: "utf8", timeout: 15_000, windowsHide: true },
-    );
-    if (r.status !== 0 || !r.stdout) return [];
-    const out: OsProcessLine[] = [];
-    for (const line of r.stdout.split(/\r?\n/)) {
-      const tab = line.indexOf("\t");
-      if (tab <= 0) continue;
-      const pid = Number.parseInt(line.slice(0, tab).trim(), 10);
-      if (Number.isFinite(pid)) out.push({ pid, cmd: line.slice(tab + 1) });
-    }
-    return out;
+/**
+ * Visible standard dialogs owned by a pid, read from the OS (no plugin
+ * needed), the ones that wait for somebody first. null when they could not be
+ * read, which off Windows is always so: not the same as "no dialog".
+ */
+export async function describeNativeDialogs(pid: number): Promise<NativeDialog[] | null> {
+  if (process.platform !== "win32") return null;
+  const stdout = await runPowerShell(DIALOG_PROBE_PS.replace("__PID__", String(pid)));
+  return stdout === null ? null : parseNativeDialogs(stdout);
+}
+
+/** Unity counts in the title of a window that shows how far it is. Same rule as ModalProbe.BusyCounter. */
+const BUSY_COUNTER = /\(busy for [0-9:]+s?\)/;
+
+/** What DIALOG_PROBE_PS printed ("[]" for no dialog); null when it is not that. */
+export function parseNativeDialogs(stdout: string): NativeDialog[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout.trim().replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
   }
-  const r = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8", timeout: 15_000 });
-  if (r.status !== 0 || !r.stdout) return [];
+  const out: NativeDialog[] = [];
+  for (const d of Array.isArray(parsed) ? (parsed as unknown[]) : [parsed]) {
+    if (typeof d !== "object" || d === null) continue;
+    const o = d as { title?: unknown; buttons?: unknown; text?: unknown; progress?: unknown };
+    if (typeof o.title !== "string" || o.title.length === 0) continue;
+    const body = typeof o.text === "string" ? o.text.trim() : "";
+    const dialog: NativeDialog = {
+      title: o.title,
+      buttons: Array.isArray(o.buttons) ? o.buttons.filter((b): b is string => typeof b === "string") : [],
+      ...(body.length > 0 ? { text: body.slice(0, 1000) } : {}),
+    };
+    dialog.kind =
+      o.progress === true || BUSY_COUNTER.test(o.title)
+        ? "progress"
+        : nativeDialogClickRefusal(dialog) !== undefined
+          ? "human-only"
+          : "decision";
+    out.push(dialog);
+  }
+  return [...out.filter((d) => d.kind !== "progress"), ...out.filter((d) => d.kind === "progress")];
+}
+
+/**
+ * Wait for an editor process, but not for a question it asks: that stays up until
+ * somebody answers it. A question counts once it was seen twice, so that a window
+ * which closes by itself does not end the wait.
+ */
+export async function waitForEditor(o: {
+  done: () => boolean;
+  /** The editor has ended. Believed after 10 s: Unity also ends to start itself again. */
+  gone?: () => Promise<boolean>;
+  deadline: number;
+  /** When to look for a question first. A look starts a PowerShell, so not all the time. */
+  lookAfterMs: number;
+  dialogs: () => Promise<NativeDialog[] | null>;
+  sleep: (ms: number) => Promise<void>;
+}): Promise<{ done: boolean; gone?: boolean; dialogs: NativeDialog[] | null }> {
+  let look = Date.now() + o.lookAfterMs;
+  let before: string[] = [];
+  let goneAt: number | undefined;
+  while (!o.done()) {
+    const now = Date.now();
+    if ((await o.gone?.()) !== true) goneAt = undefined;
+    else if (now - (goneAt ??= now) >= 10_000) return { done: false, gone: true, dialogs: [] };
+    const last = now >= o.deadline;
+    if (last || now >= look) {
+      const dialogs = await o.dialogs();
+      const asked = (dialogs ?? []).filter((d) => d.kind !== "progress").map((d) => d.title);
+      if (last || asked.some((title) => before.includes(title))) {
+        return o.done() ? { done: true, dialogs: [] } : { done: false, dialogs };
+      }
+      before = asked;
+      look = Date.now() + (asked.length > 0 ? 3_000 : 10_000);
+    }
+    await o.sleep(1_000);
+  }
+  return { done: true, dialogs: [] };
+}
+
+const PROCESS_LIST_OPTIONS = {
+  encoding: "utf8",
+  timeout: 15_000,
+  windowsHide: true,
+  maxBuffer: 8 * 1024 * 1024,
+} as const;
+
+/** The program that lists the processes, one "<pid> <command line>" per line. */
+function processList(): [string, string[]] {
+  if (process.platform !== "win32") return ["ps", ["-axo", "pid=,command="]];
+  // Without UTF-8, a project folder with a Japanese name comes back garbled and matches nothing.
+  const script =
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; " +
+    "Get-CimInstance Win32_Process -Filter \"Name='Unity.exe'\" | " +
+    'ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }';
+  return [windowsProgram("powershell"), ["-NoProfile", "-NonInteractive", "-Command", script]];
+}
+
+/** The lines of processList() that are about Unity. */
+export function parseProcessList(stdout: string, platform: NodeJS.Platform = process.platform): OsProcessLine[] {
   const out: OsProcessLine[] = [];
-  for (const line of r.stdout.split("\n")) {
-    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
-    const pidText = m?.[1];
-    const cmdText = m?.[2];
-    if (pidText === undefined || cmdText === undefined) continue;
-    if (!cmdText.toLowerCase().includes("unity")) continue;
-    out.push({ pid: Number.parseInt(pidText, 10), cmd: cmdText });
+  for (const line of stdout.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    const m = /^\s*(\d+)[ \t]+(.*)$/.exec(line);
+    if (m?.[1] === undefined || m[2] === undefined) continue;
+    if (platform !== "win32" && !m[2].toLowerCase().includes("unity")) continue;
+    out.push({ pid: Number.parseInt(m[1], 10), cmd: m[2] });
   }
   return out;
+}
+
+/** null when the list could not be read. */
+export function unityProcesses(): Promise<OsProcessLine[] | null> {
+  return new Promise((resolve) => {
+    execFile(...processList(), PROCESS_LIST_OPTIONS, (err, stdout) =>
+      resolve(err ? null : parseProcessList(stdout)),
+    );
+  });
 }
 
 /**
@@ -785,13 +938,42 @@ function listUnityProcesses(): OsProcessLine[] {
  * -projectPath equals this project (exact samePath match; batch/import-worker
  * processes excluded - F-7). Covers editors the registry cannot see - Safe
  * Mode or a failed plugin compile, exactly the states quit/cleanup exist for.
+ * undefined: there is none (or no single one); null: that could not be found out.
  */
-export function findUnityPidByProject(projectPath: string): number | undefined {
+export async function findUnityPidByProject(projectPath: string): Promise<number | null | undefined> {
+  const lines = await unityProcesses();
+  return lines === null ? null : pickUnityEditorPid(lines, projectPath);
+}
+
+/**
+ * The pid of the live editor in the discovery registry that has this project
+ * open: one whose plugin has loaded.
+ */
+export function registeredEditorOn(projectPath: string): number | undefined {
+  let entries: string[] = [];
   try {
-    return pickUnityEditorPid(listUnityProcesses(), projectPath);
+    entries = fs.readdirSync(registryDir());
   } catch {
-    return undefined;
+    return undefined; // no registry dir yet
   }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const file = path.join(registryDir(), name);
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
+        projectPath?: string;
+        pid?: number;
+      };
+      if (!parsed.projectPath || typeof parsed.pid !== "number") continue;
+      if (!samePath(parsed.projectPath, projectPath)) continue;
+      // An elevated or other user's editor (EPERM) counts as alive.
+      if (editorAlive(parsed.pid, fs.statSync(file).mtimeMs)) return parsed.pid;
+      // the entry of an editor that is gone: not an open editor
+    } catch {
+      // unreadable/corrupt entry - resilience over strictness (2.5.0 rule)
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -809,35 +991,9 @@ export function editorOpenOn(projectPath: string): {
   pid?: number;
   source?: "registry" | "lockfile";
 } {
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(registryDir());
-  } catch {
-    // no registry dir yet - fall through to the lockfile check
-  }
-  for (const name of entries) {
-    if (!name.endsWith(".json")) continue;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(registryDir(), name), "utf8")) as {
-        projectPath?: string;
-        pid?: number;
-      };
-      if (!parsed.projectPath || typeof parsed.pid !== "number") continue;
-      if (!samePath(parsed.projectPath, projectPath)) continue;
-      try {
-        process.kill(parsed.pid, 0);
-        return { open: true, pid: parsed.pid, source: "registry" };
-      } catch {
-        // dead pid: stale entry, not an open editor
-      }
-    } catch {
-      // unreadable/corrupt entry - resilience over strictness (2.5.0 rule)
-    }
-  }
-  if (unityLockfilePresent(projectPath)) {
-    return { open: true, source: "lockfile" };
-  }
-  return { open: false };
+  const pid = registeredEditorOn(projectPath);
+  if (pid !== undefined) return { open: true, pid, source: "registry" };
+  return unityLockHeld(projectPath) ? { open: true, source: "lockfile" } : { open: false };
 }
 
 // ---- P1-3: Unity editor lifecycle (editorless layer) -----------------------
@@ -862,20 +1018,15 @@ export function readEditorRegistry(): EditorRegistryEntry[] {
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
     try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(registryDir(), name), "utf8")) as {
+      const file = path.join(registryDir(), name);
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
         projectPath?: string;
         projectName?: string;
         pid?: number;
         port?: number;
       };
       if (!parsed.projectPath || typeof parsed.pid !== "number") continue;
-      let alive = false;
-      try {
-        process.kill(parsed.pid, 0);
-        alive = true;
-      } catch {
-        alive = false;
-      }
+      const alive = editorAlive(parsed.pid, fs.statSync(file).mtimeMs);
       out.push({
         projectPath: parsed.projectPath,
         projectName: parsed.projectName,
@@ -904,61 +1055,86 @@ export function projectEditorVersion(projectPath: string): string | null {
 }
 
 /**
- * Locate the Unity.exe for a project: explicit editor_path > VCC
- * settings.json unityEditors matching the project's m_EditorVersion >
- * the Unity Hub conventional install path for that version.
+ * Version of an installed editor, from the header of a data file every
+ * Windows editor has - the folder can have any name - else from the path (the
+ * Hub names the folder after the version).
  */
-export function resolveUnityExe(
-  projectPath: string,
-  explicit?: string,
-): { exe: string | null; source: string; version: string | null } {
-  const version = projectEditorVersion(projectPath);
+export function editorVersionOf(exe: string): string | null {
+  const version = /\d{4,}\.\d+\.\d+[abfp]\d+(?:c\d+)?/;
+  try {
+    const file = fs.openSync(
+      path.join(path.dirname(exe), "Data", "Resources", "unity_builtin_extra"),
+      "r",
+    );
+    try {
+      const head = Buffer.alloc(96);
+      fs.readSync(file, head, 0, head.length, 0);
+      const hit = version.exec(head.toString("latin1"));
+      if (hit) return hit[0];
+    } finally {
+      fs.closeSync(file);
+    }
+  } catch {
+    // another layout (macOS, Linux)
+  }
+  return version.exec(exe)?.[0] ?? null;
+}
+
+export interface ResolvedEditor {
+  exe: string | null;
+  source: "editor_path" | "vcc" | "hub" | "none";
+  /** m_EditorVersion of the project. */
+  projectVersion: string | null;
+  /** Version of `exe`. */
+  editorVersion: string | null;
+}
+
+/**
+ * Locate the Unity.exe for a project: explicit editor_path > an editor VCC
+ * knows > the Unity Hub install path. Only an explicit path can have another
+ * version than the project; the caller decides about that.
+ */
+export function resolveUnityExe(projectPath: string, explicit?: string): ResolvedEditor {
+  const projectVersion = projectEditorVersion(projectPath);
+  const found = (exe: string, source: ResolvedEditor["source"]): ResolvedEditor => ({
+    exe,
+    source,
+    projectVersion,
+    editorVersion: editorVersionOf(exe),
+  });
   if (explicit) {
     // L-5 (audit): editor_path used to accept ANY existing executable - this
     // tool would then spawn it. Constrain to a Unity editor binary by name.
     const base = path.basename(explicit).toLowerCase();
     const isUnity = base === "unity.exe" || base === "unity";
-    return {
-      exe: isUnity && fs.existsSync(explicit) ? explicit : null,
-      source: "editor_path",
-      version,
-    };
+    return isUnity && fs.existsSync(explicit)
+      ? found(explicit, "editor_path")
+      : { exe: null, source: "editor_path", projectVersion, editorVersion: null };
   }
-  try {
-    const settings = JSON.parse(fs.readFileSync(vccSettingsPath(), "utf8")) as {
-      unityEditors?: unknown;
-      pathToUnityExe?: unknown;
-    };
-    const editors = Array.isArray(settings.unityEditors) ? settings.unityEditors : [];
-    for (const entry of editors) {
-      const p =
-        typeof entry === "string"
-          ? entry
-          : typeof (entry as { path?: unknown }).path === "string"
-            ? (entry as { path: string }).path
-            : null;
-      if (!p || !fs.existsSync(p)) continue;
-      if (version === null || p.includes(version)) {
-        return { exe: p, source: "vcc.unityEditors", version };
-      }
+  if (projectVersion !== null) {
+    for (const exe of vccEditors()) {
+      if (fs.existsSync(exe) && editorVersionOf(exe) === projectVersion) return found(exe, "vcc");
     }
-    if (
-      typeof settings.pathToUnityExe === "string" &&
-      settings.pathToUnityExe.length > 0 &&
-      fs.existsSync(settings.pathToUnityExe) &&
-      (version === null || settings.pathToUnityExe.includes(version))
-    ) {
-      return { exe: settings.pathToUnityExe, source: "vcc.pathToUnityExe", version };
-    }
-  } catch {
-    // no readable VCC settings: fall through to the Hub convention
-  }
-  if (version !== null) {
     const programFiles = process.env.ProgramFiles ?? "C:/Program Files";
-    const hub = path.join(programFiles, "Unity", "Hub", "Editor", version, "Editor", "Unity.exe");
-    if (fs.existsSync(hub)) return { exe: hub, source: "hub", version };
+    const hub = path.join(programFiles, "Unity", "Hub", "Editor", projectVersion, "Editor", "Unity.exe");
+    if (fs.existsSync(hub)) return found(hub, "hub");
   }
-  return { exe: null, source: "none", version };
+  return { exe: null, source: "none", projectVersion, editorVersion: null };
+}
+
+/** Every Unity.exe path in VCC's settings; newer versions fill preferredUnityEditors only. */
+function vccEditors(): string[] {
+  try {
+    const settings = JSON.parse(fs.readFileSync(vccSettingsPath(), "utf8")) as Record<string, unknown>;
+    const listed = Array.isArray(settings.unityEditors) ? settings.unityEditors : [];
+    return [
+      ...listed.map((e) => (e as { path?: unknown } | null)?.path ?? e),
+      ...Object.values(settings.preferredUnityEditors ?? {}),
+      settings.pathToUnityExe,
+    ].filter((p): p is string => typeof p === "string" && p.length > 0);
+  } catch {
+    return []; // no readable VCC settings
+  }
 }
 
 /**
@@ -982,34 +1158,82 @@ export function launchUnity(projectPath: string, exe: string): { pid: number } {
   return { pid: child.pid };
 }
 
-/** Graceful close first: taskkill without /F posts WM_CLOSE. */
-export function closeProcessGracefully(pid: number): { requested: boolean; detail: string } {
-  const r = spawnSync("taskkill", ["/PID", String(pid)], { encoding: "utf8" });
-  return { requested: r.status === 0, detail: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
+/** What became of a request to a process to end. */
+interface EndRequest {
+  requested: boolean;
+  detail: string;
+}
+
+function taskkill(pid: number, ...more: string[]): Promise<EndRequest> {
+  return new Promise((resolve) => {
+    execFile(
+      windowsProgram("taskkill"),
+      ["/PID", String(pid), ...more],
+      { encoding: "utf8", timeout: 15_000, windowsHide: true },
+      (err, stdout, stderr) => {
+        const said = `${stdout}${stderr}`.trim();
+        // It writes in the code page of the console: Japanese text does not arrive as text here.
+        resolve({ requested: err === null, detail: said.includes("\uFFFD") ? "" : said });
+      },
+    );
+  });
+}
+
+/** Why a request to an editor went nowhere although it runs. */
+export function notPassedOn(what: string): string {
+  return process.platform === "win32"
+    ? `Windows did not pass on the request ${what}: Unity runs as administrator and this server does not, or in a session without a screen (ssh)`
+    : `the request ${what} was refused: Unity runs as another user`;
+}
+
+/**
+ * Graceful close first: taskkill without /F posts WM_CLOSE. Off Windows
+ * (where taskkill does not exist and quit could never succeed) SIGTERM is
+ * the equivalent request.
+ */
+export async function closeProcessGracefully(pid: number): Promise<EndRequest> {
+  if (process.platform !== "win32") return signalProcess(pid, "SIGTERM");
+  return taskkill(pid);
 }
 
 /** Forced kill - can corrupt Library; only after a graceful attempt. */
-export function killProcess(pid: number): { requested: boolean; detail: string } {
-  const r = spawnSync("taskkill", ["/PID", String(pid), "/F"], { encoding: "utf8" });
-  return { requested: r.status === 0, detail: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
+export async function killProcess(pid: number): Promise<EndRequest> {
+  if (process.platform !== "win32") return signalProcess(pid, "SIGKILL");
+  return taskkill(pid, "/F");
+}
+
+function signalProcess(pid: number, signal: NodeJS.Signals): EndRequest {
+  try {
+    process.kill(pid, signal);
+    return { requested: true, detail: `${signal} sent to pid ${pid}` };
+  } catch (err) {
+    return { requested: false, detail: `${signal} to pid ${pid} failed: ${(err as Error).message}` };
+  }
 }
 
 // M-5 (kimi audit): this used to be a second implementation that treated
 // EPERM as dead while discovery.ts treats it as alive - quit could misreport
-// its outcome depending on which copy answered. Single source of truth now.
-export { pidAlive } from "./discovery.js";
+// its outcome depending on which copy answered. Single source of truth now
+// (editorOpenOn/readEditorRegistry included).
+export { pidAlive };
 
 /**
  * M-3 (kimi audit): a registry pid is only evidence, not proof - a crashed
  * editor's stale entry plus OS pid reuse could point taskkill at an innocent
- * process. Confirm the pid is actually a Unity image before killing it.
+ * process, also at the editor of another project. Confirm that it is a Unity
+ * with this project before ending it. null: that could not be found out.
  */
-export function isUnityPid(pid: number): boolean {
-  try {
-    return listUnityProcesses().some((p) => p.pid === pid);
-  } catch {
-    return false;
-  }
+export async function isUnityPid(pid: number, projectPath: string): Promise<boolean | null> {
+  const lines = await unityProcesses();
+  return lines === null ? null : hasProjectOpen(lines, pid, projectPath);
+}
+
+/** Whether `pid` is a Unity that has this project open, as far as its command line says. */
+export function hasProjectOpen(lines: readonly OsProcessLine[], pid: number, projectPath: string): boolean {
+  const line = lines.find((p) => p.pid === pid);
+  if (line === undefined) return false;
+  const opened = projectArgument(line.cmd);
+  return opened === null || !path.isAbsolute(opened) || samePath(opened, projectPath);
 }
 
 /**
@@ -1019,13 +1243,15 @@ export function isUnityPid(pid: number): boolean {
  * stale. Library/PackageCache and Library/ArtifactDB re-import for tens of
  * minutes and are never touched.
  */
-export function cleanDerivedLibrary(projectPath: string): { cleaned: string[]; absent: string[] } {
+export async function cleanDerivedLibrary(
+  projectPath: string,
+): Promise<{ cleaned: string[]; absent: string[] }> {
   const cleaned: string[] = [];
   const absent: string[] = [];
   for (const name of ["Bee", "ScriptAssemblies"]) {
     const target = path.join(projectPath, "Library", name);
     if (fs.existsSync(target)) {
-      fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+      await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
       cleaned.push(`Library/${name}`);
     } else {
       absent.push(`Library/${name}`);

@@ -1,9 +1,10 @@
 // One-shot claim of the human VRChat upload arm file.
 //
-// The Unity plugin is the single consumer of the arm: vrc.upload claims it
-// right before a real upload starts (the npm server only pre-checks it). One
-// arm must buy exactly one attempt, also when attempts race - including two
-// editors on one machine sharing %LOCALAPPDATA% (audit item L-3).
+// The arm is one of the two ways in which a person permits an upload
+// (UploadPermission.cs). The Unity plugin is its single consumer: vrc.upload
+// claims it right before a real upload starts. One arm must buy exactly one
+// attempt, also when attempts race - including two editors on one machine
+// sharing %LOCALAPPDATA% (audit item L-3).
 //
 // Claimants serialize on "<arm>.lock", created with FileMode.CreateNew
 // (O_CREAT|O_EXCL on macOS/Linux, CREATE_NEW on Windows), which exactly one
@@ -27,7 +28,7 @@ namespace TunaSync.UnityMCP.Editor
         /// <summary>An arm stamped further ahead than this is refused (clock moved back).</summary>
         internal const double FutureToleranceMinutes = 1.0;
 
-        /// <summary>UNITY_MCP_ARM_TTL_MIN upper bound (24 h), same as the server's MAX_ARM_TTL_MIN.</summary>
+        /// <summary>UNITY_MCP_ARM_TTL_MIN upper bound (24 h).</summary>
         internal const double MaxTtlMinutes = 1440.0;
 
         /// <summary>What a read-only look at the arm found (Inspect).</summary>
@@ -40,6 +41,31 @@ namespace TunaSync.UnityMCP.Editor
             /// <summary>Why it is not usable (null when usable).</summary>
             public string Reason;
         }
+
+        /// <summary>
+        /// What to add to the message when an upload job ends without success, by
+        /// the phase it was in: a plain "failed" invites a second attempt, and the
+        /// first may have arrived. Empty as long as the permission was not used.
+        /// </summary>
+        internal static string Aftermath(string method, string phase)
+        {
+            if (method != "vrc.upload") return "";
+            if (phase == "build")
+            {
+                return " The permission for this upload is used up (the press, or the ticket of the dry run). The " +
+                    "SDK had not reported the start of the upload.";
+            }
+            if (MayHaveArrived(phase))
+            {
+                return " The permission for this upload is used up (the press, or the ticket of the dry run), and " +
+                    "VRChat may have the new version: check the content in the VRChat SDK control panel or on " +
+                    "vrchat.com before trying again.";
+            }
+            return "";
+        }
+
+        /// <summary>Whether VRChat may have the new version although the job broke off in this phase.</summary>
+        internal static bool MayHaveArrived(string phase) => phase == "upload" || phase == "verify";
 
         // File.GetLastWriteTimeUtc's answer for a file that does not exist.
         private static readonly DateTime MissingFileTime = DateTime.FromFileTimeUtc(0);
@@ -72,10 +98,9 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         /// <summary>
-        /// UNITY_MCP_ARM_FILE read the way the server reads it: trimmed, and
-        /// only an absolute path - a relative one would resolve against two
-        /// different working directories (editor vs server). Otherwise the
-        /// default arm location.
+        /// UNITY_MCP_ARM_FILE, trimmed, and only an absolute path: a relative
+        /// one would mean another file in every program that reads it.
+        /// Otherwise the default arm location.
         /// </summary>
         internal static string ResolveArmFile(string envValue, string fallbackPath)
         {
@@ -88,9 +113,9 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         /// <summary>
-        /// UNITY_MCP_ARM_TTL_MIN read the way the server reads it: a positive,
-        /// finite number of minutes, parsed culture-invariantly ("1.5" means
-        /// 1.5 minutes in every locale). Anything else gives the fallback.
+        /// UNITY_MCP_ARM_TTL_MIN: a positive, finite number of minutes, parsed
+        /// culture-invariantly ("1.5" means 1.5 minutes in every locale).
+        /// Anything else gives the fallback.
         /// </summary>
         internal static double ResolveTtlMinutes(string envValue, double fallbackMinutes)
         {

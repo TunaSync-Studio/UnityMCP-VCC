@@ -2,7 +2,7 @@
 name: bake_state_export
 old_tool: bake_state_export
 request_type: bakeStateExport
-description: "Export Lightmapping.lightingSettings (resolution / sample count) + isRunning state."
+description: "Read the lighting settings of the active scene: baker, resolution, samples and whether a bake is running."
 category: lighting
 tags: [unity, bake, settings]
 params: []
@@ -12,21 +12,7 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO
-try
-{
-    var lm = Lightmapping.lightingSettings;
-    return new
-    {
-        success = true,
-        bakedGI = Lightmapping.bakedGI,
-        realtimeGI = Lightmapping.realtimeGI,
-        isRunning = Lightmapping.isRunning,
-        settingsName = lm != null ? lm.name : "(none)",
-        indirectResolution = lm?.indirectResolution,
-        lightmapResolution = lm?.lightmapResolution,
-        sampleCount = lm?.directSampleCount
-    };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+bool has = Lightmapping.TryGetLightingSettings(out var s);
+return new { success = true, isRunning = Lightmapping.isRunning, settings = has ? s.name : "(none: Unity's defaults)", asset = has ? AssetDatabase.GetAssetPath(s) : null, bakedGI = has && s.bakedGI, realtimeGI = has && s.realtimeGI, lightmapper = has ? s.lightmapper.ToString() : null,
+    lightmapResolution = has ? s.lightmapResolution : (float?)null, lightmapMaxSize = has ? s.lightmapMaxSize : (int?)null, directSamples = has ? s.directSampleCount : (int?)null, indirectSamples = has ? s.indirectSampleCount : (int?)null, environmentSamples = has ? s.environmentSampleCount : (int?)null, bounces = has ? s.maxBounces : (int?)null };
 ```

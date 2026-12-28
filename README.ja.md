@@ -28,7 +28,7 @@ claude mcp add unity-mcp -- npx -y tunasync-unity-mcp
 codex mcp add unity-mcp -- npx -y tunasync-unity-mcp
 ```
 
-**3 —** プロジェクトを開いて初回の同意ダイアログを承認 (`Tools > TunaSync Unity MCP > Creator Console`)、AI に `unity_health_check` を頼んで接続を確認。
+**3 —** プロジェクトを開いて初回の同意ダイアログを承認 (`Tools > TunaSync Unity MCP > Creator Console`)、AI に `unity_health_check` を頼んで接続を確認。つながらない時も、何が足りないかを教えてくれます ([つながらない時](docs/INSTALL.ja.md#つながらない時))。
 
 MCPセッション不要のローカル診断:
 
@@ -36,7 +36,7 @@ MCPセッション不要のローカル診断:
 npx -y tunasync-unity-mcp doctor
 ```
 
-詳細 (UPM 経路・手動 MCP 設定・実アップロードの arm): `docs/INSTALL.ja.md`。
+詳細 (UPM 経路・手動 MCP 設定・実アップロードの許可): `docs/INSTALL.ja.md`。
 
 ## アーキテクチャ
 
@@ -56,13 +56,14 @@ package/com.tunasync.unity-mcp  (Editor 専用 VPM/UPM パッケージ)
    実効 C#10 - 同梱 DLL ゼロ)
 ```
 
-- **プラグイン側がリスナー** → MCP クライアントは何本でも同時接続可能。
+- **プラグイン側がリスナー** → MCP クライアントは 16 本まで同時接続可能。
   ポートの取り合いもゴーストソケットもありません。(2026-08-07 実測:
   1 プラグインに 3 クライアント同時・2 エディタ並行操縦・リースの相互奪取・
   片方を 140 秒フリーズさせても他方は無傷)
-- ドメインリロード儀式: 実行中リクエストには `DOMAIN_RELOAD` (retryable)、
-  クライアントには `bye`、リロード後に同じポートへ再バインド。コンパイル診断は
-  SessionState 経由で生存 (`sys.compile.status`)。
+- コンパイルとスクリプトの再読み込みは、終わるまで待ちます。まだ始まっていない
+  呼び出しは、その後に動きます。動いている途中だったものは `DOMAIN_RELOAD` で
+  終わり、二重には動かしません。リスナーは同じポートへ戻り、コンパイル診断は
+  SessionState 経由で残ります (`sys.compile.status`)。
 - 長時間処理 (NDMF ベイク・VRC アップロード・ビルド) はジョブとして実行され、
   進捗ストリームとリロード耐性を持ちます。
 - 複数セッションの書き込みは自動取得リースで直列化 (TTL 120 秒・takeover 可・
@@ -73,8 +74,10 @@ package/com.tunasync.unity-mcp  (Editor 専用 VPM/UPM パッケージ)
 ## ツール面 (19)
 
 `execute_editor_command` (C# eval・長い処理は `run_as_job`)、
-`get_editor_state` (セクション指定+`max_bytes` ガード)、`scene_query`、
-`get_logs`、`camera_capture`、`unity_health_check` (+wake)、`session_lease`、
+`get_editor_state` (セクション指定+`max_bytes` ガード)、`scene_query` (`bounds` で
+物の位置と大きさも)、`get_logs`、`camera_capture` (ビュー・カメラ・シーンの好きな
+場所から。撮った絵は AI がそのまま見られます)、`unity_health_check` (+wake・
+コンパイルできないスクリプトの名前も)、`session_lease`、
 `job_status`、`job_cancel`、`find_recipe`、`ndmf_bake_run`、`vrc_upload`
 (avatar/world・`dry_run`=アップロード前検査)、`vrc_avatar_audit`。
 
@@ -92,15 +95,16 @@ vrc-get が PATH に無い場合はインストール案内を返し、`vcc_proj
 エディタライフサイクル3本: `unity_editor` (launch / quit / status —
 Unity.exe は VCC 設定か Hub から解決・`-projectPath` 起動のみ。開いているかの
 判定は `Temp/UnityLockfile`+discovery レジストリの2段構え、quit は pid が本当に
-Unity か検証してから・Safe Mode のエディタも OS スキャンで見つけ、起動を
-塞いでいるダイアログは launch が名指しします)、`asset_import`
+Unity か検証してから・Safe Mode のエディタも OS スキャンで見つけます。
+起動や終了を止めているダイアログは launch と quit が名指しします)、`asset_import`
 (`.unitypackage` の一級インポート・常に非対話・取込アセット一覧を返す)、
 `vrc_menu` (メニューの `tree` / `audit` — puppet 含む全パラメータを判定し、
-animate 対象 Transform の実在まで検査して「死にメニュー」を炙り出します。
+アニメーターに無い、動かす相手がもう無い、といった「何もしないメニュー」を見つけます。
 どちらもシーンオブジェクトに加えベイク済みプレハブの資産パスを直接受けます)。
 
-エディタがブロックされている時は、`BUSY_MODAL` エラーと `unity_health_check`
-が**塞いでいるネイティブダイアログを名指し**します (タイトル・ボタン・
+Unity が忙しいだけの時 (インポートや長い処理) は、呼び出しが待ちます。ダイアログ
+で止まっている時は、`BUSY_MODAL` エラーと `unity_health_check` が
+**塞いでいるネイティブダイアログを名指し**します (タイトル・ボタン・
 「勝手に消える進捗」か「人間が答えるべき確認」かの種別まで) — plugin の
 transport thread 上の user32 プローブなので、main thread が固まっている
 まさにその時に動きます。ボタンが 1 つだけのエラー通知なら、`native_dialog`
@@ -108,18 +112,17 @@ transport thread 上の user32 プローブなので、main thread が固まっ�
 本人の判断にあたるダイアログ — ボタンが 2 つ以上あるもの、著作権の宣誓、規約・
 同意・アカウントの確認 — は `human-only` と表示され、このツールは決して押しません。
 
-旧 426 ツールの機能はすべて 出荷 412 本の **レシピ** (`recipes/`) として保存されています:
-markdown 内のフェンス付き C# ブロックを `execute_editor_command` の `code` に
-そのまま貼れます (markdown ファイル全体ではなくコードブロックを貼ること) —
-eval 層が素の文スニペットを `class EditorCommand { static object Execute() }`
-契約に自動ラップし、各レシピの `// requires-using:` ヘッダを解釈し、
-未束縛の `args` を読むボディには空の `args` JObject を自動供給します
-(plugin 2.3.7+。`args` は C# ソース内の変数であってツールパラメータではありません)。
-パラメータ付きレシピをスタブのまま実行するとレシピ自身が `"<field> required"`
-エラーを返すので、ソース内のスタブ行を実値入りの
-`var args = JObject.Parse("{...}");` に置き換えてください。
-`find_recipe` は旧ツール名の完全一致+キーワード検索に対応し、レシピは
-MCP リソース (`recipe://<category>/<name>`) としても公開されます。
+旧 426 ツールの知識は、412 本の **レシピ** (`recipes/`) として入っています
+(C# のコード付きが 367 本、説明と案内だけのものが 45 本)。`find_recipe` に、
+したい事を短い言葉で渡すと (英語。「ミラー」のようなよく使う日本語でも
+見つかります)、合うレシピと、それぞれに渡せる引数が返ります。
+`execute_editor_command {recipe, args}` は、レシピを名前で実行します。引数の
+間違いや不足は、動かす前に知らせます。`find_recipe` に名前をそのまま渡すと、
+コードが返ります。先に中身を確かめたい時や、書き換えて
+`execute_editor_command {code}` で使いたい時は、こちらを使います。レシピは MCP
+リソース (`recipe://<category>/<name>`) としても読めます。レシピは、実行した
+プロジェクトを書き換えます。コード付きのレシピは、2.7.0 で全部、Unity 2022.3 と
+6000.0 でコンパイルし、試験用のプロジェクトで動かしました。
 
 ## インストール前に — できること・状態・AI に何を許すことになるか
 
@@ -134,33 +137,48 @@ MCP リソース (`recipe://<category>/<name>`) としても公開されます�
   (初回のみのダイアログ)。ソケットはループバック専用で、クライアントは
   あなたの OS ユーザーしか読めないトークンの提示が必要です。
 - **プラットフォーム**: 開発・検証は **Windows**。Windows 固定だった箇所は
-  POSIX 対応済み (eval の拡張子なし `dotnet` プローブ・両側の
-  `UNITY_MCP_REGISTRY_DIR`・トークンファイルの chmod 強化) ですが、
-  macOS/Linux の実機ではまだ検証していません — ベストエフォート扱いで。
-- **Unity**: **2022.3.22f1** (VRChat のバージョン) で検証済み。他の 2022.3
-  パッチは動くはずです。Unity 6 / 他メジャーは**対象外** — VRChat がエディタ
-  バージョンを固定しており、非対応ツールチェーンでは eval プローブが誤動作せず
-  明示的に失敗します (`EVAL_ENGINE_UNAVAILABLE`)。
-- **`vrc_upload`**: `dry_run:true` (検証) と実アバター公開経路は実プロジェクトで
-  実射検証済み (2026-08-06)。ワールドの `dry_run` 経路は公開済みワールドで
-  実射検証済み (2026-08-07)。実アップロードは二重ゲート —
-  `confirm:true` (呼び出し側の意思) **と** 人間が作る一回限りの arm ファイル
-  (TTL 30 分) — です。arm は**エディタプラグイン自身**が確認し、アップロード
-  開始の直前に消費します (arm 1 回 = 試行 1 回。試行が同時に来ても通るのは
-  1 回だけ)。そのため、このサーバを迂回するクライアントでも、arm なしに
-  `vrc.upload` で公開することはできません。ただし arm は意思表示のための
-  仕組みで、セキュリティ境界ではありません (エディタ内で実行するコード、
-  たとえば `execute_editor_command` は arm の対象外です)。サーバと Unity
-  パッケージは同じリリースにそろえてください。arm を自分で消費しない古い
-  プラグインには、サーバが実アップロードを送らず `PLUGIN_UPDATE_REQUIRED`
-  を返します (`dry_run` は影響を受けません)。リポジトリのチェックアウト
-  無しで arm する方法: `docs/INSTALL.md` の「Arming a real VRChat upload」
-  参照。
+  POSIX にも対応しました (eval の拡張子なし `dotnet` の検出・両側でそろえた
+  レジストリの既定フォルダー (`$XDG_DATA_HOME` か `~/.local/share`)・
+  トークンファイルの chmod)。サーバーの自動テストは macOS (Apple シリコン) と
+  Linux でも通りますが、Unity とプラグインはまだ実機で試していません —
+  ベストエフォート扱いで。
+- **Unity**: **2022.3.22f1** (VRChat の安定版 SDK が使うバージョン) で検証済み。
+  エディタのツールとレシピは、VRChat SDK を入れない Unity 6000.0.46f1 の
+  プロジェクトでも動かしました。
+  VRChat の Unity 6 対応 SDK (3.11.0) は 2026 年 12 月時点でオープンベータ中で、
+  本ツールではまだ試験していません。Unity 6 からの実アップロード
+  (`vrc_upload`) は止めています。一度 Unity 6 から上げたものは、Unity 2022
+  から更新できなくなるためです。
+- **`vrc_upload`** は、非公開のアバターとワールドを上げます (新規と更新)。
+  実アップロードは 2026-12-29 に VRChat SDK 3.10.7 で検証しました。
+  - 実アップロードは二重ゲートです。`confirm:true` (呼び出し側の意思) **と**、
+    人の許可が要ります。最初は、アップロードのたびに Creator Console でボタンを
+    押す方法です。いつもチャットで許可しているなら、同じ画面で、PC ごとに 1 回
+    だけ切り替えられます (2.7.0)。その後は、AI が、あなたの言葉と、そのアップ
+    ロードの点検 (`dry_run`) が出した 1 回きりの番号を渡します。
+  - 許可は**エディタプラグイン自身**が確認し、アップロード開始の直前に使い切り
+    ます。そのため、このサーバを迂回するクライアントでも、許可なしに
+    `vrc.upload` で上げることはできません。最近のアップロードは Creator Console
+    の一覧に出ます。
+  - 許可は人の意図を示す印で、セキュリティの壁ではありません。エディタ内で
+    実行する C# (たとえば `execute_editor_command`) は対象外です。
+  - 更新できるのは、自分の、非公開のものだけです。新規は非公開で作られます。
+    このツールが何かを公開にすることはありません。
+  - VRChat 側に新しいファイルが載ったのを確かめてから、成功と報告します。
+  - ワールド: VRChat は、生成 AI を使ったかどうかの申告を作者に求めています。
+    新規のワールドには本人の答え (`ai_usage`) が必要です。更新では、ワールドに
+    保存済みの内容がそのまま使われます。
+  - サーバと Unity パッケージは同じリリースにそろえてください。古いプラグイン
+    には、サーバが実アップロードを送らず `PLUGIN_UPDATE_REQUIRED` を返します
+    (`dry_run` は影響を受けません)。
+
+  許可のくわしい説明: `docs/INSTALL.ja.md` の「実 VRChat アップロードの許可」。
 - **配信モード**: `UNITY_MCP_STREAM_MODE=1` で破壊系・公開系ツールをロックし、
   全出力のユーザーパスをマスクします (画面共有セッション用) —
   `docs/STREAMING.md`。
-- **NDMF ベイク** は `Assets/UnityMCP_Bakes/` 配下にベイク済みプレハブを書き、
-  元のアバターには触れません。
+- **NDMF ベイク** はアバターの複製をベイクします。プレハブと、そのために
+  作られた素材は `Assets/UnityMCP_Bakes/` に入り、元のアバターは変わりません。
+  ベイクのたびにファイルが増えるので、要らなくなったものは消してください。
 
 ## 既知の問題
 
@@ -172,11 +190,6 @@ MCP リソース (`recipe://<category>/<name>`) としても公開されます�
   初めてカーブになる) — `ndmf_bake_run` を実行し、返ってきた
   `outputPrefabPath` をそのまま監査してください (audit は資産パスを直接
   受け付けます)。
-- Unity 6 は対象外です (VRChat がエディタバージョンを固定。eval ツール
-  チェーンのプローブは誤動作せず明示的に失敗します)。
-- 一部レシピの front matter は `params:` の宣言が不足しています。eval 層が
-  空の `args` をスタブするのでレシピは動作し、必要なフィールドを自己申告します
-  (上のレシピ段落参照)。
 
 ## インストール
 
@@ -207,6 +220,7 @@ powershell -ExecutionPolicy Bypass -File tools/install-to-project.ps1 -ProjectPa
 - テスト: `cd server && npm test` (vitest・モックプラグイン・Unity 不要)。
 - ライブゲート: `tools/smoke-p1.mjs` (トランスポート)、`tools/smoke-p2.mjs`
   (eval/ジョブ/リロード)、`tools/smoke-p3-mcp.mjs` (MCP フルチェーン)。
+  手順書: `docs/SMOKE_TEST_PROTOCOL.md`。
 
 ## ライセンス
 

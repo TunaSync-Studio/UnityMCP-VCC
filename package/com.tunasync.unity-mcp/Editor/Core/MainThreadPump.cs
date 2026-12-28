@@ -25,13 +25,17 @@ namespace TunaSync.UnityMCP.Editor
         {
             public readonly long LastTickUtcTicks;
             public readonly bool Compiling;
-            public readonly bool IsPlaying;
+            /// <summary>"edit", "play", or "changing" while Unity is on its way from one to the other.</summary>
+            public readonly string PlayMode;
+            /// <summary>The last compile ended with errors, and Unity goes on with the scripts from before.</summary>
+            public readonly bool ScriptsFailed;
 
-            public Snapshot(long lastTickUtcTicks, bool compiling, bool isPlaying)
+            public Snapshot(long lastTickUtcTicks, bool compiling, string playMode, bool scriptsFailed = false)
             {
                 LastTickUtcTicks = lastTickUtcTicks;
                 Compiling = compiling;
-                IsPlaying = isPlaying;
+                PlayMode = playMode;
+                ScriptsFailed = scriptsFailed;
             }
         }
 
@@ -106,12 +110,15 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static void PublishSnapshot()
+        /// <summary>Main thread only.</summary>
+        internal static void PublishSnapshot()
         {
+            bool playing = EditorApplication.isPlaying;
             _snapshot = new Snapshot(
                 DateTime.UtcNow.Ticks,
                 EditorApplication.isCompiling,
-                EditorApplication.isPlaying);
+                playing != EditorApplication.isPlayingOrWillChangePlaymode ? "changing" : playing ? "play" : "edit",
+                EditorUtility.scriptCompilationFailed);
         }
 
         private static void OnUpdate()

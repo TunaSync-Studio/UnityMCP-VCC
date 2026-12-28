@@ -2,21 +2,27 @@
 name: shader_property_add_color
 old_tool: shader_property_add_color
 request_type: shaderPropertyAddColor
-description: "Phase 13 / shader / ShaderPropertyAddColor"
+description: "Set a color property of a material asset. The shader must have the property; none is added."
 category: phase-13-shader
-tags: [unity, phase13]
-params: []
+tags: [material, shader, property, color]
+params:
+  - {name: materialPath, type: string, required: true, desc: "Asset path of the material"}
+  - {name: name, type: string, required: true, desc: "Shader property, e.g. _Color"}
+  - {name: color, type: array, required: true, desc: "[r, g, b, a], 0 to 1"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-Material LoadMat(string p) => AssetDatabase.LoadAssetAtPath<Material>(p);
-// --- end shims ---
-try { var a = Args(); var p = GetS(a, "materialPath"); var n = GetS(a, "name"); var arr = a.TryGetValue("color", out var co) ? co as Newtonsoft.Json.Linq.JArray : null; var m = LoadMat(p); if (m == null || string.IsNullOrEmpty(n) || arr == null || arr.Count != 4) { return new { success = false, error = "materialPath + name + color[r,g,b,a] required" };  } if (m.HasProperty(n)) { m.SetColor(n, new Color(arr[0].ToObject<float>(), arr[1].ToObject<float>(), arr[2].ToObject<float>(), arr[3].ToObject<float>())); EditorUtility.SetDirty(m); AssetDatabase.SaveAssets(); return new { success = true }; } else return new { success = false, error = "property not found" }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string materialPath = (string)args["materialPath"], name = (string)args["name"];
+var m = AssetDatabase.LoadAssetAtPath<Material>(materialPath);
+if (m == null) return new { success = false, error = "materialPath: no material at '" + materialPath + "'" };
+if (string.IsNullOrEmpty(name) || !(m.HasColor(name))) return new { success = false, error = "the shader " + m.shader.name + " has no color property " + name };
+var c = args["color"] as Newtonsoft.Json.Linq.JArray;
+if (c == null || c.Count != 4) return new { success = false, error = "color required: four numbers" };
+var value = new Color((float)c[0], (float)c[1], (float)c[2], (float)c[3]);
+Undo.RecordObject(m, "MCP " + name); m.SetColor(name, value);
+EditorUtility.SetDirty(m); AssetDatabase.SaveAssets();
+return new { success = true, materialPath, name, color = "#" + ColorUtility.ToHtmlStringRGBA(m.GetColor(name)) };
 ```

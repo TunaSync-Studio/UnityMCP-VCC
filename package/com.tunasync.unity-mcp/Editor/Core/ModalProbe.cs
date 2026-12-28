@@ -41,7 +41,7 @@ namespace TunaSync.UnityMCP.Editor
         private static extern bool EnumChildWindows(IntPtr hWnd, EnumWindowsProc cb, IntPtr lParam);
 
         [DllImport("user32.dll")]
-        private static extern bool IsWindowVisible(IntPtr hWnd);
+        private static extern int GetWindowLongW(IntPtr hWnd, int index);
 
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
@@ -49,12 +49,15 @@ namespace TunaSync.UnityMCP.Editor
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder buf, int max);
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowText(IntPtr hWnd, StringBuilder buf, int max);
+        // The text as the window manager keeps it. GetWindowText would send a
+        // message to the main thread and wait until that is free again.
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int InternalGetWindowText(IntPtr hWnd, StringBuilder buf, int max);
 
         /// <summary>
-        /// Visible standard dialogs owned by this process, or null when there
-        /// are none (or user32 is unavailable - non-Windows editor).
+        /// Visible standard dialogs owned by this process, the ones that wait for
+        /// somebody first, or null when there are none (or user32 is unavailable
+        /// - non-Windows editor).
         /// </summary>
         internal static List<ModalInfo> Describe()
         {
@@ -65,7 +68,7 @@ namespace TunaSync.UnityMCP.Editor
                 List<ModalInfo> found = new List<ModalInfo>();
                 EnumWindows((hWnd, lParam) =>
                 {
-                    if (!IsWindowVisible(hWnd)) return true;
+                    if (!IsShown(hWnd)) return true;
                     uint pid;
                     GetWindowThreadProcessId(hWnd, out pid);
                     if (pid != self) return true;
@@ -99,7 +102,7 @@ namespace TunaSync.UnityMCP.Editor
                     found.Add(info);
                     return true;
                 }, IntPtr.Zero);
-                return found.Count > 0 ? found : null;
+                return found.Count > 0 ? WaitingFirst(found) : null;
             }
             catch (DllNotFoundException)
             {
@@ -115,6 +118,14 @@ namespace TunaSync.UnityMCP.Editor
                 // decorates.
                 return null;
             }
+        }
+
+        /// <summary>Errors and sys.modal name the first dialog: not the progress bar behind a question.</summary>
+        internal static List<ModalInfo> WaitingFirst(List<ModalInfo> found)
+        {
+            List<ModalInfo> ordered = found.FindAll(m => m.kind != "progress");
+            ordered.AddRange(found.FindAll(m => m.kind == "progress"));
+            return ordered;
         }
 
         // Same title rule as the server's NATIVE_DIALOG_REFUSE_TITLE (vcc.ts).
@@ -135,6 +146,14 @@ namespace TunaSync.UnityMCP.Editor
             return !string.IsNullOrEmpty(title) && HumanOnlyTitle.IsMatch(title);
         }
 
+        // The window's own flag. IsWindowVisible also asks the desktop behind it, and that is
+        // hidden in a session without a screen (ssh, a service).
+        private static bool IsShown(IntPtr hWnd)
+        {
+            const int GWL_STYLE = -16, WS_VISIBLE = 0x10000000;
+            return (GetWindowLongW(hWnd, GWL_STYLE) & WS_VISIBLE) != 0;
+        }
+
         private static bool ClassNameIs(IntPtr hWnd, string expected)
         {
             StringBuilder buf = new StringBuilder(64);
@@ -145,7 +164,7 @@ namespace TunaSync.UnityMCP.Editor
         private static string WindowText(IntPtr hWnd)
         {
             StringBuilder buf = new StringBuilder(512);
-            GetWindowText(hWnd, buf, buf.Capacity);
+            InternalGetWindowText(hWnd, buf, buf.Capacity);
             return buf.ToString();
         }
     }

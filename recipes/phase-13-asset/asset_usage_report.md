@@ -2,32 +2,30 @@
 name: asset_usage_report
 old_tool: asset_usage_report
 request_type: assetUsageReport
-description: "Phase 13 / asset / AssetUsageReport"
+description: "Find what uses a given asset directly: the scenes, prefabs and materials in Assets/, and the objects of the open scenes, also before they are saved. References from scripts by name are not seen."
 category: phase-13-asset
-tags: [unity, phase13]
-params: []
+tags: [asset, usage, reference, find, texture, material, used-by, scene]
+params:
+  - {name: assetPath, type: string, required: true, desc: "Asset to look for"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEngine.UI
-try
+var asset = AssetDatabase.LoadMainAssetAtPath((string)args["assetPath"] ?? "");
+if (asset == null) return new { success = false, error = "assetPath: no asset at '" + (string)args["assetPath"] + "'" };
+string assetPath = AssetDatabase.GetAssetPath(asset); string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+var usedBy = AssetDatabase.GetAllAssetPaths().Where(p => p.StartsWith("Assets/") && p != assetPath && !AssetDatabase.IsValidFolder(p) && AssetDatabase.GetDependencies(p, false).Contains(assetPath)).OrderBy(p => p).ToList();
+bool Uses(Component c)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string assetPath = argd?.TryGetValue("assetPath", out var ap) == true ? ap?.ToString() : null;
-    if (string.IsNullOrEmpty(assetPath)) { return new { success = false, error = "assetPath required" };  }
-
-    var usedBy = new List<string>();
-    var allAssets = AssetDatabase.GetAllAssetPaths().Where(p => p.StartsWith("Assets/")).Take(20000);
-    foreach (var p in allAssets)
-    {
-        if (p == assetPath) continue;
-        var deps = AssetDatabase.GetDependencies(p, false);
-        if (deps.Contains(assetPath)) usedBy.Add(p);
-    }
-    return new { success = true, assetPath, usedByCount = usedBy.Count, usedBy = usedBy.Take(100).ToList() };
+    if (c == null) return false; // a lost script
+    if (c is Transform) return PrefabUtility.IsAnyPrefabInstanceRoot(c.gameObject) && PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(c.gameObject) == assetPath;
+    var p = new SerializedObject(c).GetIterator(); var seen = new HashSet<long>();
+    for (bool into = true; p.Next(into); into = p.propertyType == SerializedPropertyType.ManagedReference ? seen.Add(p.managedReferenceId) : p.propertyType == SerializedPropertyType.Generic && !(p.isArray && p.arraySize > 2000 && !p.arrayElementType.StartsWith("PPtr")))
+        if (p.propertyType == SerializedPropertyType.ObjectReference && !p.name.StartsWith("m_Prefab") && p.name != "m_CorrespondingSourceObject" && p.objectReferenceValue != null && AssetDatabase.GetAssetPath(p.objectReferenceValue) == assetPath) return true;
+    return false;
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+var inScenes = Enumerable.Range(0, SceneManager.sceneCount).Select(i => SceneManager.GetSceneAt(i)).Where(s => s.isLoaded && (!s.isSubScene || s.path.StartsWith("Assets/"))).SelectMany(s => s.GetRootGameObjects()).SelectMany(g => g.GetComponentsInChildren<Component>(true)).Where(Uses).Select(c => At(c.transform) + (c is Transform ? "" : " (" + c.GetType().Name + ")")).ToList();
+return new { success = true, assetPath, usedByCount = usedBy.Count, usedBy = usedBy.Take(100).ToArray(), objectsInOpenScenes = inScenes.Count, inOpenScenes = inScenes.Take(50).ToArray() };
 ```

@@ -6,14 +6,13 @@ description: "Audit VRCConstraint 6 types (Aim/LookAt/Parent/Position/Rotation/S
 category: vrchat-avatar
 tags: [vrchat, constraint, audit]
 params:
-  - {name: avatarName, type: string, required: false, desc: ""}
+  - {name: avatarName, type: string, required: false, desc: "Name or path of the avatar's active object; empty = the selected object"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.Reflection
 // --- injected helper shims (from VRCAuditHandler.cs) ---
 string GetFullPath(Transform t) {
             if (t == null) return "";
@@ -21,21 +20,21 @@ string GetFullPath(Transform t) {
             while (t != null) { stack.Push(t.name); t = t.parent; }
             return string.Join("/", stack);
         }
-GameObject ResolveAvatar(string name) {
-            if (!string.IsNullOrEmpty(name))
-            {
-                var go = GameObject.Find(name);
-                if (go != null) return go;
-            }
-            return Selection.activeGameObject;
-        }
+GameObject ResolveAvatar(string n)
+{
+    if (string.IsNullOrEmpty(n)) return Selection.activeGameObject;
+    var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
+    if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
+    if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
+    return same[0].t.gameObject;
+}
 // --- end shims ---
 try
 {
     var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
     string avatarName = argd != null && argd.TryGetValue("avatarName", out var an) && an != null ? an.ToString() : null;
     var avatar = ResolveAvatar(avatarName);
-    if (avatar == null) { return new { success = false, error = "avatar not found" };  }
+    if (avatar == null) { return new { success = false, error = "avatarName required, or select an object" };  }
 
     string[] constraintNames = { "VRCAimConstraint", "VRCLookAtConstraint", "VRCParentConstraint", "VRCPositionConstraint", "VRCRotationConstraint", "VRCScaleConstraint" };
     var byType = new Dictionary<string, int>();

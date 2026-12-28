@@ -47,5 +47,15 @@ namespace TunaSync.UnityMCP.Editor.Tests
         {
             Assert.IsFalse(ModalProbe.IsHumanOnly("Preprocess Callback Failed", new List<string> { "OK" }));
         }
+
+        [Test]
+        public void ADialogThatWaitsForSomebodyIsNamedBeforeAProgressBar()
+        {
+            ModalProbe.ModalInfo bar = new ModalProbe.ModalInfo { title = "bar", kind = "progress" };
+            ModalProbe.ModalInfo question = new ModalProbe.ModalInfo { title = "question", kind = "human-only" };
+            List<ModalProbe.ModalInfo> ordered =
+                ModalProbe.WaitingFirst(new List<ModalProbe.ModalInfo> { bar, question });
+            CollectionAssert.AreEqual(new[] { question, bar }, ordered);
+        }
     }
 }

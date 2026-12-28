@@ -2,47 +2,25 @@
 name: gameobject_hierarchy_search
 old_tool: gameobject_hierarchy_search
 request_type: gameObjectHierarchySearch
-description: "Search all scene GameObjects by nameContains + tag + componentName. Returns name/tag/layer/active list."
+description: "Find GameObjects in the open scenes by a part of the name, the tag or a component they have themselves. Inactive ones are included; gives their paths."
 category: hierarchy
-tags: [unity, search, hierarchy]
+tags: [search, hierarchy, find, object, name, tag, component]
 params:
-  - {name: nameContains, type: string, required: false, desc: ""}
-  - {name: tag, type: string, required: false, desc: ""}
-  - {name: componentName, type: string, required: false, desc: ""}
-  - {name: limit, type: number, required: false, desc: ""}
+  - {name: nameContains, type: string, required: false, desc: "Part of the name, upper or lower case"}
+  - {name: tag, type: string, required: false, desc: "Exact tag"}
+  - {name: componentName, type: string, required: false, desc: "Type name, base types count too: Renderer, VRCPhysBone"}
+  - {name: limit, type: integer, required: false, desc: "Most results to return, default 200"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.PackageManager, UnityEditor.PackageManager.Requests
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string nameFilter = argd != null && argd.TryGetValue("nameContains", out var nc) ? nc?.ToString() : null;
-    string tagFilter = argd != null && argd.TryGetValue("tag", out var tg) ? tg?.ToString() : null;
-    string componentFilter = argd != null && argd.TryGetValue("componentName", out var cn) ? cn?.ToString() : null;
-    int limit = argd != null && argd.TryGetValue("limit", out var lm) && int.TryParse(lm?.ToString(), out var li) ? li : 200;
-
-    var results = new List<Dictionary<string, object>>();
-    foreach (var go in UnityEngine.Object.FindObjectsByType<GameObject>(FindObjectsSortMode.None))
-    {
-        if (results.Count >= limit) break;
-        if (nameFilter != null && !go.name.Contains(nameFilter)) continue;
-        if (tagFilter != null && go.tag != tagFilter) continue;
-        if (componentFilter != null && go.GetComponentsInChildren<Component>(true).All(c => c == null || c.GetType().Name != componentFilter)) continue;
-
-        results.Add(new Dictionary<string, object>
-        {
-            ["name"] = go.name,
-            ["tag"] = go.tag,
-            ["layer"] = LayerMask.LayerToName(go.layer),
-            ["activeInHierarchy"] = go.activeInHierarchy
-        });
-    }
-
-    return new { success = true, count = results.Count, results };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+string name = (string)args["nameContains"], tag = (string)args["tag"], component = (string)args["componentName"]; int limit = (int?)args["limit"] ?? 200;
+string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.name + "/" + s; return s; }
+bool Has(GameObject g) { foreach (var c in g.GetComponents<Component>()) for (var t = c == null ? null : c.GetType(); t != null; t = t.BaseType) if (t.Name == component || t.FullName == component) return true; return false; }
+var found = UnityEngine.Object.FindObjectsByType<GameObject>(FindObjectsInactive.Include, FindObjectsSortMode.None)
+    .Where(g => (string.IsNullOrEmpty(name) || g.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0) && (string.IsNullOrEmpty(tag) || g.tag == tag) && (string.IsNullOrEmpty(component) || Has(g)))
+    .Select(g => new { path = At(g.transform), g.tag, layer = LayerMask.LayerToName(g.layer), active = g.activeInHierarchy }).OrderBy(g => g.path).ToList();
+return new { success = true, total = found.Count, truncated = found.Count > limit, results = found.Take(limit).ToArray() };
 ```

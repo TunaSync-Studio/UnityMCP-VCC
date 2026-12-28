@@ -1,6 +1,8 @@
-// Ring buffer of Unity log lines fed from event {kind:"log"} frames.
-// Queried by minimum level, regex, count and sinceId.
+// Ring buffer of Unity log lines, fed from event {kind:"log"} frames and from
+// the plugin's own buffer (logs.get). Queried by minimum level, regex, count
+// and sinceId.
 
+import { runInNewContext } from "node:vm";
 import { makeError } from "../errors.js";
 
 export const LOG_RING_CAPACITY = 2000;
@@ -44,8 +46,33 @@ function rankOf(level: string): number {
   return LEVEL_RANK[level.toLowerCase()] ?? 0;
 }
 
+/** A pattern like "(a+)+$" practically never ends on some texts, and holds up the whole server. */
+const REGEX_LIMIT_MS = 1_000;
+
+/** Which of the entries match, in a context of its own: the only way to stop a pattern. */
+function matching(regex: string, entries: LogEntry[]): boolean[] {
+  try {
+    return runInNewContext(
+      `const re = new RegExp(source, "i");
+       texts.map(([message, stack]) => re.test(message) || (stack !== undefined && re.test(stack)))`,
+      { source: regex, texts: entries.map((e) => [e.message, e.stack]) },
+      { timeout: REGEX_LIMIT_MS },
+    ) as boolean[];
+  } catch (err) {
+    const { code, message } = err as { code?: unknown; message?: unknown };
+    throw makeError(
+      "INVALID_PARAMS",
+      code === "ERR_SCRIPT_EXECUTION_TIMEOUT"
+        ? "regex takes too long on these messages: avoid a repeat inside a repeat, such as (a+)+"
+        : `invalid regex: ${String(message)}`,
+    );
+  }
+}
+
 export class LogRing {
   private readonly entries: LogEntry[] = [];
+  /** Plugin entries in the ring. The time is needed: ids restart with every domain reload. */
+  private readonly known = new Set<string>();
   private seq = 0;
   private total = 0;
 
@@ -64,8 +91,30 @@ export class LogRing {
     return this.entries.length;
   }
 
+  /** One live event; null when the plugin's buffer already brought it. */
+  push(data: unknown): LogEntry | null {
+    const entry = this.add(data);
+    this.trim();
+    return entry;
+  }
+
+  /**
+   * A logs.get answer: adds what the ring does not have, in its place in time.
+   * Live events only start with the connection, so they miss what was logged
+   * before the first call and between a domain reload and the reconnect.
+   */
+  merge(answer: unknown): void {
+    const list = (answer as { entries?: unknown } | null | undefined)?.entries;
+    if (!Array.isArray(list)) return;
+    const before = this.entries.length;
+    for (const data of list) this.add(data);
+    if (this.entries.length === before) return;
+    this.entries.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+    this.trim();
+  }
+
   /** Defensive extraction: the event data shape is plugin-defined. */
-  push(data: unknown): LogEntry {
+  private add(data: unknown): LogEntry | null {
     const d = (typeof data === "object" && data !== null ? data : {}) as Record<string, unknown>;
     const level = typeof d.level === "string" ? d.level.toLowerCase() : "info";
     const message = typeof d.message === "string" ? d.message : JSON.stringify(data);
@@ -76,6 +125,11 @@ export class LogRing {
     const stack = typeof stackRaw === "string" && stackRaw.length > 0 ? stackRaw : undefined;
     const ts = typeof d.ts === "string" ? d.ts : new Date().toISOString();
     const pluginId = typeof d.id === "number" && Number.isFinite(d.id) ? d.id : undefined;
+    if (pluginId !== undefined) {
+      const key = keyOf(pluginId, ts);
+      if (this.known.has(key)) return null;
+      this.known.add(key);
+    }
     const entry: LogEntry = {
       id: ++this.seq,
       ...(pluginId !== undefined ? { pluginId } : {}),
@@ -85,40 +139,38 @@ export class LogRing {
       ...(stack !== undefined ? { stack } : {}),
     };
     this.entries.push(entry);
-    if (this.entries.length > this.capacity) this.entries.shift();
     this.total += 1;
     return entry;
   }
 
+  private trim(): void {
+    if (this.entries.length <= this.capacity) return;
+    for (const old of this.entries.splice(0, this.entries.length - this.capacity)) {
+      if (old.pluginId !== undefined) this.known.delete(keyOf(old.pluginId, old.ts));
+    }
+  }
+
   query(q: LogQuery = {}): LogEntry[] {
-    let re: RegExp | null = null;
-    if (q.regex !== undefined) {
-      // L-4 (audit): the pattern comes from the AI client and runs against up
-      // to 2000 entries - an exponential-backtracking pattern can block the
-      // event loop indefinitely. A length cap removes the practical ReDoS
-      // surface (catastrophic patterns need room to nest).
-      if (q.regex.length > 200) {
-        throw makeError("INVALID_PARAMS", "regex too long (max 200 chars)");
-      }
-      try {
-        re = new RegExp(q.regex, "i");
-      } catch (err) {
-        throw makeError("INVALID_PARAMS", `invalid regex: ${(err as Error).message}`);
-      }
+    if (q.regex !== undefined && q.regex.length > 200) {
+      throw makeError("INVALID_PARAMS", "regex too long (max 200 chars)");
     }
     const minRank = q.level !== undefined ? rankOf(q.level) : 0;
     const sinceId = q.sinceId ?? 0;
-    const filtered = this.entries.filter(
-      (e) =>
-        e.id > sinceId &&
-        rankOf(e.level) >= minRank &&
-        (re === null || re.test(e.message) || (e.stack !== undefined && re.test(e.stack))),
-    );
+    let filtered = this.entries.filter((e) => e.id > sinceId && rankOf(e.level) >= minRank);
+    if (q.regex !== undefined) {
+      const hits = matching(q.regex, filtered);
+      filtered = filtered.filter((_, i) => hits[i]);
+    }
     const count = q.count !== undefined && q.count > 0 ? q.count : 100;
     return filtered.slice(-count);
   }
 
   clear(): void {
     this.entries.length = 0;
+    this.known.clear();
   }
+}
+
+function keyOf(pluginId: number, ts: string): string {
+  return `${pluginId}@${ts}`;
 }

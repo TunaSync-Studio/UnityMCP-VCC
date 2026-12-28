@@ -2,9 +2,9 @@
 name: tag_layer_inspect
 old_tool: tag_layer_inspect
 request_type: tagLayerInspect
-description: "Tags + Layers list"
+description: "List the tags, the layers with their numbers and the sorting layers of the project."
 category: settings
-tags: [unity]
+tags: [unity, tag, layer, sorting-layer]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,5 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEngine.Tilemaps, UnityEngine.U2D
-try { var tags = UnityEditorInternal.InternalEditorUtility.tags; var layers = UnityEditorInternal.InternalEditorUtility.layers; return new { success = true, tags, layers, tagCount = tags.Length, layerCount = layers.Length }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+return new { success = true, tags = UnityEditorInternal.InternalEditorUtility.tags, layers = Enumerable.Range(0, 32).Where(i => LayerMask.LayerToName(i) != "").Select(i => i + ": " + LayerMask.LayerToName(i)).ToArray(), sortingLayers = SortingLayer.layers.Select(l => l.name).ToArray() };
 ```

@@ -2,40 +2,30 @@
 name: vrc_quest_shader_audit
 old_tool: vrc_quest_shader_audit
 request_type: vrcQuestShaderAudit
-description: "Detect non-Quest-allowed shaders on avatar materials (VRChat/Mobile/* whitelist)."
+description: "List the materials of an avatar whose shader VRChat does not allow on Android and iOS, by the list of the installed SDK."
 category: vrchat-quest
 tags: [vrchat, quest, shader]
 params:
-  - {name: avatarName, type: string, required: false, desc: ""}
+  - {name: avatarName, type: string, required: false, desc: "Name or path of an active object: an avatar, or only an outfit; empty = the selected object"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from VRChatAdvHandler.cs) ---
-GameObject Resolve(string n) { if (!string.IsNullOrEmpty(n)) { var g = GameObject.Find(n); if (g != null) return g; } return Selection.activeGameObject; }
-// --- end shims ---
-try
+GameObject Resolve(string n)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    var avatar = Resolve(argd?.TryGetValue("avatarName", out var an) == true ? an?.ToString() : null);
-    if (avatar == null) { return new { success = false, error = "avatar not found" };  }
-
-    string[] questAllowed = { "VRChat/Mobile/Standard Lite", "VRChat/Mobile/Diffuse", "VRChat/Mobile/Bumped Diffuse", "VRChat/Mobile/Bumped Mapped Specular", "VRChat/Mobile/Toon Lit", "VRChat/Mobile/MatCap Lit", "VRChat/Mobile/Particles/Additive", "VRChat/Mobile/Particles/Multiply", "VRChat/Mobile/Skybox", "VRChat/Mobile/Lightmapped" };
-    var nonQuest = new List<string>();
-    int total = 0;
-    foreach (var r in avatar.GetComponentsInChildren<Renderer>(true))
-    {
-        foreach (var m in r.sharedMaterials.Where(x => x != null && x.shader != null))
-        {
-            total++;
-            if (!questAllowed.Contains(m.shader.name)) nonQuest.Add(m.shader.name);
-        }
-    }
-    var unique = nonQuest.Distinct().ToList();
-    return new { success = true, avatar = avatar.name, totalMaterials = total, nonQuestShaderCount = nonQuest.Count, uniqueNonQuestShaders = unique };
+    if (string.IsNullOrEmpty(n)) return Selection.activeGameObject;
+    var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
+    if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
+    if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
+    return same[0].t.gameObject;
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+var avatar = Resolve((string)args["avatarName"]);
+if (avatar == null) return new { success = false, error = "avatarName required, or select an object" };
+var allowed = T("VRC.SDKBase.Validation.AvatarValidation")?.GetField("ShaderWhiteList")?.GetValue(null) as string[];
+if (allowed == null) return new { success = false, error = "the VRChat SDK in this project has no list of mobile shaders" };
+var materials = avatar.GetComponentsInChildren<Renderer>(true).SelectMany(x => x.sharedMaterials).Where(m => m != null && m.shader != null).Distinct().ToList(); var bad = materials.Where(m => !allowed.Contains(m.shader.name)).ToList();
+return new { success = true, avatar = avatar.name, ok = bad.Count == 0, materials = materials.Count, notAllowed = bad.Count, byShader = bad.GroupBy(m => m.shader.name).Select(g => new { shader = g.Key, materials = g.Select(m => m.name).ToArray() }).ToArray(), allowedShaders = allowed };
 ```

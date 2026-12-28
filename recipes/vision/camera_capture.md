@@ -2,78 +2,57 @@
 name: camera_capture
 old_tool: camera_capture
 request_type: cameraCapture
-description: "Capture Game / Scene view to PNG. Default 1920x1080."
+description: "Save what the game or scene view camera sees as a PNG. The camera_capture tool does more: it frames an object and shows changed poses."
 category: vision
-tags: [unity, screenshot, camera]
+tags: [screenshot, camera, render, png]
 params:
-  - {name: outputPath, type: string, required: false, desc: ""}
-  - {name: view, type: string, required: false, desc: "enum: game|scene"}
-  - {name: width, type: number, required: false, desc: ""}
-  - {name: height, type: number, required: false, desc: ""}
+  - {name: outputPath, type: string, required: false, desc: "PNG file. Default Temp/mcp-cam-capture.png in the project"}
+  - {name: overwrite, type: boolean, required: false, desc: "Replace an existing file. Default false"}
+  - {name: view, type: string, required: false, desc: "enum: game (main camera, default)|scene (last scene view)"}
+  - {name: width, type: number, required: false, desc: "Pixels. Default 1920"}
+  - {name: height, type: number, required: false, desc: "Pixels. Default 1080"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try
+object Capture(Camera cam, string outputPath, int width, int height)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string outputPath = argd != null && argd.TryGetValue("outputPath", out var op) && op != null ? op.ToString() : Path.Combine(Application.dataPath, "..", "Temp", "mcp-cam-capture.png");
-    string view = argd != null && argd.TryGetValue("view", out var v) && v != null ? v.ToString() : "game";
-    int width = 1920, height = 1080;
-    if (argd != null && argd.TryGetValue("width", out var w) && w != null) int.TryParse(w.ToString(), out width);
-    if (argd != null && argd.TryGetValue("height", out var h) && h != null) int.TryParse(h.ToString(), out height);
-
+    int max = SystemInfo.maxTextureSize;
+    if (width < 1 || height < 1 || width > max || height > max) return new { success = false, error = "width and height: 1 to " + max };
     outputPath = Path.GetFullPath(outputPath);
     Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
-
-    Camera cam = null;
-    if (view == "scene")
+    var target = new RenderTexture(width, height, 24) { antiAliasing = 4 };
+    var image = new Texture2D(width, height, TextureFormat.RGB24, false);
+    var targetBefore = cam.targetTexture;
+    var activeBefore = RenderTexture.active;
+    try
     {
-        var sv = SceneView.lastActiveSceneView;
-        if (sv != null) cam = sv.camera;
+        cam.targetTexture = target;
+        cam.Render();
+        RenderTexture.active = target;
+        image.ReadPixels(new Rect(0, 0, width, height), 0, 0);
+        image.Apply();
+        byte[] png = image.EncodeToPNG();
+        File.WriteAllBytes(outputPath, png);
+        return new { success = true, outputPath, cameraName = cam.name, width, height, bytes = png.Length };
     }
-    else
+    finally
     {
-        cam = Camera.main;
-        if (cam == null) cam = UnityEngine.Object.FindFirstObjectByType<Camera>();
+        cam.targetTexture = targetBefore;
+        RenderTexture.active = activeBefore;
+        UnityEngine.Object.DestroyImmediate(target);
+        UnityEngine.Object.DestroyImmediate(image);
     }
-    if (cam == null) { return new { success = false, error = $"no Camera found for view={view}" };  }
-
-    var rt = new RenderTexture(width, height, 24);
-    var prevTarget = cam.targetTexture;
-    var prevActive = RenderTexture.active;
-    cam.targetTexture = rt;
-    cam.Render();
-    RenderTexture.active = rt;
-
-    var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
-    tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-    tex.Apply();
-
-    cam.targetTexture = prevTarget;
-    RenderTexture.active = prevActive;
-    UnityEngine.Object.DestroyImmediate(rt);
-
-    var bytes = tex.EncodeToPNG();
-    UnityEngine.Object.DestroyImmediate(tex);
-    File.WriteAllBytes(outputPath, bytes);
-
-    return new
-    {
-        success = true,
-        outputPath,
-        view,
-        cameraName = cam.name,
-        width,
-        height,
-        bytes = bytes.Length
-    };
 }
-catch (Exception e)
-{
-    return new { success = false, error = e.Message };
-}
+
+string view = (string)args["view"] ?? "game";
+if (view != "game" && view != "scene") return new { success = false, error = "view: game or scene" };
+Camera cam = view == "scene" ? SceneView.lastActiveSceneView?.camera : Camera.main ?? UnityEngine.Object.FindFirstObjectByType<Camera>();
+if (cam == null) return new { success = false, error = "no camera for the " + view + " view" };
+string outputPath = (string)args["outputPath"];
+if (outputPath != null && File.Exists(outputPath) && !((bool?)args["overwrite"] ?? false)) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
+outputPath = outputPath ?? "Temp/mcp-cam-capture.png";
+return Capture(cam, outputPath, (int?)args["width"] ?? 1920, (int?)args["height"] ?? 1080);
 ```

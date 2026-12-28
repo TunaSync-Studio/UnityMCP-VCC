@@ -2,17 +2,18 @@
 name: anim_clip_bindings_list
 old_tool: anim_clip_bindings_list
 request_type: animClipBindingsList
-description: "Phase 13 / anim / AnimClipBindingsList"
+description: "List what an AnimationClip animates: object path, component type and property (first 200; number curves only, no material swaps)."
 category: phase-13-anim
-tags: [unity, phase13]
-params: []
+tags: [animation, clip, curve, binding, list]
+params:
+  - {name: clipPath, type: string, required: true, desc: "Asset path of the .anim clip"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEngine.UI
+// requires-using: UnityEditor.Animations
 try
 {
     var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();

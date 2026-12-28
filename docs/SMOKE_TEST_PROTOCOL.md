@@ -50,28 +50,33 @@ run and the tests are silently skipped (exit code 0, no results XML).
 ## 4. SDK testbed (defines ON — VRC avatars + NDMF stack)
 
 - Compile: 0 errors with MCP_VRCSDK3_AVATARS / MCP_NDMF active.
-- `welcome.features` includes `ndmf`, `vrcAvatars`, `vrcUploadArmClaim`.
+- `welcome.features` includes `ndmf`, `vrcAvatars`, `vrcUploadArmClaim`
+  (worlds project: `vrcWorlds`, `vrcWorldAiUsage`).
 - `vrc_avatar_audit` on a real avatar returns all requested checks.
-- `ndmf_bake_run` on a real avatar: progress stream → output prefab exists;
-  prefab still healthy after editor restart.
+- `ndmf_bake_run` twice on a real avatar: progress stream → two output
+  prefabs; the first keeps its meshes and controllers after the second bake,
+  after entering and leaving play mode and after an editor restart.
 - `vrc_upload {dry_run:true}`: structured {valid, issues[]} on a real
-  descriptor. REAL upload is never part of the gate (publishes content).
-- Arm gate end to end, without publishing: in Creator Console, Disarm
-  until it shows DISARMED with no leftover-lock notice (the Console reads
-  the same arm file the plugin claims, including any `UNITY_MCP_ARM_FILE`
-  in the Unity Editor's environment). Start the MCP
-  server with `UNITY_MCP_ARM_FILE` pointing at a separate file (e.g.
-  `%TEMP%\unitymcp-smoke.arm`) and create that file; the Console must
-  still show DISARMED (if it shows ARMED, the editor uses the same file -
-  stop and delete it). Then `vrc_upload {target:"avatar", confirm:true}`
-  must be refused by the plugin with "arm file not found" before it opens
-  the SDK control panel (the server's pre-check passed; the file the plugin
-  checks does not exist), and
-  `%TEMP%\unitymcp-smoke.arm` must still exist (the server never consumes
-  the arm). The plugin never sees an arm here, so nothing can be
-  published. Delete the smoke file afterwards.
+  descriptor; for a new world without `ai_usage` it names the missing choice.
+  REAL upload is never part of the gate (publishes content).
+- `camera_capture` of a skinned mesh right after a script moved its bones
+  shows the new pose; with `focus_target` it shows that object.
+- Two `asset_import` calls at once: each answer names its own package.
+- The permission end to end, without publishing: start the Unity Editor with
+  `UNITY_MCP_ARM_FILE` pointing at a file in a new, empty folder (e.g.
+  `%TEMP%\unitymcp-smoke\vrc-upload.arm`), so that nobody's real press or
+  switch is looked at. Creator Console shows DISARMED and that path.
+  `vrc_upload {target:"avatar", confirm:true}` is refused with
+  `PERMISSION_REQUIRED` before the SDK control panel opens, and
+  `dry_run:true` answers `permission.by: "press"` without a ticket. After
+  "Approve uploads in the chat from now on…" (a person presses it) the dry run
+  answers `by: "chat"` with a ticket, and the real call is still refused
+  without `approval`, without `ticket`, and with the ticket of another avatar.
+  Do not go further: a call with all of them uploads. Delete the folder
+  afterwards.
 - EditMode `UploadArmClaimTests` pass on Windows (the claim lock under
-  Windows file semantics, racing claimants included).
+  Windows file semantics, racing claimants included), `UploadPermissionTests`
+  in projects with and without the VRChat SDK.
 
 ## 5. Migration / coexistence (scratch copy of a real project)
 

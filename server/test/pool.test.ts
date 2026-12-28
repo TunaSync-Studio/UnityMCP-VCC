@@ -10,7 +10,16 @@ import type { Config } from "../src/config.js";
 import { UnityMcpError } from "../src/errors.js";
 import { ProjectPool } from "../src/unity/pool.js";
 
-function writeEntry(dir: string, name: string, projectPath: string, projectName: string): string {
+/** Higher than any process id: an editor that has crashed. */
+const CRASHED = 0x7ffffffc;
+
+function writeEntry(
+  dir: string,
+  name: string,
+  projectPath: string,
+  projectName: string,
+  pid: number = process.pid,
+): string {
   const file = path.join(dir, name);
   fs.writeFileSync(
     file,
@@ -19,7 +28,7 @@ function writeEntry(dir: string, name: string, projectPath: string, projectName:
       port: 47700,
       projectPath,
       projectName,
-      pid: process.pid,
+      pid,
       unityVersion: "2022.3.22f1",
       pluginVersion: "2.6.9",
       protocolV: 1,
@@ -82,6 +91,38 @@ describe("ProjectPool selector meaning", () => {
     fs.rmSync(a);
     writeEntry(tmp, "b.json", "C:/VRChat/fox_neo01_jacket", "fox_neo01_jacket");
     expect(codeOf(() => pool.resolve("fox"))).toBe("PROJECT_NOT_FOUND");
+  });
+
+  it("a fragment is asked about once a project of exactly that name opens", () => {
+    writeEntry(tmp, "a.json", "C:/VRChat/Avatar2", "Avatar2");
+    expect(pool.resolve("Avatar").entry.projectName).toBe("Avatar2"); // the only one there was
+    const b = writeEntry(tmp, "b.json", "C:/VRChat/Avatar", "Avatar");
+    expect(codeOf(() => pool.resolve("Avatar"))).toBe("PROJECT_AMBIGUOUS");
+    expect(pool.resolve("C:/VRChat/Avatar").entry.projectName).toBe("Avatar");
+    expect(pool.resolve("C:/VRChat/Avatar2").entry.projectName).toBe("Avatar2");
+    fs.rmSync(b); // closed: what was meant for it must not run in Avatar2
+    expect(codeOf(() => pool.resolve("Avatar"))).toBe("PROJECT_AMBIGUOUS");
+    expect(pool.resolve("C:/VRChat/Avatar2").entry.projectName).toBe("Avatar2");
+  });
+
+  it("a fragment is asked about as well when the project of that name has crashed at once", () => {
+    writeEntry(tmp, "a.json", "C:/VRChat/Avatar2", "Avatar2");
+    expect(pool.resolve("Avatar").entry.projectName).toBe("Avatar2");
+    writeEntry(tmp, "b.json", "C:/VRChat/Avatar", "Avatar", CRASHED);
+    expect(codeOf(() => pool.resolve("Avatar"))).toBe("PROJECT_AMBIGUOUS");
+  });
+
+  it("the ids of the log messages go on when a project gets a new client", () => {
+    writeEntry(tmp, "a.json", "C:/P/One", "One");
+    const first = pool.resolve("One");
+    first.logs.push({ level: "error", message: "before the restart" });
+    const { lastId } = first.logs;
+    first.client.dispose();
+    const second = pool.resolve("One");
+    expect(second.client).not.toBe(first.client);
+    expect(second.logs.query()).toEqual([]);
+    second.logs.push({ level: "error", message: "after it" });
+    expect(second.logs.query({ sinceId: lastId }).map((e) => e.message)).toEqual(["after it"]);
   });
 
   it("no selector is not remembered: it follows the single running editor", () => {

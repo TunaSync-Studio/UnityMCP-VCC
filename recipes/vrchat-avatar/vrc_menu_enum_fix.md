@@ -2,111 +2,36 @@
 name: vrc_menu_enum_fix
 old_tool: vrc_menu_enum_fix
 request_type: vrcMenuEnumFix
-description: "Detect & repair VRCExpressionsMenu Control.ControlType non-sequential enum corruption. VRChat ControlType uses non-contiguous int values (Button=101, Toggle=102, SubMenu=103, TwoAxisPuppet=104, FourAxisPuppet=105, RadialPuppet=106) which can cause SerializedProperty.enumValueIndex=-1 and silently drop controls from NDMF. Tool sets enumValueIndex from intValue. dryRun=true reports without saving."
+description: "Find expression menu controls whose type is no VRChat ControlType (Button 101, Toggle 102, SubMenu 103, TwoAxisPuppet 201, FourAxisPuppet 202, RadialPuppet 203), e.g. 104-106 from a script that kept counting. NDMF can drop such controls without a message. dryRun: false repairs and saves them."
 category: vrchat-avatar
 tags: [vrchat, menu, expressions, enum, repair]
 params:
-  - {name: menuPath, type: string, required: false, desc: "AssetDatabase path to VRCExpressionsMenu (default scans entire project)"}
-  - {name: dryRun, type: boolean, required: false, desc: ""}
+  - {name: menuPath, type: string, required: false, desc: "Asset with one or more VRCExpressionsMenu; empty = all menus in Assets/"}
+  - {name: dryRun, type: boolean, required: false, desc: "Default true = only report; false = repair and save"}
 kind: recipe
 sync: sync
 requires: []
 qa: review
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try
+string menuPath = (string)args["menuPath"]; bool dryRun = (bool?)args["dryRun"] ?? true;
+var paths = string.IsNullOrEmpty(menuPath) ? AssetDatabase.FindAssets("t:VRCExpressionsMenu", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Distinct().ToArray() : new[] { menuPath };
+var menus = paths.SelectMany(p => AssetDatabase.LoadAllAssetsAtPath(p)).Where(m => m != null && m.GetType().Name == "VRCExpressionsMenu").ToList(); // several can lie in one file
+if (menus.Count == 0 && !string.IsNullOrEmpty(menuPath)) return new { success = false, error = "no VRCExpressionsMenu in " + menuPath };
+int controls = 0, repaired = 0; var report = new List<object>();
+foreach (var menu in menus)
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string menuPath = argd != null && argd.TryGetValue("menuPath", out var mp) && mp != null ? mp.ToString() : null;
-    bool dryRun = argd != null && argd.TryGetValue("dryRun", out var dr) && dr != null && bool.TryParse(dr.ToString(), out var drB) && drB;
-
-    List<UnityEngine.Object> targets = new List<UnityEngine.Object>();
-    if (!string.IsNullOrEmpty(menuPath))
+    var so = new SerializedObject(menu); var list = so.FindProperty("controls");
+    for (int i = 0; list != null && i < list.arraySize; i++)
     {
-        var asset = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(menuPath);
-        if (asset == null)
-        {
-            return new { success = false, error = $"menu asset not found at {menuPath}" };
-
-        }
-        targets.Add(asset);
+        controls++; var type = list.GetArrayElementAtIndex(i).FindPropertyRelative("type"); if (type.enumValueIndex != -1) continue;
+        int raw = type.intValue, index = raw >= 104 && raw <= 106 ? raw - 101 : raw >= 0 && raw <= 5 ? raw : -1; // counted on from SubMenu, or the index written as the value
+        string meant = index >= 0 ? type.enumNames[index] : null; bool fix = !dryRun && index >= 0;
+        if (fix) { type.enumValueIndex = index; repaired++; }
+        report.Add(new { menu = AssetDatabase.GetAssetPath(menu) + " > " + menu.name, control = i, name = list.GetArrayElementAtIndex(i).FindPropertyRelative("name").stringValue, value = raw, meant, repaired = fix });
     }
-    else
-    {
-        var guids = AssetDatabase.FindAssets("t:VRCExpressionsMenu");
-        foreach (var g in guids)
-        {
-            var path = AssetDatabase.GUIDToAssetPath(g);
-            var a = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(path);
-            if (a != null) targets.Add(a);
-        }
-    }
-
-    int totalControls = 0, badControls = 0, fixedControls = 0;
-    var report = new List<Dictionary<string, object>>();
-
-    foreach (var asset in targets)
-    {
-        var so = new SerializedObject(asset);
-        var controls = so.FindProperty("controls");
-        if (controls == null || !controls.isArray) continue;
-        for (int i = 0; i < controls.arraySize; i++)
-        {
-            var control = controls.GetArrayElementAtIndex(i);
-            var typeProp = control.FindPropertyRelative("type");
-            if (typeProp == null) continue;
-            totalControls++;
-            if (typeProp.enumValueIndex == -1)
-            {
-                badControls++;
-                int rawValue = typeProp.intValue;
-                // VRChat ControlType: Button=101, Toggle=102, SubMenu=103, TwoAxisPuppet=104, FourAxisPuppet=105, RadialPuppet=106
-                int targetIndex = -1;
-                switch (rawValue)
-                {
-                    case 101: targetIndex = 0; break;
-                    case 102: targetIndex = 1; break;
-                    case 103: targetIndex = 2; break;
-                    case 104: targetIndex = 3; break;
-                    case 105: targetIndex = 4; break;
-                    case 106: targetIndex = 5; break;
-                }
-                var entry = new Dictionary<string, object>
-                {
-                    ["assetPath"] = AssetDatabase.GetAssetPath(asset),
-                    ["controlIndex"] = i,
-                    ["rawIntValue"] = rawValue,
-                    ["targetIndex"] = targetIndex,
-                    ["fixed"] = false
-                };
-                if (!dryRun && targetIndex >= 0)
-                {
-                    typeProp.enumValueIndex = targetIndex;
-                    entry["fixed"] = true;
-                    fixedControls++;
-                }
-                report.Add(entry);
-            }
-        }
-        if (!dryRun) so.ApplyModifiedProperties();
-        if (!dryRun) EditorUtility.SetDirty(asset);
-    }
-    if (!dryRun) AssetDatabase.SaveAssets();
-
-    return new
-    {
-        success = true,
-        targetCount = targets.Count,
-        totalControls,
-        badControls,
-        fixedControls,
-        dryRun,
-        report
-    };
+    if (so.ApplyModifiedProperties()) EditorUtility.SetDirty(menu);
 }
-catch (Exception e)
-{
-    return new { success = false, error = e.Message, stackTrace = e.StackTrace };
-}
+if (repaired > 0) AssetDatabase.SaveAssets();
+return new { success = true, menus = menus.Count, controls, bad = report.Count, repaired, dryRun, report = report.Take(100).ToArray() };
 ```

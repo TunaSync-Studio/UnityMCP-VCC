@@ -112,6 +112,27 @@ namespace TunaSync.UnityMCP.Editor
             // {0} = the arm lifetime in minutes (UNITY_MCP_ARM_TTL_MIN, default 30).
             ["btn.armUpload"] = new[] { "Arm one upload ({0} min)", "アップロード1回を許可 ({0}分)" },
             ["btn.disarmUpload"] = new[] { "Disarm", "許可を解除" },
+            ["btn.chatOn"] = new[] { "Approve uploads in the chat from now on…", "これからはチャットの許可で上げる…" },
+            ["btn.chatOff"] = new[] { "Back to a button for every upload", "毎回ボタンを押す方法に戻す" },
+            ["btn.chatAgreement"] = new[] { "Read VRChat's text…", "VRChatの文を読む…" },
+            ["btn.switchOn"] = new[] { "Switch on", "オンにする" },
+            ["btn.consent"] = new[] { "Enable", "有効にする" },
+            ["btn.notNow"] = new[] { "Not now", "今はしない" },
+            ["btn.next"] = new[] { "Next", "次へ" },
+            ["dialog.consent"] = new[]
+            {
+                "Enable the MCP bridge for this project?\n\n" +
+                "AI tools on this PC (MCP clients) can then control this Unity Editor, including " +
+                "running any C# code in it. Use it in projects you have a backup of.\n\n" +
+                "Only programs on this PC can connect (127.0.0.1). You can change this anytime " +
+                "in Tools > TunaSync Unity MCP.",
+                "このプロジェクトで MCP ブリッジを有効にしますか?\n\n" +
+                "有効にすると、この PC の AI ツール (MCP クライアント) がこの Unity エディタを操作" +
+                "できます。任意の C# コードの実行も含みます。バックアップのあるプロジェクトで" +
+                "使ってください。\n\n" +
+                "接続できるのは、この PC のプログラムだけです (127.0.0.1)。" +
+                "Tools > TunaSync Unity MCP でいつでも変えられます。",
+            },
             ["dialog.cancelJob"] = new[]
             {
                 "Signal cancellation for this job? Some Unity/SDK phases can only stop at their next safe checkpoint.",
@@ -127,9 +148,52 @@ namespace TunaSync.UnityMCP.Editor
                 "HUMAN OPERATOR ACTION ONLY. Arm exactly one VRChat upload for up to {0} minutes? The Unity plugin consumes the arm file once the SDK builder is ready, right before the upload is built. Review the active avatar/world and SDK state first.",
                 "人間オペレーター専用操作です。VRChatアップロード1回を最長{0}分だけ許可しますか？SDKの準備ができてアップロードを組み立てる直前に、Unity側のpluginが許可ファイルを消費します。対象avatar/worldとSDK状態を先に確認してください。",
             },
+            ["dialog.chatOn"] = new[]
+            {
+                "HUMAN OPERATOR ACTION ONLY. From now on, may an AI upload to VRChat when you approve it in the chat?\n\n" +
+                "This is for all projects of your user on this PC, until you switch it back. Instead of a button " +
+                "for every upload, the AI hands over your own words and the number of a dry run without errors. " +
+                "It may upload only what you told it to, and that once. Whether it keeps to your words is up to " +
+                "the AI, so every upload is listed in this window together with them.\n\n" +
+                "As before, only your own private content can be uploaded, and nothing is ever made public.",
+                "人間オペレーター専用操作です。これからは、あなたがチャットで許可した時に、AIがVRChatへアップロードできるようにしますか？\n\n" +
+                "このPCのあなたのユーザーの、すべてのプロジェクトで有効です。元に戻すまで続きます。毎回ボタンを押す" +
+                "代わりに、AIが、あなたの言葉と、エラーの無かった点検 (dry run) の番号を渡します。上げてよいのは、あなたが言った物だけ、" +
+                "1回だけです。言葉どおりにするかどうかはAIしだいなので、上げた物はすべて、あなたの言葉と一緒に、この画面の一覧に残ります。\n\n" +
+                "上げられるのは、今までどおり、あなた自身の非公開の物だけです。公開はできません。",
+            },
+            // {0} = VRCCopyrightAgreement.AgreementText of the installed VRChat SDK.
+            ["dialog.chatAgreement"] = new[]
+            {
+                "Before an upload, VRChat asks for this:\n\"{0}\"\n" +
+                "By switching on, you certify it for everything you approve in the chat. VRChat then does not ask " +
+                "again for content that it has your agreement for. For new content it still asks at this PC.",
+                "VRChatは、上げる前に次の確認を求めます:\n「{0}」\n" +
+                "オンにすると、チャットで許可する物すべてについて、これを保証したことになります。VRChatに同意の記録がある物は、" +
+                "もう聞かれません。新しい物は、このPCの画面で聞かれます。",
+            },
+            ["upload.chat"] = new[] { "APPROVAL IN THE CHAT is on (since {0})", "チャットの許可で上げる: オン ({0}から)" },
+            ["upload.chatExplain"] = new[]
+            {
+                "When you tell an AI in the chat to upload something, it needs no button here. It may upload only what you told it to, once; what it did is listed below. Only your own private content can be uploaded. This marks your intent; it is not a security wall: C# that an AI runs in this editor is outside this gate.",
+                "チャットで「上げて」と言えば、ここでボタンを押さなくてもAIがアップロードできます。上げてよいのは、あなたが言った物だけ、1回だけです。実際に上げた物は、下の一覧に出ます。上げられるのは、あなた自身の非公開の物だけです。これは人の意図を示す印で、セキュリティの壁ではありません。AIがこのエディタで実行するC#は、このゲートの対象外です。",
+            },
+            ["upload.chatAsks"] = new[]
+            {
+                "VRChat's copyright text was not accepted here yet, or it has changed: until then VRChat asks at this PC, for each content once after every start of Unity.",
+                "VRChatの著作権の確認の文が、まだここで承認されていないか、変わっています。承認するまでは、Unityを起動するたびに、物ごとに1回、このPCの画面で聞かれます。",
+            },
+            ["upload.last"] = new[] { "Uploads from this PC", "このPCからのアップロード" },
+            ["upload.state.started"] = new[] { "started", "開始" },
+            ["upload.state.uploaded"] = new[] { "done", "完了" },
+            ["upload.state.failed"] = new[] { "failed", "失敗" },
+            ["upload.state.cancelled"] = new[] { "cancelled", "中止" },
+            ["upload.state.unknown"] = new[] { "broke off: check on VRChat whether it arrived", "途中で切れました (届いたかはVRChatで確認)" },
+            ["upload.by.press"] = new[] { "button", "ボタン" },
+            ["upload.by.chat"] = new[] { "chat", "チャット" },
             ["upload.disarmed"] = new[] { "DISARMED", "未許可" },
             ["upload.expired"] = new[] { "EXPIRED (not usable)", "期限切れ (使用不可)" },
-            ["upload.armed"] = new[] { "ARMED for one upload", "アップロード1回を許可中" },
+            ["upload.armed"] = new[] { "ARMED for one upload  ·  {0} min", "アップロード1回を許可中  ·  あと{0}分" },
             ["upload.file"] = new[] { "Arm file", "許可ファイル" },
             ["upload.lockLeft"] = new[]
             {
@@ -138,8 +202,8 @@ namespace TunaSync.UnityMCP.Editor
             },
             ["upload.explain"] = new[]
             {
-                "This UI does not expose an MCP arm method. Only a deliberate local click can create the one-shot arm file.",
-                "MCPから許可するmethodはありません。ローカルUIで人間が明示クリックした時だけone-shot許可ファイルを作ります。",
+                "No MCP method can arm an upload. The arm marks your intent; it is not a security wall: C# that an AI runs in this editor is outside this gate.",
+                "MCPから許可する手段はありません。この許可は人の意図を示す印で、セキュリティの壁ではありません。AIがこのエディタで実行するC#は、このゲートの対象外です。",
             },
             ["hint.consent"] = new[]
             {
@@ -162,6 +226,8 @@ namespace TunaSync.UnityMCP.Editor
             ["toast.disabled"] = new[] { "Listener and registry stopped immediately.", "listenerとregistryを即時停止しました。" },
             ["toast.uploadArmed"] = new[] { "One upload armed for {0} minutes.", "アップロード1回を{0}分間許可しました。" },
             ["toast.uploadDisarmed"] = new[] { "Upload gate disarmed.", "アップロード許可を解除しました。" },
+            ["toast.chatOn"] = new[] { "Uploads can be approved in the chat now.", "チャットの許可で上げられるようにしました。" },
+            ["toast.chatOff"] = new[] { "Every upload needs the button again.", "毎回ボタンを押す方法に戻しました。" },
         };
 
         public static string Tr(string key)

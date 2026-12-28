@@ -8,6 +8,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
+using UnityEditor;
 using UnityEngine;
 
 namespace TunaSync.UnityMCP.Editor
@@ -26,7 +27,9 @@ namespace TunaSync.UnityMCP.Editor
         public const int RingCapacity = 2000;
         public const int MaxBroadcastPerTick = 50;
         private const int PendingCap = 2000;
-        private const int ScopeCap = 500;
+        private const int ScopeFirst = 200;
+        private const int ScopeErrors = 100;
+        private const int ScopeLast = 200;
 
         private static readonly object _ringGate = new object();
         private static readonly Queue<Entry> _ring = new Queue<Entry>(RingCapacity);
@@ -46,8 +49,20 @@ namespace TunaSync.UnityMCP.Editor
             if (_initialized) return;
             _initialized = true;
             Application.logMessageReceivedThreaded += OnLogThreaded;
+            EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
             MainThreadPump.AddTicker(Tick);
         }
+
+        // When play mode ends, Unity stops calling the subscribers it has until
+        // one is added. Nothing was captured from then to the next domain reload.
+        // Our own subscription stays as it is, so no message is lost or doubled.
+        private static void OnPlayModeStateChanged(PlayModeStateChange change)
+        {
+            Application.logMessageReceivedThreaded += Ignore;
+            Application.logMessageReceivedThreaded -= Ignore;
+        }
+
+        private static void Ignore(string condition, string stackTrace, LogType type) { }
 
         /// <summary>Most recent entries, oldest first. Safe from any thread.</summary>
         public static Entry[] Snapshot(int max)
@@ -166,43 +181,66 @@ namespace TunaSync.UnityMCP.Editor
             return line.Length > 0 ? line : null;
         }
 
-        /// <summary>Collects log entries emitted while the scope is open. Thread-safe.</summary>
+        /// <summary>
+        /// Collects log entries emitted while the scope is open: of very many the
+        /// first and the last ones, and the errors between them. Thread-safe.
+        /// </summary>
         public sealed class LogScope : IDisposable
         {
             private readonly object _gate = new object();
-            private readonly List<Entry> _entries = new List<Entry>();
+            private readonly List<Entry> _first = new List<Entry>();
+            private readonly Queue<Entry> _last = new Queue<Entry>();
+            private int _dropped;
             private bool _disposed;
+
+            /// <summary>How many entries are missing; null when none is.</summary>
+            public int? Dropped
+            {
+                get { lock (_gate) return _dropped > 0 ? _dropped : (int?)null; }
+            }
 
             internal void Append(Entry e)
             {
                 lock (_gate)
                 {
-                    if (_entries.Count < ScopeCap) _entries.Add(e);
+                    if (_first.Count < ScopeFirst)
+                    {
+                        _first.Add(e);
+                        return;
+                    }
+                    _last.Enqueue(e);
+                    if (_last.Count <= ScopeLast) return;
+                    Entry between = _last.Dequeue();
+                    if (IsError(between) && _first.Count < ScopeFirst + ScopeErrors) _first.Add(between);
+                    else _dropped++;
                 }
             }
 
             /// <summary>All collected entries so far, oldest first.</summary>
             public Entry[] Drain()
             {
-                lock (_gate) return _entries.ToArray();
+                lock (_gate)
+                {
+                    List<Entry> all = new List<Entry>(_first);
+                    all.AddRange(_last);
+                    return all.ToArray();
+                }
+            }
+
+            private static bool IsError(Entry e)
+            {
+                return e.Level == "error" || e.Level == "assert" || e.Level == "exception";
             }
 
             /// <summary>Messages of collected error/assert/exception entries (ErrorObj.consoleErrors).</summary>
             public string[] ErrorMessages()
             {
-                lock (_gate)
+                List<string> result = new List<string>();
+                foreach (Entry e in Drain())
                 {
-                    List<string> result = new List<string>();
-                    for (int i = 0; i < _entries.Count; i++)
-                    {
-                        string lv = _entries[i].Level;
-                        if (lv == "error" || lv == "assert" || lv == "exception")
-                        {
-                            result.Add(_entries[i].Message);
-                        }
-                    }
-                    return result.ToArray();
+                    if (IsError(e)) result.Add(e.Message);
                 }
+                return result.ToArray();
             }
 
             public void Dispose()

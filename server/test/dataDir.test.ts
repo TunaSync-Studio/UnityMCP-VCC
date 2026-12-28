@@ -1,18 +1,11 @@
-// Default registry / arm locations must match the plugin's
+// The default registry location must match the plugin's
 // Environment.SpecialFolder.LocalApplicationData on every platform, or the two
 // sides never meet without overrides (macOS/Linux through 2.6.8).
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import * as fs from "node:fs";
-import { armFilePath } from "../src/armGate.js";
-import {
-  MAX_ARM_TTL_MIN,
-  loadConfig,
-  localDataDir,
-  parseArmFile,
-  parseArmTtlMin,
-} from "../src/config.js";
+import { loadConfig, localDataDir } from "../src/config.js";
 import { readEditorRegistry } from "../src/vcc.js";
 
 const home = os.homedir();
@@ -35,16 +28,11 @@ describe("localDataDir (mirrors Unity Mono's LocalApplicationData)", () => {
     expect(localDataDir({ LOCALAPPDATA: "/custom", XDG_DATA_HOME: "/x" }, "darwin")).toBe("/custom");
   });
 
-  it("registry and arm defaults are built on it", () => {
+  it("the registry default is built on it", () => {
     const share = path.join(home, ".local", "share");
     expect(loadConfig({}, "darwin").registryDir).toBe(path.join(share, "UnityMCP", "registry"));
-    expect(armFilePath({}, {}, "linux")).toBe(path.join(share, "UnityMCP", "arm", "vrc-upload.arm"));
-    expect(armFilePath({}, { LOCALAPPDATA: "C:\\L" }, "win32")).toBe(
-      path.join("C:\\L", "UnityMCP", "arm", "vrc-upload.arm"),
-    );
     // Overrides are untouched.
     expect(loadConfig({ UNITY_MCP_REGISTRY_DIR: "/r" }, "darwin").registryDir).toBe("/r");
-    expect(armFilePath({ armFile: "/a/x.arm" }, {}, "darwin")).toBe("/a/x.arm");
   });
 });
 
@@ -78,28 +66,6 @@ describe("the editor lifecycle layer (vcc.ts) reads the same registry folder", (
       }
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  });
-});
-
-describe("arm overrides are read exactly like the plugin reads them", () => {
-  it("UNITY_MCP_ARM_TTL_MIN: plain positive decimals, capped at 24 h", () => {
-    expect(parseArmTtlMin("45")).toBe(45);
-    expect(parseArmTtlMin(" 1.5 ")).toBe(1.5);
-    expect(parseArmTtlMin("1e3")).toBe(1000);
-    expect(parseArmTtlMin("1e10")).toBe(MAX_ARM_TTL_MIN);
-    expect(MAX_ARM_TTL_MIN).toBe(1440);
-    for (const bad of [undefined, "", "0", "-5", "abc", "Infinity", "NaN", "0x10", "1,5"]) {
-      expect(parseArmTtlMin(bad)).toBeUndefined();
-    }
-    expect(loadConfig({ UNITY_MCP_ARM_TTL_MIN: "1e10" }).armTtlMs).toBe(1440 * 60_000);
-  });
-
-  it("UNITY_MCP_ARM_FILE: trimmed, absolute paths only", () => {
-    const abs = path.join(os.tmpdir(), "x.arm");
-    expect(parseArmFile(`  ${abs}  `)).toBe(abs);
-    expect(parseArmFile("relative/x.arm")).toBeUndefined();
-    expect(parseArmFile("   ")).toBeUndefined();
-    expect(parseArmFile(undefined)).toBeUndefined();
   });
 });
 

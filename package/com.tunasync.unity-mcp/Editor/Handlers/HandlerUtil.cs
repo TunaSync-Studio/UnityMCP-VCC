@@ -31,32 +31,95 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         /// <summary>
-        /// Find a scene object by exact hierarchy path ("A/B/C"), including
-        /// inactive objects, across all loaded scenes. Null when absent.
+        /// Every scene object with exactly this hierarchy path ("A/B/C"),
+        /// inactive ones included, across all loaded scenes: Unity allows equal
+        /// names side by side, and a name can have a "/" in it.
+        /// </summary>
+        public static List<GameObject> FindSceneObjectsByPath(string path)
+        {
+            List<GameObject> found = new List<GameObject>();
+            if (string.IsNullOrEmpty(path)) return found;
+            foreach (GameObject root in GetAllSceneRoots()) AddByPath(root.transform, path, found);
+            // "/A/B/" is the same place, unless an object is called like that.
+            string trimmed = path.Trim('/');
+            if (found.Count > 0 || trimmed.Length == path.Length || trimmed.Length == 0) return found;
+            return FindSceneObjectsByPath(trimmed);
+        }
+
+        private static void AddByPath(Transform at, string path, List<GameObject> found)
+        {
+            string name = at.name;
+            if (path == name) found.Add(at.gameObject);
+            if (!path.StartsWith(name + "/", StringComparison.Ordinal)) return;
+            string rest = path.Substring(name.Length + 1);
+            foreach (Transform child in at) AddByPath(child, rest, found);
+        }
+
+        public static string[] ComponentShortNames(GameObject go)
+        {
+            Component[] comps = go.GetComponents<Component>();
+            string[] names = new string[comps.Length];
+            for (int i = 0; i < comps.Length; i++)
+            {
+                names[i] = comps[i] != null ? comps[i].GetType().Name : "(Missing)";
+            }
+            return names;
+        }
+
+        /// <summary>
+        /// The box around what is drawn of an object and everything below it; with nothing
+        /// visible, around what would be drawn. Null when there is no renderer.
+        /// </summary>
+        public static Bounds? DrawnBounds(GameObject go)
+        {
+            Renderer[] all = go.GetComponentsInChildren<Renderer>(true);
+            Renderer[] visible = Array.FindAll(all, r => r.enabled && r.gameObject.activeInHierarchy);
+            if (visible.Length == 0) visible = all;
+            if (visible.Length == 0) return null;
+            Bounds bounds = visible[0].bounds;
+            foreach (Renderer renderer in visible) bounds.Encapsulate(renderer.bounds);
+            return bounds;
+        }
+
+        /// <summary>
+        /// The scene object with exactly this hierarchy path; null when absent.
+        /// Throws when several objects have it: taking the first would be a guess.
         /// </summary>
         public static GameObject FindSceneObjectByPath(string path)
         {
-            if (string.IsNullOrEmpty(path)) return null;
-            string[] parts = path.Trim('/').Split('/');
-            for (int s = 0; s < SceneManager.sceneCount; s++)
+            List<GameObject> found = FindSceneObjectsByPath(path);
+            if (found.Count > 1)
             {
-                Scene scene = SceneManager.GetSceneAt(s);
-                if (!scene.isLoaded) continue;
-                GameObject[] roots = scene.GetRootGameObjects();
-                for (int r = 0; r < roots.Length; r++)
-                {
-                    if (roots[r].name != parts[0]) continue;
-                    Transform cur = roots[r].transform;
-                    bool ok = true;
-                    for (int i = 1; i < parts.Length && ok; i++)
-                    {
-                        cur = cur.Find(parts[i]);
-                        if (cur == null) ok = false;
-                    }
-                    if (ok && cur != null) return cur.gameObject;
-                }
+                throw new McpHandlerException(ErrorCodes.InvalidParams,
+                    found.Count + " objects in the open scenes have the path '" + path +
+                    "'; rename one of them, so that it is clear which one is meant");
             }
-            return null;
+            return found.Count == 1 ? found[0] : null;
+        }
+
+        /// <summary>The avatars of the loaded scenes, active ones first.</summary>
+        public static List<GameObject> SceneAvatars()
+        {
+            List<GameObject> all = new List<GameObject>();
+            foreach (GameObject root in GetAllSceneRoots())
+            {
+                foreach (Component descriptor in ComponentsByTypeName(root, "VRCAvatarDescriptor"))
+                    all.Add(descriptor.gameObject);
+            }
+            List<GameObject> ordered = all.FindAll(a => a.activeInHierarchy);
+            ordered.AddRange(all.FindAll(a => !a.activeInHierarchy));
+            return ordered;
+        }
+
+        /// <summary>"Robot, Avatars/Fox (inactive)" - for messages.</summary>
+        public static string Paths(List<GameObject> objects)
+        {
+            const int max = 20;
+            if (objects.Count == 0) return "(none)";
+            List<string> paths = objects.GetRange(0, Math.Min(max, objects.Count))
+                .ConvertAll(o => GetHierarchyPath(o.transform) + (o.activeInHierarchy ? "" : " (inactive)"));
+            if (objects.Count > max) paths.Add("and " + (objects.Count - max) + " more");
+            return string.Join(", ", paths.ToArray());
         }
 
         // ---- F-13: scene object OR prefab asset -----------------------------
@@ -90,6 +153,7 @@ namespace TunaSync.UnityMCP.Editor
             public GameObject Instance;
             public bool Temporary;
             public string AssetPath;
+            public string OtherAvatars; // set when nobody said which avatar and there are more
 
             public void Dispose()
             {
@@ -128,17 +192,47 @@ namespace TunaSync.UnityMCP.Editor
             return r;
         }
 
-        /// <summary>All loaded-scene root objects (every loaded scene).</summary>
-        public static List<GameObject> GetAllSceneRoots()
+        /// <summary>
+        /// The root objects of every loaded scene. A scene that a package keeps open for
+        /// itself, and that Unity's Hierarchy does not show, is left out unless asked for:
+        /// NDMF's preview has a copy of the avatar's bones in there, with the same names
+        /// and paths.
+        /// </summary>
+        public static List<GameObject> GetAllSceneRoots(bool alsoHidden = false)
         {
             List<GameObject> roots = new List<GameObject>();
             for (int s = 0; s < SceneManager.sceneCount; s++)
             {
                 Scene scene = SceneManager.GetSceneAt(s);
-                if (!scene.isLoaded) continue;
-                roots.AddRange(scene.GetRootGameObjects());
+                if (scene.isLoaded && (alsoHidden || !IsHidden(scene))) roots.AddRange(scene.GetRootGameObjects());
             }
             return roots;
+        }
+
+        /// <summary>A subscene of the project itself (Entities) is shown in the Hierarchy, and is an asset.</summary>
+        internal static bool IsHidden(Scene scene)
+        {
+            return scene.isSubScene && !scene.path.StartsWith("Assets/", StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// The first active object that GameObject.Find would find, but none of a hidden
+        /// scene: the name, or the end of the path. Null when there is none.
+        /// </summary>
+        public static GameObject FindActive(string nameOrPath)
+        {
+            if (string.IsNullOrEmpty(nameOrPath)) return null;
+            string end = nameOrPath.StartsWith("/", StringComparison.Ordinal) ? nameOrPath : "/" + nameOrPath;
+            foreach (GameObject root in GetAllSceneRoots())
+            {
+                foreach (Transform t in root.GetComponentsInChildren<Transform>())
+                {
+                    if (!end.EndsWith("/" + t.name, StringComparison.Ordinal)) continue;
+                    string path = "/" + GetHierarchyPath(t);
+                    if (nameOrPath[0] == '/' ? path == end : path.EndsWith(end, StringComparison.Ordinal)) return t.gameObject;
+                }
+            }
+            return null;
         }
 
         // ---- reflection (legacy-proven access pattern for optional SDKs) ----

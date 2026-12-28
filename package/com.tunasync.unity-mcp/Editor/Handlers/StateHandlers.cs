@@ -27,7 +27,7 @@ namespace TunaSync.UnityMCP.Editor
         {
             Dispatcher.RegisterMethod("state.get", false, StateGet);
             Dispatcher.RegisterMethod("scene.query", false, SceneQuery);
-            Dispatcher.RegisterMethod("logs.get", false, LogsGet);
+            Dispatcher.RegisterMethod("logs.get", false, LogsGet, offMainThread: true);
             Dispatcher.RegisterMethod("logs.clear", false, LogsClear);
         }
 
@@ -138,7 +138,7 @@ namespace TunaSync.UnityMCP.Editor
             JObject node = new JObject();
             node["name"] = t.name;
             node["activeSelf"] = t.gameObject.activeSelf;
-            node["components"] = new JArray(ComponentShortNames(t.gameObject));
+            node["components"] = new JArray(HandlerUtil.ComponentShortNames(t.gameObject));
             node["childCount"] = t.childCount;
             if (depth < maxDepth && t.childCount > 0)
             {
@@ -150,17 +150,6 @@ namespace TunaSync.UnityMCP.Editor
                 node["children"] = children;
             }
             return node;
-        }
-
-        private static string[] ComponentShortNames(GameObject go)
-        {
-            Component[] comps = go.GetComponents<Component>();
-            string[] names = new string[comps.Length];
-            for (int i = 0; i < comps.Length; i++)
-            {
-                names[i] = comps[i] != null ? comps[i].GetType().Name : "(Missing)";
-            }
-            return names;
         }
 
         private static JToken BuildSelection()
@@ -243,6 +232,8 @@ namespace TunaSync.UnityMCP.Editor
             string under = ReadString(p, "under");
             if (!string.IsNullOrEmpty(under)) under = under.Trim('/');
             int limit = Clamp(ReadInt(p, "limit", 50), 1, 500);
+            JToken bounds = p["bounds"];
+            bool places = bounds != null && bounds.Type == JTokenType.Boolean && (bool)bounds;
 
             // "t:ComponentType" query syntax = type filter, no name constraint.
             if (query.StartsWith("t:", StringComparison.OrdinalIgnoreCase))
@@ -259,12 +250,15 @@ namespace TunaSync.UnityMCP.Editor
                     "or 't:ComponentType'), type, or under");
             }
 
-            // '*' / '?' wildcards become an anchored regex; plain text stays substring.
+            // '*' / '?' wildcards become an anchored regex, and so does a path or the end of
+            // one ("Armature/Hips"); plain text stays substring.
             Regex nameRegex = null;
-            if (query.IndexOf('*') >= 0 || query.IndexOf('?') >= 0)
+            bool isPath = query.IndexOf('/') >= 0;
+            if (isPath || query.IndexOf('*') >= 0 || query.IndexOf('?') >= 0)
             {
-                string pattern = "^" + Regex.Escape(query).Replace("\\*", ".*").Replace("\\?", ".") + "$";
-                nameRegex = new Regex(pattern, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250));
+                string start = !isPath || query[0] == '/' ? "^" : "(^|/)";
+                string pattern = Regex.Escape(query.Trim('/')).Replace("\\*", ".*").Replace("\\?", ".");
+                nameRegex = new Regex(start + pattern + "$", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250));
             }
 
             JArray items = new JArray();
@@ -283,17 +277,19 @@ namespace TunaSync.UnityMCP.Editor
 
             for (int i = 0; i < roots.Count; i++)
             {
-                Visit(roots[i], query, nameRegex, type, under, limit, items, ref total);
+                Visit(roots[i], query, nameRegex, type, under, places, limit, items, ref total);
             }
 
             JObject result = new JObject();
             result["total"] = total;
             result["items"] = items;
+            if (total == 0 && !string.IsNullOrEmpty(type) && !IsComponentType(type))
+                result["note"] = "no component type in this project is called '" + type + "'";
             return Task.FromResult<object>(result);
         }
 
         private static void Visit(Transform t, string query, Regex nameRegex, string type, string under,
-            int limit, JArray items, ref int total)
+            bool places, int limit, JArray items, ref int total)
         {
             string path = HandlerUtil.GetHierarchyPath(t);
             if (Matches(t, path, query, nameRegex, type, under))
@@ -305,15 +301,30 @@ namespace TunaSync.UnityMCP.Editor
                     item["path"] = path;
                     item["name"] = t.name;
                     item["activeInHierarchy"] = t.gameObject.activeInHierarchy;
-                    item["components"] = new JArray(ComponentShortNames(t.gameObject));
+                    item["components"] = new JArray(HandlerUtil.ComponentShortNames(t.gameObject));
+                    if (places) AddPlace(item, t);
                     items.Add(item);
                 }
             }
             for (int i = 0; i < t.childCount; i++)
             {
-                Visit(t.GetChild(i), query, nameRegex, type, under, limit, items, ref total);
+                Visit(t.GetChild(i), query, nameRegex, type, under, places, limit, items, ref total);
             }
         }
+
+        /// <summary>World space, in metres and degrees; the box is that of what is drawn, children included.</summary>
+        private static void AddPlace(JObject item, Transform t)
+        {
+            item["position"] = Rounded(t.position);
+            item["rotation"] = Rounded(t.eulerAngles);
+            Bounds? drawn = HandlerUtil.DrawnBounds(t.gameObject);
+            if (drawn == null) return;
+            item["min"] = Rounded(drawn.Value.min);
+            item["max"] = Rounded(drawn.Value.max);
+        }
+
+        private static JArray Rounded(Vector3 v) =>
+            new JArray(Math.Round(v.x, 3), Math.Round(v.y, 3), Math.Round(v.z, 3));
 
         private static bool Matches(Transform t, string path, string query, Regex nameRegex,
             string type, string under)
@@ -321,7 +332,7 @@ namespace TunaSync.UnityMCP.Editor
             if (nameRegex != null)
             {
                 bool hit;
-                try { hit = nameRegex.IsMatch(t.name); }
+                try { hit = nameRegex.IsMatch(query.IndexOf('/') < 0 ? t.name : path); }
                 catch (RegexMatchTimeoutException) { hit = false; }
                 if (!hit) return false;
             }
@@ -344,14 +355,10 @@ namespace TunaSync.UnityMCP.Editor
                 bool found = false;
                 for (int i = 0; i < comps.Length && !found; i++)
                 {
-                    if (comps[i] == null) continue;
-                    Type ct = comps[i].GetType();
-                    // Short name or full name, case-insensitive ("VRCPhysBone" or
-                    // "VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone").
-                    if (string.Equals(ct.Name, type, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(ct.FullName, type, StringComparison.OrdinalIgnoreCase))
+                    // As t:Renderer in Unity's own search: a MeshRenderer is one too.
+                    for (Type of = comps[i] != null ? comps[i].GetType() : null; of != null && !found; of = of.BaseType)
                     {
-                        found = true;
+                        found = IsCalled(of, type);
                     }
                 }
                 if (!found) return false;
@@ -359,14 +366,35 @@ namespace TunaSync.UnityMCP.Editor
             return true;
         }
 
+        /// <summary>
+        /// Short name or full name, case-insensitive ("VRCPhysBone" or
+        /// "VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone").
+        /// </summary>
+        private static bool IsCalled(Type type, string name) =>
+            string.Equals(type.Name, name, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(type.FullName, name, StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsComponentType(string name)
+        {
+            foreach (Type type in TypeCache.GetTypesDerivedFrom<Component>())
+            {
+                if (IsCalled(type, name)) return true;
+            }
+            return false;
+        }
+
         // ---- logs.get / logs.clear -----------------------------------------
 
+        /// <summary>Keeps one logs.get answer far below the frame limit, whatever was logged.</summary>
+        internal const int MaxLogChars = 4 * 1024 * 1024;
+
+        // Transport thread: no Unity API here.
         private static Task<object> LogsGet(JObject p, RequestContext ctx)
         {
             string level = ReadString(p, "level");
             if (level == "warn") level = "warning";
             string pattern = ReadString(p, "regex");
-            int count = Clamp(ReadInt(p, "count", 50), 1, 500);
+            int count = Clamp(ReadInt(p, "count", 50), 1, LogCapture.RingCapacity);
             long sinceId = ReadLong(p, "sinceId", 0);
 
             Regex rx = null;
@@ -402,16 +430,27 @@ namespace TunaSync.UnityMCP.Editor
                 filtered.Add(e);
             }
 
-            int skip = filtered.Count > count ? filtered.Count - count : 0;
-            LogCapture.Entry[] page = new LogCapture.Entry[filtered.Count - skip];
-            for (int i = skip; i < filtered.Count; i++) page[i - skip] = filtered[i];
-
             return Task.FromResult<object>(new
             {
                 total = filtered.Count,
                 lastId,
-                entries = page, // id-ordered, newest last
+                entries = Newest(filtered, count, MaxLogChars), // id-ordered, newest last
             });
+        }
+
+        /// <summary>The newest entries that fit both limits, at least one.</summary>
+        internal static LogCapture.Entry[] Newest(List<LogCapture.Entry> entries, int count, int maxChars)
+        {
+            int first = entries.Count;
+            long chars = 0;
+            while (first > 0 && entries.Count - first < count)
+            {
+                string message = entries[first - 1].Message;
+                chars += message != null ? message.Length : 0;
+                if (chars > maxChars && first < entries.Count) break;
+                first--;
+            }
+            return entries.GetRange(first, entries.Count - first).ToArray();
         }
 
         private static Task<object> LogsClear(JObject p, RequestContext ctx)

@@ -2,9 +2,9 @@
 name: build_full_build_summary
 old_tool: build_full_build_summary
 request_type: buildFullBuildSummary
-description: "Phase 13 / build / BuildFullBuildSummary"
+description: "Read product name, version, the active build target with its define symbols and scripting backend, and the enabled scenes."
 category: phase-13-build
-tags: [unity, phase13]
+tags: [build, player-settings, summary]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,6 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-try { return new { success = true, productName = PlayerSettings.productName, version = PlayerSettings.bundleVersion, target = EditorUserBuildSettings.activeBuildTarget.ToString(), enabledScenes = EditorBuildSettings.scenes.Count(s => s.enabled), defines = PlayerSettings.GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.Standalone), backend = PlayerSettings.GetScriptingBackend(UnityEditor.Build.NamedBuildTarget.Standalone).ToString() }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+var target = UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget));
+return new { success = true, PlayerSettings.productName, version = PlayerSettings.bundleVersion, activeTarget = EditorUserBuildSettings.activeBuildTarget.ToString(), enabledScenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray(), defines = PlayerSettings.GetScriptingDefineSymbols(target).Split(';'), backend = PlayerSettings.GetScriptingBackend(target).ToString() };
 ```

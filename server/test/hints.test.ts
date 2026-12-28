@@ -19,6 +19,17 @@ describe("hintFor (post-publish F-B/F-C: remedy hints on opaque errors)", () => 
     expect(h).toMatch(/nadena\.dev\.ndmf/);
   });
 
+  it.each([
+    "unknown method 'vrc.avatarAudit'",
+    "unknown method 'vrc.menuTree'",
+    "no job executor registered for 'vrc.upload'",
+    "vrc.upload: worlds SDK not present (MCP_VRCSDK3_WORLDS off)",
+  ])("names the missing VRChat SDK: %s", (message) => {
+    const h = hintFor({ code: "METHOD_NOT_FOUND", message, retryable: false });
+    expect(h).toMatch(/com\.vrchat\.avatars/);
+    expect(h).toMatch(/com\.vrchat\.worlds/);
+  });
+
   it("stays silent for methods and codes it does not understand", () => {
     expect(
       hintFor({ code: "METHOD_NOT_FOUND", message: "no job executor registered for 'other'", retryable: false }),

@@ -2,18 +2,15 @@
 name: console_log_filter
 old_tool: console_log_filter
 request_type: consoleLogFilter
-description: "Read Unity Console window log entries with text filter. Reflection access UnityEditor.LogEntries."
+description: "Read the Unity console, filtered by level or text. A tool now, not a recipe: get_logs."
 category: diagnostics
-tags: [unity, console, log, filter, redirect]
-params:
-  - {name: filterText, type: string, required: false, desc: "Substring filter"}
-  - {name: logType, type: string, required: false, desc: "any / error / warning / log"}
-  - {name: limit, type: number, required: false, desc: ""}
+tags: [unity, console, log, error, filter, redirect]
+params: []
 kind: redirect
 sync: sync
 requires: []
 qa: clean
 ---
 ```text
-Superseded in v2. Use: get_logs
+Use the MCP tool get_logs {level:"error", regex:"...", count:50}. With since_id it returns only what is new.
 ```

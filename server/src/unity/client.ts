@@ -6,6 +6,7 @@
 // ready --bye(domain_reload)----------> degraded(grace 180 s) -> reconnecting
 // ready --close/err, registry pid alive-> degraded(grace 30 s) -> reconnecting
 // ready --close, registry pid dead-----> discovering
+// first connect refused, pid alive-----> reconnecting (180 s, once per registry entry)
 // welcome.editor.sessionId changed-----> invalidate caches -> ready
 // *     --grace exhausted--------------> failed (fail fast, re-discover 10 s)
 
@@ -13,9 +14,9 @@ import { randomUUID } from "node:crypto";
 import { Connection } from "../transport/connection.js";
 import { PendingMap } from "../transport/pending.js";
 import { resolveProject } from "../discovery.js";
-import { UnityMcpError, errorMessage, makeError } from "../errors.js";
+import { UnityMcpError, errorMessage, makeError, nothingRan } from "../errors.js";
 import { SERVER_VERSION } from "../version.js";
-import type { Config } from "../config.js";
+import { MAX_TIMEOUT_MS, type Config } from "../config.js";
 import {
   MAX_IN_FLIGHT,
   PROTOCOL_V,
@@ -73,6 +74,8 @@ export interface UnityClientOptions {
   graceCloseMs?: number;
   rediscoverMs?: number;
   backoffMs?: readonly number[];
+  busyRetryMs?: number;
+  answerSlackMs?: number;
   pendingSweepMs?: number;
 }
 
@@ -100,6 +103,12 @@ const BACKOFF_MS: readonly number[] = [250, 500, 1000, 2000, 5000];
 const GRACE_RELOAD_MS = 180_000;
 const GRACE_CLOSE_MS = 30_000;
 const REDISCOVER_MS = 10_000;
+/** How long to leave a busy Unity alone before asking again. */
+const BUSY_RETRY_MS = 1_000;
+/** At most this much of a call's time is kept for the request itself instead of waiting. */
+const BUSY_RESERVE_MS = 10_000;
+/** The plugin keeps the same deadline and knows more about it; its answer comes first, on a busy PC a little late. */
+const ANSWER_SLACK_MS = 3_000;
 
 function jitter(ms: number): number {
   // +/- 20 percent
@@ -111,6 +120,53 @@ function sleep(ms: number): Promise<void> {
     const t = setTimeout(resolve, ms);
     t.unref?.();
   });
+}
+
+/** The plugin answered DOMAIN_RELOAD and says that nothing of the request had run. */
+function reloadBeforeStart(err: unknown): boolean {
+  return err instanceof UnityMcpError && err.code === "DOMAIN_RELOAD" && nothingRan(err);
+}
+
+/**
+ * The plugin refused because Unity's main thread is silent, and no dialog waits for
+ * somebody: an import, a compile, a script reload, a long command. Nothing of the
+ * request ran, and Unity will answer again by itself.
+ */
+export function onlyBusy(err: unknown): err is UnityMcpError {
+  if (!(err instanceof UnityMcpError) || err.code !== "BUSY_MODAL") return false;
+  const detail = err.obj.detail as
+    | { modalCount?: unknown; modal?: { kind?: unknown } | null }
+    | null
+    | undefined;
+  if (detail?.modalCount === 0) return true;
+  return detail?.modalCount === 1 && detail.modal?.kind === "progress";
+}
+
+/** The editor writes a new entry each time it begins to listen. */
+function entryId(entry: RegistryEntry): string {
+  return `${entry.pid} ${entry.startedAt}`;
+}
+
+function busyMessage(err: UnityMcpError): string {
+  const silentMs = (err.obj.detail as { lastTickAgoMs?: unknown }).lastTickAgoMs;
+  const since = typeof silentMs === "number" ? ` (no answer for ${Math.round(silentMs / 1000)} s)` : "";
+  return `waiting: Unity is busy${since}`;
+}
+
+/**
+ * Nobody listens on the port, the listener closed at once, or it does not get to answer:
+ * an editor that is starting or reloading its scripts.
+ */
+function notReadyYet(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return ["ECONNREFUSED", "ECONNRESET", "UNITY_UNREACHABLE", "HELLO_TIMEOUT"].includes(String(code));
+}
+
+/** For errors of requests that were never sent, or refused before anything of them ran. */
+const NOTHING_RAN = { started: false };
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
 }
 
 export class UnityClient {
@@ -126,7 +182,13 @@ export class UnityClient {
   private readonly holdQueue: HoldEntry[] = [];
   private loopRunning = false;
   private graceDeadlineAt: number | null = null;
+  /** Why the last attempt to connect failed, as a sentence; null while connected. */
+  private noConnection: string | null = null;
+  /** The registry entry that was connected, or had its time to begin listening. The editor writes a new one per reload. */
+  private waitedFor: string | null = null;
   private lastBye: ByePayload | null = null;
+  /** The connection of an editor that has begun a domain reload: nothing new goes there. */
+  private reloadingConn: Connection | null = null;
   private lastSessionId: string | null = null;
   private rediscoverTimer: NodeJS.Timeout | null = null;
   private disposed = false;
@@ -136,6 +198,8 @@ export class UnityClient {
   private readonly graceCloseMs: number;
   private readonly rediscoverMs: number;
   private readonly backoffMs: readonly number[];
+  private readonly busyRetryMs: number;
+  private readonly answerSlackMs: number;
   private readonly heartbeatMs: number | undefined;
   private readonly helloTimeoutMs: number | undefined;
 
@@ -147,6 +211,8 @@ export class UnityClient {
     this.graceCloseMs = opts.graceCloseMs ?? GRACE_CLOSE_MS;
     this.rediscoverMs = opts.rediscoverMs ?? REDISCOVER_MS;
     this.backoffMs = opts.backoffMs ?? BACKOFF_MS;
+    this.busyRetryMs = opts.busyRetryMs ?? BUSY_RETRY_MS;
+    this.answerSlackMs = opts.answerSlackMs ?? ANSWER_SLACK_MS;
     this.heartbeatMs = opts.heartbeatMs;
     this.helloTimeoutMs = opts.helloTimeoutMs;
     this.pending = new PendingMap({
@@ -198,14 +264,14 @@ export class UnityClient {
     if (opts?.signal?.aborted) {
       return Promise.reject(makeError("CANCELLED", "aborted before send"));
     }
-    const timeoutMs = opts?.timeoutMs ?? this.cfg.defaultTimeoutMs;
+    const timeoutMs = Math.min(opts?.timeoutMs ?? this.cfg.defaultTimeoutMs, MAX_TIMEOUT_MS);
     const deadlineAt = Date.now() + timeoutMs;
     const env: Envelope<ReqPayload> = {
       id: randomUUID(),
       type: "req",
       payload: { method, params, timeoutMs },
     };
-    if (this.stateValue === "ready" && this.conn !== null && this.pending.size < MAX_IN_FLIGHT) {
+    if (this.canSend()) {
       const unmet = this.unmetWelcome(opts?.requireWelcome);
       if (unmet !== null) return Promise.reject(unmet);
       return this.sendNow(env, deadlineAt, opts);
@@ -222,8 +288,7 @@ export class UnityClient {
     if (welcome !== null && requireWelcome(welcome)) return null;
     return makeError(
       "VERSION_UNSUPPORTED",
-      "the connected Unity plugin does not meet this request's requirement " +
-        "(the connection changed after it was checked); nothing was sent",
+      "the connected Unity plugin does not meet this request's requirement; nothing was sent",
       {
         detail: {
           precondition: "requireWelcome",
@@ -247,17 +312,72 @@ export class UnityClient {
 
   // ---- send / hold ----
 
-  private sendNow(
+  private canSend(): boolean {
+    return (
+      this.stateValue === "ready" &&
+      this.conn !== null &&
+      this.conn !== this.reloadingConn &&
+      this.pending.size < MAX_IN_FLIGHT
+    );
+  }
+
+  /**
+   * Send, and send again when nothing of the request ran:
+   * - a domain reload came first (detail.started === false): evals wait for a
+   *   running compile, and the reload that ends it would fail every one of them;
+   * - Unity was only busy: ask again until it answers. After a script change a
+   *   large project is silent for many seconds, and every first call met that.
+   * A request that had started is never repeated.
+   */
+  private async sendNow(
+    env: Envelope<ReqPayload>,
+    deadlineAt: number,
+    opts?: CallOptions,
+  ): Promise<unknown> {
+    const conn = this.conn;
+    try {
+      return await this.sendOnce(env, deadlineAt, opts);
+    } catch (err) {
+      if (this.disposed || isAborted(opts?.signal)) throw err;
+      if (reloadBeforeStart(err)) {
+        this.reloadingConn = conn;
+      } else if (onlyBusy(err) && this.canWaitForBusy(env, deadlineAt)) {
+        opts?.onProgress?.({ message: busyMessage(err), phase: "waiting", seq: 0 });
+        await sleep(this.busyRetryMs);
+        if (this.disposed) throw err;
+        if (isAborted(opts?.signal)) {
+          throw makeError("CANCELLED", "cancelled while waiting for Unity");
+        }
+      } else {
+        throw err;
+      }
+      return this.enqueue({ ...env, id: randomUUID() }, deadlineAt, opts);
+    }
+  }
+
+  /**
+   * Waiting stops while there is still time left for the request itself: one
+   * that starts in its last second ends as a TIMEOUT that may have done
+   * something. The caller then gets the busy error, which names the reason.
+   */
+  private canWaitForBusy(env: Envelope<ReqPayload>, deadlineAt: number): boolean {
+    const reserveMs = Math.min(BUSY_RESERVE_MS, (env.payload.timeoutMs ?? 0) / 6);
+    return Date.now() + this.busyRetryMs < deadlineAt - reserveMs;
+  }
+
+  private sendOnce(
     env: Envelope<ReqPayload>,
     deadlineAt: number,
     opts?: CallOptions,
   ): Promise<unknown> {
     const promise = this.pending.register(env.id, {
-      deadlineAt,
+      deadlineAt: deadlineAt + this.answerSlackMs,
       ...(opts?.onProgress ? { onProgress: opts.onProgress } : {}),
     });
     const wired = this.wireAbort(env.id, promise, opts?.signal);
-    if (this.conn?.send(env) !== true) {
+    // The time that is left, not the whole of it: part may be spent on waiting.
+    const timeoutMs = Math.max(1, deadlineAt - Date.now());
+    if (this.conn?.send({ ...env, payload: { ...env.payload, timeoutMs } }) !== true) {
       // L-7 (audit): a failed write used to sit silently until the 60 s
       // timeout. The socket raced shut - answer now, retryably.
       this.pending.cancelLocal(env.id, {
@@ -316,7 +436,13 @@ export class UnityClient {
         ...(opts?.requireWelcome ? { requireWelcome: opts.requireWelcome } : {}),
         timer: setTimeout(() => {
           if (this.removeHold(entry)) {
-            reject(makeError("TIMEOUT", `timed out after ${holdMs} ms waiting for Unity`));
+            const why = this.noConnection === null ? "" : `: ${this.noConnection}`;
+            reject(
+              makeError("TIMEOUT", `timed out after ${holdMs} ms waiting for Unity${why}`, {
+                retryable: true,
+                detail: NOTHING_RAN,
+              }),
+            );
           }
         }, holdMs),
       };
@@ -352,12 +478,7 @@ export class UnityClient {
   }
 
   private flushHold(): void {
-    while (
-      this.stateValue === "ready" &&
-      this.conn !== null &&
-      this.holdQueue.length > 0 &&
-      this.pending.size < MAX_IN_FLIGHT
-    ) {
+    while (this.holdQueue.length > 0 && this.canSend()) {
       const entry = this.holdQueue.shift();
       if (!entry) return;
       this.detachHold(entry);
@@ -367,7 +488,12 @@ export class UnityClient {
       }
       const remaining = entry.deadlineAt - Date.now();
       if (remaining <= 0) {
-        entry.reject(makeError("TIMEOUT", "deadline passed while waiting for Unity"));
+        entry.reject(
+          makeError("TIMEOUT", "deadline passed while waiting for Unity", {
+            retryable: true,
+            detail: NOTHING_RAN,
+          }),
+        );
         continue;
       }
       const unmet = this.unmetWelcome(entry.requireWelcome);
@@ -375,21 +501,19 @@ export class UnityClient {
         entry.reject(unmet);
         continue;
       }
-      const promise = this.pending.register(entry.env.id, {
-        deadlineAt: entry.deadlineAt,
-        ...(entry.onProgress ? { onProgress: entry.onProgress } : {}),
-      });
-      this.wireAbort(entry.env.id, promise, entry.signal).then(entry.resolve, entry.reject);
-      this.conn.send(entry.env);
+      this.sendNow(entry.env, entry.deadlineAt, entry).then(entry.resolve, entry.reject);
     }
   }
 
   private rejectAllHeld(err: UnityMcpError): void {
+    const { detail } = err.obj;
+    const known = typeof detail === "object" && detail !== null ? detail : {};
+    const held = new UnityMcpError({ ...err.obj, detail: { ...known, ...NOTHING_RAN } });
     while (this.holdQueue.length > 0) {
       const entry = this.holdQueue.shift();
       if (!entry) return;
       this.detachHold(entry);
-      entry.reject(err);
+      entry.reject(held);
     }
   }
 
@@ -416,10 +540,11 @@ export class UnityClient {
   }
 
   /**
-   * Single connect loop. Without a grace window (initial connect, rediscover)
-   * one attempt is made and failure is fail-fast. With a grace window
-   * (degraded after bye/close) attempts repeat with backoff until the grace
-   * deadline, then the client fails and held calls get RECONNECT_TIMEOUT.
+   * Single connect loop. With a grace window (degraded after bye/close, or an
+   * editor that does not listen yet) attempts repeat with backoff until the
+   * grace deadline, then the client fails and held calls get
+   * RECONNECT_TIMEOUT. Without one, one attempt is made and failure is
+   * fail-fast.
    */
   private async runLoop(): Promise<void> {
     if (this.loopRunning || this.disposed) return;
@@ -431,9 +556,12 @@ export class UnityClient {
         const inGrace = this.graceDeadlineAt !== null;
         if (inGrace && Date.now() >= (this.graceDeadlineAt ?? 0)) {
           this.enterFailed(
-            makeError("RECONNECT_TIMEOUT", "reconnect grace window exhausted", {
-              retryable: false,
-            }),
+            makeError(
+              "RECONNECT_TIMEOUT",
+              `gave up waiting for Unity: ${this.noConnection ?? "no connection"}. Ask the user to look at ` +
+                "the editor: it may be compiling, or show a dialog. If neither, restart it",
+              { retryable: false },
+            ),
           );
           return;
         }
@@ -451,6 +579,7 @@ export class UnityClient {
             );
             return;
           }
+          this.noConnection = errorMessage(err);
           attempt += 1;
           await sleep(this.backoffDelay(attempt));
           continue;
@@ -486,6 +615,8 @@ export class UnityClient {
             onBye: (payload) => {
               if (this.conn !== conn) return;
               this.lastBye = payload;
+              // What is sent now would be lost with this connection: hold it.
+              if (payload.reason === "domain_reload") this.reloadingConn = conn;
             },
             onError: (err) => {
               if (this.conn !== conn) return;
@@ -524,11 +655,19 @@ export class UnityClient {
             );
             return;
           }
+          this.noConnection = `the editor runs, but takes no connection (${errorMessage(err)})`;
           if (!inGrace) {
-            this.enterFailed(
-              makeError("UNITY_UNREACHABLE", `connect to Unity failed: ${errorMessage(err)}`),
-            );
-            return;
+            const id = entryId(entry);
+            if (!notReadyYet(err) || this.waitedFor === id) {
+              this.enterFailed(
+                makeError("UNITY_UNREACHABLE", `connect to Unity failed: ${errorMessage(err)}`),
+              );
+              return;
+            }
+            // The editor is there, its listener is not: it is reloading scripts, as
+            // a project with the VRChat SDK does right after it was opened.
+            this.waitedFor = id;
+            this.graceDeadlineAt = Date.now() + this.graceReloadMs;
           }
           attempt += 1;
           await sleep(this.backoffDelay(attempt));
@@ -566,6 +705,8 @@ export class UnityClient {
     this.conn = conn;
     this.welcomeValue = welcome;
     this.graceDeadlineAt = null;
+    this.noConnection = null;
+    if (this.currentEntry !== null) this.waitedFor = entryId(this.currentEntry);
     this.lastBye = null;
     this.clearRediscover();
     const sid = welcome.editor.sessionId;
@@ -596,12 +737,19 @@ export class UnityClient {
             code: "DOMAIN_RELOAD",
             message: "connection closed for domain reload",
             retryable: true,
+            // The plugin answers all it has received before it says bye, so what
+            // is still open here crossed the bye and never ran.
+            detail: { started: false },
           }
         : { code: "UNITY_UNREACHABLE", message: "connection to Unity closed", retryable: false },
     );
 
-    if (bye && (bye.reason === "quit" || bye.reason === "shutdown")) {
-      this.enterFailed(makeError("UNITY_UNREACHABLE", `Unity said bye (${bye.reason})`));
+    // Only domain_reload promises a comeback. quit/shutdown - and any reason
+    // this server does not know, e.g. the operator stop of plugins up to 2.6.10
+    // ("disabled_by_operator") - fail fast; the rediscover timer reconnects
+    // once the editor advertises itself again.
+    if (bye && bye.reason !== "domain_reload") {
+      this.enterFailed(makeError("UNITY_UNREACHABLE", `Unity said bye (${String(bye.reason)})`));
       return;
     }
 

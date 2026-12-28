@@ -2,20 +2,21 @@
 // %LOCALAPPDATA%\UnityMCP\registry\*.json) for live plugin listeners and
 // resolve a project selector to exactly one entry.
 
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { normalizeProjectPath, type RegistryEntry } from "./protocol.js";
-import { makeError } from "./errors.js";
-import type { Config } from "./config.js";
+import { makeError, type UnityMcpError } from "./errors.js";
+import { windowsProgram, type Config } from "./config.js";
 
 /** Entries whose registry file mtime is older than this are treated as dead. */
 export const STALE_REGISTRY_MS = 150_000;
 export const REGISTRY_SCHEMA_VERSION = 1;
 
 // "unresponsive" = pid alive but registry heartbeat stalled: a blocked main
-// thread (modal dialog, long import, Thread.Sleep) or a hung editor. The
-// process usually still listens on its port. (F-11: was labeled "stale",
-// which read as "no Unity found" while the editor was merely blocked.)
+// thread (modal dialog, long import, Thread.Sleep) or a hung editor. It
+// still listens on its port, so it counts as open (isOpen). (F-11: was labeled
+// "stale", which read as "no Unity found" while the editor was merely blocked.)
 export type DeadReason = "schema_mismatch" | "pid_dead" | "unresponsive";
 
 export interface DiscoveredProject {
@@ -24,6 +25,11 @@ export interface DiscoveredProject {
   mtimeMs: number;
   alive: boolean;
   reason?: DeadReason;
+}
+
+/** The editor runs, blocked or not. */
+export function isOpen(d: DiscoveredProject): boolean {
+  return d.alive || d.reason === "unresponsive";
 }
 
 export function pidAlive(pid: number): boolean {
@@ -35,6 +41,50 @@ export function pidAlive(pid: number): boolean {
     // EPERM means the process exists but is not ours - still alive.
     return (err as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+/** Which program has a process id. An object, so that tests can replace the question to the system. */
+export const programs = {
+  known: new Map<number, { name: string | null; at: number }>(),
+  /** "Unity.exe", ".../MacOS/Unity"; null when the system does not say. */
+  nameOf(pid: number): string | null {
+    const windows = process.platform === "win32";
+    const [command, args] = windows
+      ? [windowsProgram("tasklist"), ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]]
+      : ["ps", ["-p", String(pid), "-o", "comm="]];
+    const r = spawnSync(command as string, args as string[], {
+      encoding: "utf8",
+      timeout: 5_000,
+      windowsHide: true,
+    });
+    if (r.status !== 0 || !r.stdout) return null;
+    const name = windows ? /^\s*"([^"]+)"/.exec(r.stdout)?.[1] : r.stdout.trim();
+    return name ? name : null;
+  },
+};
+const PROGRAM_TTL_MS = 60_000;
+
+/** Unity itself; not the Hub, the shader compiler and the other helpers with its name. */
+function isUnity(program: string): boolean {
+  return /(?:unity|tuanjie)[^\\/]*$/i.test(program) && !/(?:hub|shader|crash|package|licens)[^\\/]*$/i.test(program);
+}
+
+/**
+ * Whether the editor that wrote a registry file still runs. The process id
+ * alone does not tell: a crashed editor leaves its file behind, and the system
+ * gives the number to some other program sooner or later. So without a
+ * heartbeat the program is looked up - it takes a fraction of a second, once a
+ * minute. When the system does not say, the editor counts as running.
+ */
+export function editorAlive(pid: number, mtimeMs: number, now: number = Date.now()): boolean {
+  if (!pidAlive(pid)) return false;
+  if (now - mtimeMs <= STALE_REGISTRY_MS) return true;
+  let program = programs.known.get(pid);
+  if (program === undefined || now - program.at > PROGRAM_TTL_MS) {
+    program = { name: programs.nameOf(pid), at: now };
+    programs.known.set(pid, program);
+  }
+  return program.name === null || isUnity(program.name);
 }
 
 function isRegistryEntry(x: unknown): x is RegistryEntry {
@@ -75,7 +125,7 @@ export function scanRegistry(cfg: Config, now: number = Date.now()): DiscoveredP
     if (parsed.schemaVersion !== REGISTRY_SCHEMA_VERSION) {
       alive = false;
       reason = "schema_mismatch";
-    } else if (!pidAlive(parsed.pid)) {
+    } else if (!editorAlive(parsed.pid, mtimeMs, now)) {
       alive = false;
       reason = "pid_dead";
     } else if (now - mtimeMs > STALE_REGISTRY_MS) {
@@ -108,41 +158,6 @@ function candidateOf(e: RegistryEntry, reason?: DeadReason): Candidate {
   };
 }
 
-function matchesSelector(e: RegistryEntry, sel: string): boolean {
-  const normSel = normalizeProjectPath(sel);
-  return (
-    normalizeProjectPath(e.projectPath) === normSel ||
-    normalizeProjectPath(e.projectPath).includes(normSel) ||
-    e.projectName.toLowerCase().includes(sel.toLowerCase())
-  );
-}
-
-/**
- * F-12: an editor that EXISTS but is unresponsive (blocked main thread) must
- * not degrade into "no running Unity Editor". Every non-health tool resolves
- * through here, so this is the shared place to say the truth: BUSY_MODAL,
- * retryable, with the process identity attached.
- */
-function throwUnresponsive(hits: DiscoveredProject[], now: number): never {
-  const first = hits[0];
-  if (!first) throw new Error("throwUnresponsive called with no hits");
-  const e = first.entry;
-  const ageS = Math.round((now - first.mtimeMs) / 1000);
-  throw makeError(
-    "BUSY_MODAL",
-    `Unity editor for '${e.projectName}' is running (pid ${e.pid}) but unresponsive: ` +
-      `registry heartbeat stalled for ~${ageS} s (blocked main thread - modal dialog, ` +
-      "long import, sleep - or a hung editor). Retry once the editor unblocks.",
-    {
-      retryable: true,
-      detail: {
-        candidates: hits.map((h) => candidateOf(h.entry, h.reason)),
-        heartbeatAgeMs: Math.round(now - first.mtimeMs),
-      },
-    },
-  );
-}
-
 /**
  * A selector with a path separator names a location, not a name fragment.
  * Checked on the raw text: normalization strips a trailing separator, and
@@ -165,8 +180,9 @@ function isAbsoluteSelector(normSel: string): boolean {
  *   "Projects/Avatar" cannot reach ".../Avatar2";
  * - a bare name: the project folder or the project name, exactly.
  */
-function namesExactly(e: RegistryEntry, normSel: string, sel: string): boolean {
+export function namesExactly(e: RegistryEntry, sel: string): boolean {
   const p = normalizeProjectPath(e.projectPath);
+  const normSel = normalizeProjectPath(sel);
   if (p === normSel) return true;
   if (isPathSelector(sel)) {
     if (isAbsoluteSelector(normSel)) return false;
@@ -175,101 +191,83 @@ function namesExactly(e: RegistryEntry, normSel: string, sel: string): boolean {
   return p.endsWith("/" + normSel) || e.projectName.toLowerCase() === sel.toLowerCase();
 }
 
+/** The registered projects that a selector names exactly, also after a crash. */
+export function exactlyNamed(cfg: Config, sel: string): RegistryEntry[] {
+  return scanRegistry(cfg)
+    .filter((d) => namesExactly(d.entry, sel))
+    .map((d) => d.entry);
+}
+
+/** The only hit, undefined for none, PROJECT_AMBIGUOUS for several. */
+function theOne(hits: DiscoveredProject[], several: string): RegistryEntry | undefined {
+  if (hits.length > 1) {
+    throw makeError("PROJECT_AMBIGUOUS", several, {
+      detail: { candidates: hits.map((d) => candidateOf(d.entry, d.reason)) },
+    });
+  }
+  return hits[0]?.entry;
+}
+
 /**
- * Resolve a selector to exactly one live registry entry.
- * Order: exact (see namesExactly) ->
- * the exactly named project exists but is down: report that, never a
- * different project -> path selectors stop there -> name fragments fall back
- * to substring match (path or name) -> single-alive default.
- * Throws PROJECT_AMBIGUOUS / PROJECT_NOT_FOUND (or the F-12 blocked error).
+ * Resolve a selector to exactly one open editor.
+ * Order: exact (see namesExactly) -> the exactly named project is registered
+ * but down: report that, never a different project -> path selectors stop there
+ * -> name fragments fall back to substring match (path or name). Without a
+ * selector: the only open editor.
+ *
+ * A blocked editor is open: it still answers status, logs and jobs, the calls
+ * that need its main thread wait or end as BUSY_MODAL with the name of the
+ * dialog, and no other project is ever taken in its place.
  */
 export function resolveProject(cfg: Config, selector?: string): RegistryEntry {
   const sel = selector ?? cfg.projectSelector;
-  const now = Date.now();
-  const scanned = scanRegistry(cfg, now);
-  const alive = scanned.filter((d) => d.alive).map((d) => d.entry);
-  const unresponsive = scanned.filter((d) => !d.alive && d.reason === "unresponsive");
+  const scanned = scanRegistry(cfg);
+  const open = scanned.filter(isOpen);
+  const notFound = (message: string): UnityMcpError =>
+    makeError("PROJECT_NOT_FOUND", message, {
+      detail: {
+        candidates: scanned.map((d) => candidateOf(d.entry, d.reason)),
+        registryDir: cfg.registryDir,
+      },
+    });
 
-  if (sel !== undefined) {
-    const normSel = normalizeProjectPath(sel);
-    const exactAlive = alive.filter((e) => namesExactly(e, normSel, sel));
-    if (exactAlive.length === 1 && exactAlive[0]) return exactAlive[0];
-    if (exactAlive.length > 1) {
-      throw makeError(
-        "PROJECT_AMBIGUOUS",
-        `selector "${sel}" matches ${exactAlive.length} projects`,
-        { detail: { candidates: exactAlive.map((e) => candidateOf(e)) } },
-      );
-    }
+  if (sel === undefined) {
+    const only = theOne(open, `${open.length} Unity projects are running; pass a project selector`);
+    if (only === undefined) throw notFound("no running Unity Editor with the UnityMCP plugin found");
+    return only;
+  }
 
-    // The exactly named project is registered but not reachable right now
-    // (blocked, restarting, exited). Say so - never substitute another
-    // project whose path or name merely contains the selector: a pooled
-    // client is pinned by full path and re-resolves on every reconnect, so a
-    // fuzzy fallback here silently moved it to e.g. ".../Avatar2".
-    const exactDown = scanned.filter((d) => !d.alive && namesExactly(d.entry, normSel, sel));
-    if (exactDown.length > 0) {
-      const blocked = exactDown.filter((d) => d.reason === "unresponsive");
-      if (blocked.length > 0) throwUnresponsive(blocked, now);
-      const message = exactDown.some((d) => d.reason === "schema_mismatch")
+  const matching = (hits: DiscoveredProject[]): RegistryEntry | undefined =>
+    theOne(hits, `selector "${sel}" matches ${hits.length} projects`);
+  const named = scanned.filter((d) => namesExactly(d.entry, sel));
+  const exact = matching(named.filter(isOpen));
+  if (exact !== undefined) return exact;
+
+  // The exactly named project is registered but not running. Say so - never
+  // substitute another project whose path or name merely contains the
+  // selector: a pooled client is pinned by full path and re-resolves on every
+  // reconnect, so a fuzzy fallback here silently moved it to e.g. ".../Avatar2".
+  if (named.length > 0) {
+    throw notFound(
+      named.some((d) => d.reason === "schema_mismatch")
         ? `the Unity project "${sel}" is registered by an incompatible plugin version ` +
-          "(registry schema mismatch) - update the Unity package"
-        : `the Unity project "${sel}" is not running (its editor exited)`;
-      throw makeError("PROJECT_NOT_FOUND", message, {
-        detail: {
-          candidates: scanned.map((d) => candidateOf(d.entry, d.reason)),
-          registryDir: cfg.registryDir,
-        },
-      });
-    }
-
-    // A path names a location: no fuzzy fallback.
-    if (isPathSelector(sel)) {
-      throw makeError("PROJECT_NOT_FOUND", `no running Unity project at "${sel}"`, {
-        detail: {
-          candidates: scanned.map((d) => candidateOf(d.entry, d.reason)),
-          registryDir: cfg.registryDir,
-        },
-      });
-    }
-
-    const needle = sel.toLowerCase();
-    const sub = alive.filter(
-      (e) =>
-        normalizeProjectPath(e.projectPath).includes(normSel) ||
-        e.projectName.toLowerCase().includes(needle),
+            "(registry schema mismatch) - update the Unity package"
+        : `the Unity project "${sel}" is not running (its editor exited)`,
     );
-    if (sub.length === 1 && sub[0]) return sub[0];
-    if (sub.length > 1) {
-      throw makeError("PROJECT_AMBIGUOUS", `selector "${sel}" matches ${sub.length} projects`, {
-        detail: { candidates: sub.map((e) => candidateOf(e)) },
-      });
-    }
-    // No live match - but a matching editor that is merely blocked is a very
-    // different situation from "not found" (F-12).
-    const blockedHits = unresponsive.filter((d) => matchesSelector(d.entry, sel));
-    if (blockedHits.length > 0) throwUnresponsive(blockedHits, now);
-    throw makeError("PROJECT_NOT_FOUND", `no running Unity project matches "${sel}"`, {
-      detail: {
-        candidates: scanned.map((d) => candidateOf(d.entry, d.reason)),
-        registryDir: cfg.registryDir,
-      },
-    });
   }
 
-  if (alive.length === 1 && alive[0]) return alive[0];
-  if (alive.length === 0) {
-    if (unresponsive.length > 0) throwUnresponsive(unresponsive, now);
-    throw makeError("PROJECT_NOT_FOUND", "no running Unity Editor with the UnityMCP plugin found", {
-      detail: {
-        candidates: scanned.map((d) => candidateOf(d.entry, d.reason)),
-        registryDir: cfg.registryDir,
-      },
-    });
-  }
-  throw makeError(
-    "PROJECT_AMBIGUOUS",
-    `${alive.length} Unity projects are running; pass a project selector`,
-    { detail: { candidates: alive.map((e) => candidateOf(e)) } },
+  // A path names a location: no fuzzy fallback.
+  if (isPathSelector(sel)) throw notFound(`no running Unity project with Unity MCP on at "${sel}"`);
+
+  const normSel = normalizeProjectPath(sel);
+  const needle = sel.toLowerCase();
+  const part = matching(
+    open.filter(
+      ({ entry }) =>
+        normalizeProjectPath(entry.projectPath).includes(normSel) ||
+        entry.projectName.toLowerCase().includes(needle),
+    ),
   );
+  if (part === undefined) throw notFound(`no running Unity project with Unity MCP on matches "${sel}"`);
+  return part;
 }

@@ -2,44 +2,32 @@
 name: prefab_variant_create
 old_tool: prefab_variant_create
 request_type: prefabVariantCreate
-description: "Create Prefab Variant from source prefab. Useful for chimera avatar variants."
+description: "Create a prefab variant: it follows the original and keeps its own changes."
 category: prefab
-tags: [unity, prefab, variant]
+tags: [prefab, variant, create, avatar]
 params:
-  - {name: sourcePath, type: string, required: true, desc: ""}
-  - {name: outputPath, type: string, required: true, desc: ""}
+  - {name: sourcePath, type: string, required: true, desc: "The original, like Assets/Avatar/Avatar.prefab (a model file works too)"}
+  - {name: outputPath, type: string, required: true, desc: "New asset, like Assets/Avatar/AvatarSummer.prefab"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Text.RegularExpressions
+string outputPath = (string)args["outputPath"];
+if (string.IsNullOrEmpty(outputPath) || !outputPath.EndsWith(".prefab") || !outputPath.StartsWith("Assets/")) return new { success = false, error = "outputPath required: a new file like Assets/Avatar/AvatarSummer.prefab" };
+if (File.Exists(outputPath)) return new { success = false, error = outputPath + " exists already, nothing was written" };
+string sourcePath = (string)args["sourcePath"];
+var source = AssetDatabase.LoadAssetAtPath<GameObject>(sourcePath);
+if (source == null) return new { success = false, error = "sourcePath: no prefab or model at '" + sourcePath + "'" };
+Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath)));
+// In a scene of its own, so that the open scene does not change
+var preview = EditorSceneManager.NewPreviewScene();
 try
 {
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string sourcePath = argd != null && argd.TryGetValue("sourcePath", out var sp) && sp != null ? sp.ToString() : null;
-    string outputPath = argd != null && argd.TryGetValue("outputPath", out var op) && op != null ? op.ToString() : null;
-    if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(outputPath)) { return new { success = false, error = "sourcePath + outputPath required" };  }
-
-    var source = AssetDatabase.LoadAssetAtPath<GameObject>(sourcePath);
-    if (source == null) { return new { success = false, error = "source prefab not found" };  }
-
-    var instance = (GameObject)PrefabUtility.InstantiatePrefab(source);
-    Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
+    var instance = (GameObject)PrefabUtility.InstantiatePrefab(source, preview);
     var variant = PrefabUtility.SaveAsPrefabAsset(instance, outputPath);
-    UnityEngine.Object.DestroyImmediate(instance);
-
-    return new
-    {
-        success = true,
-        sourcePath,
-        outputPath,
-        variantCreated = variant != null
-    };
+    return new { success = variant != null && PrefabUtility.GetPrefabAssetType(variant) == PrefabAssetType.Variant, sourcePath, outputPath };
 }
-catch (Exception e)
-{
-    return new { success = false, error = e.Message };
-}
+finally { EditorSceneManager.ClosePreviewScene(preview); }
 ```

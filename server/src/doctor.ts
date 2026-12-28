@@ -1,10 +1,11 @@
 // Read-only local diagnostics. This module never creates, edits, registers or
 // deletes a Unity/VCC project and never prints registry authentication tokens.
 import { config, type Config } from "./config.js";
-import { scanRegistry, type DiscoveredProject } from "./discovery.js";
+import { isOpen, scanRegistry, type DiscoveredProject } from "./discovery.js";
+import { EDITORS_UNKNOWN, unreachableEditors, type OpenEditor } from "./openEditors.js";
 import { RecipeLibrary } from "./recipes.js";
-import { SERVER_BUILD_TS, SERVER_VERSION } from "./version.js";
-import { findVrcGet, listProjects } from "./vcc.js";
+import { SERVER_BUILD_TS, SERVER_VERSION, packageOnDisk, pairingNote } from "./version.js";
+import { defaultRunner, findVrcGet, listProjects } from "./vcc.js";
 
 export type DoctorStatus = "pass" | "warn" | "fail";
 
@@ -34,14 +35,26 @@ export interface DoctorDeps {
   recipes: Pick<RecipeLibrary, "available" | "count" | "baseDir" | "unavailableMessage">;
   scan: (cfg: Config) => DiscoveredProject[];
   probeHealth: (port: number) => Promise<unknown>;
+  /** The Unity editors on this PC that are not connected; asked when none is. */
+  openEditors?: () => Promise<OpenEditor[] | null>;
   vccProjects: ReturnType<typeof listProjects>;
   vrcGetPath: string | null;
+  /** "vrc-get 1.9.3"; null when it could not be asked. */
+  vrcGetVersion?: string | null;
   now: () => Date;
 }
 
-function majorOf(version: string): number {
-  const major = Number(version.replace(/^v/, "").split(".")[0]);
-  return Number.isFinite(major) ? major : 0;
+/** package.json engines ">=20.19" - keep in lockstep. */
+const NODE_MIN: readonly [number, number] = [20, 19];
+
+function nodeSatisfiesMin(version: string): boolean {
+  const [major, minor] = version
+    .replace(/^v/, "")
+    .split(".")
+    .map((part) => Number(part));
+  if (major === undefined || !Number.isFinite(major)) return false;
+  if (major !== NODE_MIN[0]) return major > NODE_MIN[0];
+  return minor !== undefined && Number.isFinite(minor) && minor >= NODE_MIN[1];
 }
 
 export async function buildDoctorReport(
@@ -51,14 +64,14 @@ export async function buildDoctorReport(
   const checks: DoctorCheck[] = [];
   const verbose = options.verbose === true;
 
-  const nodeMajor = majorOf(deps.nodeVersion);
+  const nodeOk = nodeSatisfiesMin(deps.nodeVersion);
+  const nodeMin = `${NODE_MIN[0]}.${NODE_MIN[1]}`;
   checks.push({
     id: "node",
-    status: nodeMajor >= 20 ? "pass" : "fail",
-    message:
-      nodeMajor >= 20
-        ? `Node ${deps.nodeVersion} satisfies the >=20 requirement.`
-        : `Node ${deps.nodeVersion} is unsupported; install Node 20 or newer.`,
+    status: nodeOk ? "pass" : "fail",
+    message: nodeOk
+      ? `Node ${deps.nodeVersion} satisfies the >=${nodeMin} requirement.`
+      : `Node ${deps.nodeVersion} is unsupported; install Node ${nodeMin} or newer.`,
   });
 
   checks.push({
@@ -87,12 +100,23 @@ export async function buildDoctorReport(
   const discovered = deps.scan(deps.cfg);
   const live = discovered.filter((project) => project.alive);
   const stale = discovered.filter((project) => !project.alive);
+  const found = discovered.some(isOpen) || deps.openEditors === undefined ? [] : await deps.openEditors();
+  const unreachable = found ?? [];
+  const missing =
+    found === null
+      ? [`${EDITORS_UNKNOWN}.`]
+      : [...new Set(unreachable.map((editor) => `Unity is open but not connected: ${editor.missing}.`))];
   if (discovered.length === 0) {
     checks.push({
       id: "unity",
       status: "warn",
-      message: "No Unity MCP registry entry was found. Open an enabled Unity project to use editor tools.",
-      ...(verbose ? { detail: { registryDirectory: deps.cfg.registryDir } } : {}),
+      message:
+        missing.length > 0
+          ? missing.join(" ")
+          : "No Unity MCP registry entry was found. Open an enabled Unity project to use editor tools.",
+      ...(verbose
+        ? { detail: { registryDirectory: deps.cfg.registryDir, openEditors: unreachable } }
+        : {}),
     });
   } else {
     const probes = await Promise.all(
@@ -133,16 +157,31 @@ export async function buildDoctorReport(
         ? { name: project.entry.projectName, projectPath: project.entry.projectPath }
         : {}),
     }));
-    const fail = broken.length > 0 || stale.some((project) => project.reason === "unresponsive");
+    const blocked = stale.some((project) => project.reason === "unresponsive");
+    const fail = broken.length > 0 || blocked;
+    const notes = [
+      ...new Set(
+        probes.map((probe, i) =>
+          pairingNote(probe.pluginVersion, SERVER_VERSION, packageOnDisk(live[i]!.entry.projectPath)),
+        ),
+      ),
+    ].filter((note) => note !== null);
     checks.push({
       id: "unity",
-      status: fail ? "fail" : live.length > 0 ? "pass" : "warn",
-      message: fail
-        ? "A registered Unity editor is unresponsive or its health endpoint failed."
-        : live.length > 0
-          ? `${live.length} Unity editor${live.length === 1 ? " is" : "s are"} responsive.`
-          : "Registry entries exist, but no connectable Unity editor is currently available.",
-      detail: { live: probes, stale: staleDetail },
+      status: fail ? "fail" : live.length > 0 && notes.length === 0 ? "pass" : "warn",
+      message: [
+        fail
+          ? blocked
+            ? "A Unity editor is open but has not reacted for minutes: a dialog waits for the user, or a long " +
+              "import or command runs."
+            : "A Unity editor is open but does not answer."
+          : live.length > 0
+            ? `${live.length} Unity editor${live.length === 1 ? " is" : "s are"} responsive.`
+            : "Registry entries exist, but no connectable Unity editor is currently available.",
+        ...missing,
+        ...notes,
+      ].join(" "),
+      detail: { live: probes, stale: staleDetail, ...(verbose && unreachable.length > 0 ? { openEditors: unreachable } : {}) },
     });
   }
 
@@ -178,7 +217,7 @@ export async function buildDoctorReport(
     status: deps.vrcGetPath !== null ? "pass" : "warn",
     message:
       deps.vrcGetPath !== null
-        ? "vrc-get is available for VPM write operations."
+        ? `${deps.vrcGetVersion ?? "vrc-get"} is available for VPM write operations.`
         : "vrc-get is not on PATH; read-only VCC inspection still works.",
     ...(verbose && deps.vrcGetPath !== null ? { detail: { executable: deps.vrcGetPath } } : {}),
   });
@@ -207,9 +246,18 @@ export async function probeUnityHealth(port: number): Promise<unknown> {
   }
 }
 
+async function askVrcGetVersion(): Promise<string | null> {
+  try {
+    return (await defaultRunner(["--version"], 5_000)).stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runDoctorCli(args: string[]): Promise<number> {
   const json = args.includes("--json");
   const verbose = args.includes("--verbose");
+  const vrcGetPath = findVrcGet();
   const report = await buildDoctorReport(
     {
       cfg: config,
@@ -217,8 +265,10 @@ export async function runDoctorCli(args: string[]): Promise<number> {
       recipes: new RecipeLibrary(config.recipesDir),
       scan: scanRegistry,
       probeHealth: probeUnityHealth,
+      openEditors: unreachableEditors,
       vccProjects: listProjects(),
-      vrcGetPath: findVrcGet(),
+      vrcGetPath,
+      vrcGetVersion: vrcGetPath !== null ? await askVrcGetVersion() : null,
       now: () => new Date(),
     },
     { verbose },

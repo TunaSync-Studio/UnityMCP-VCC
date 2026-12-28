@@ -2,21 +2,27 @@
 name: anim_clip_curve_export
 old_tool: anim_clip_curve_export
 request_type: animClipCurveExport
-description: "Phase 13 / anim / AnimClipCurveExport"
+description: "Write what an AnimationClip animates (object path, component, property, also swapped materials; no keyframes) to a JSON file."
 category: phase-13-anim
-tags: [unity, phase13]
-params: []
+tags: [animation, clip, curve, binding, export, json]
+params:
+  - {name: clipPath, type: string, required: true, desc: "Asset path of the .anim clip"}
+  - {name: outputPath, type: string, required: true, desc: "JSON file to write"}
+  - {name: overwrite, type: boolean, required: false, desc: "Replace an existing file. Default false"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Dictionary<string, object> Args() { try { return args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
-string GetS(Dictionary<string, object> a, string k) { if (a != null && a.TryGetValue(k, out var v) && v != null) return v.ToString(); return null; }
-AnimationClip LoadClip(string p) => AssetDatabase.LoadAssetAtPath<AnimationClip>(p);
-// --- end shims ---
-try { var a = Args(); var c = LoadClip(GetS(a, "clipPath")); var op = GetS(a, "outputPath"); if (c == null || string.IsNullOrEmpty(op)) { return new { success = false, error = "clipPath + outputPath required" };  } var bindings = AnimationUtility.GetCurveBindings(c).Select(b => new { b.path, type = b.type.Name, b.propertyName }).ToList(); Directory.CreateDirectory(Path.GetDirectoryName(op)); File.WriteAllText(op, JsonConvert.SerializeObject(bindings, Formatting.Indented)); return new { success = true, outputPath = op, count = bindings.Count }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+string clipPath = (string)args["clipPath"], outputPath = (string)args["outputPath"];
+var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(clipPath);
+if (clip == null) return new { success = false, error = "clipPath: no animation clip at '" + clipPath + "'" };
+if (string.IsNullOrEmpty(outputPath)) return new { success = false, error = "outputPath required" };
+if (File.Exists(outputPath) && !((bool?)args["overwrite"] ?? false)) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
+var bindings = AnimationUtility.GetCurveBindings(clip).Concat(AnimationUtility.GetObjectReferenceCurveBindings(clip))
+    .Select(b => new { b.path, type = b.type?.Name, property = b.propertyName, objects = b.isPPtrCurve }).ToList();
+Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath)));
+File.WriteAllText(outputPath, JsonConvert.SerializeObject(bindings, Formatting.Indented));
+return new { success = true, outputPath, count = bindings.Count };
 ```

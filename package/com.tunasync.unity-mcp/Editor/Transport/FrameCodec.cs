@@ -7,7 +7,6 @@
 using System;
 using System.IO;
 using System.Text;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace TunaSync.UnityMCP.Editor
@@ -43,27 +42,27 @@ namespace TunaSync.UnityMCP.Editor
             return true;
         }
 
-        /// <summary>Decode the big-endian length prefix. Throws InvalidDataException above MaxFrameBytes.</summary>
-        public static int ParseLength(byte[] h4)
+        /// <summary>Decode the big-endian length prefix. Throws InvalidDataException above maxBytes.</summary>
+        public static int ParseLength(byte[] h4, int maxBytes = Protocol.MaxFrameBytes)
         {
             uint len = ((uint)h4[0] << 24) | ((uint)h4[1] << 16) | ((uint)h4[2] << 8) | h4[3];
-            if (len > (uint)Protocol.MaxFrameBytes)
+            if (len > (uint)maxBytes)
             {
-                throw new InvalidDataException("frame length " + len + " exceeds " + Protocol.MaxFrameBytes);
+                throw new InvalidDataException("frame length " + len + " exceeds " + maxBytes);
             }
             return (int)len;
         }
 
         /// <summary>Read the payload that follows an already-read 4-byte header. Null on EOF.</summary>
-        public static byte[] ReadPayload(Stream stream, byte[] h4)
+        public static byte[] ReadPayload(Stream stream, byte[] h4, int maxBytes = Protocol.MaxFrameBytes)
         {
-            int len = ParseLength(h4);
+            int len = ParseLength(h4, maxBytes);
             byte[] payload = new byte[len];
             if (len == 0) return payload;
             return TryReadExactly(stream, payload, 0, len) ? payload : null;
         }
 
-        /// <summary>Serialize an envelope via Protocol.JsonSettings and prepend the BE length prefix.</summary>
+        /// <summary>Serialize an envelope via Protocol.Serialize and prepend the BE length prefix.</summary>
         public static byte[] EncodeFrame(Envelope env)
         {
             string json = Protocol.Serialize(env);
@@ -107,23 +106,20 @@ namespace TunaSync.UnityMCP.Editor
     /// </summary>
     internal static class Frames
     {
-        // JsonSerializer is thread-safe as long as its settings are not mutated.
-        private static readonly JsonSerializer Serializer = JsonSerializer.Create(Protocol.JsonSettings);
-
         public static string NewId() => Guid.NewGuid().ToString();
 
         public static JToken Token(object o)
         {
             if (o == null) return JValue.CreateNull();
             JToken jt = o as JToken;
-            return jt ?? JToken.FromObject(o, Serializer);
+            return jt ?? JToken.FromObject(o, Protocol.Json);
         }
 
         public static JObject Obj(object o)
         {
             JObject jo = o as JObject;
             if (jo != null) return jo;
-            return o == null ? new JObject() : JObject.FromObject(o, Serializer);
+            return o == null ? new JObject() : JObject.FromObject(o, Protocol.Json);
         }
 
         public static Envelope Res(string id, object result)

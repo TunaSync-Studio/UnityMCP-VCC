@@ -4,8 +4,9 @@ import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../src/config.js";
+import { editorScan } from "../src/openEditors.js";
 import { createMcpServer, SERVER_INSTRUCTIONS } from "../src/mcp/server.js";
 import { RecipeLibrary } from "../src/recipes.js";
 import { ProjectPool } from "../src/unity/pool.js";
@@ -37,6 +38,8 @@ const EXPECTED_ANNOTATIONS: Record<string, ToolAnnotations> = {
   vrc_menu: RO,
 };
 
+editorScan.processes = async () => []; // not the editors that are open on this PC
+
 describe("MCP metadata", () => {
   it("advertises self-contained server instructions and explicit annotations for all tools", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-metadata-"));
@@ -56,6 +59,13 @@ describe("MCP metadata", () => {
       const actual = Object.fromEntries(listed.tools.map((t) => [t.name, t.annotations]));
       expect(listed.tools).toHaveLength(19);
       expect(actual).toEqual(EXPECTED_ANNOTATIONS);
+
+      // The protocol makes `arguments` optional.
+      const health = await client.request(
+        { method: "tools/call", params: { name: "unity_health_check" } },
+        CallToolResultSchema,
+      );
+      expect(JSON.stringify(health)).toContain("no_unity");
     } finally {
       await client.close().catch(() => undefined);
       await server.close().catch(() => undefined);

@@ -2,19 +2,48 @@
 name: hdrp_cloud_setup
 old_tool: hdrp_cloud_setup
 request_type: hdrpCloudSetup
-description: "VolumetricClouds detect"
+description: "Turn on volumetric clouds in an HDRP Volume Profile. HDRP only; VRChat uses the built-in pipeline."
 category: rendering-hdrp
-tags: [unity]
-params: []
+tags: [unity, hdrp, clouds, volume]
+params:
+  - {name: preset, type: string, required: false, desc: "enum: sparse|cloudy|overcast|stormy - default cloudy"}
+  - {name: profilePath, type: string, required: false, desc: "Asset path of the profile; empty = the profile of the volume on the selected object"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from Phase11CHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try { var cloudType = FindType("UnityEngine.Rendering.HighDefinition.VolumetricClouds"); return new { success = true, hdrpCloudAvailable = cloudType != null }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
+ScriptableObject Profile(string path)
+{
+    if (!string.IsNullOrEmpty(path)) return AssetDatabase.LoadMainAssetAtPath(path) as ScriptableObject;
+    var volume = Selection.activeGameObject == null ? null : Selection.activeGameObject.GetComponents<MonoBehaviour>().FirstOrDefault(c => c != null && (c.GetType().Name == "PostProcessVolume" || c.GetType().FullName == "UnityEngine.Rendering.Volume"));
+    return volume == null ? null : new SerializedObject(volume).FindProperty("sharedProfile")?.objectReferenceValue as ScriptableObject;
+}
+SerializedObject Effect(ScriptableObject profile, string type) // the settings of this type in the profile; new ones when it has none
+{
+    var so = new SerializedObject(profile); var list = so.FindProperty("settings") ?? so.FindProperty("components");
+    for (int i = 0; i < list.arraySize; i++) { var x = list.GetArrayElementAtIndex(i).objectReferenceValue; if (x != null && x.GetType().FullName == type) return new SerializedObject(x); }
+    var made = ScriptableObject.CreateInstance(T(type)); made.name = made.GetType().Name; made.hideFlags = HideFlags.HideInInspector | HideFlags.HideInHierarchy;
+    AssetDatabase.AddObjectToAsset(made, profile); list.arraySize++; list.GetArrayElementAtIndex(list.arraySize - 1).objectReferenceValue = made; so.ApplyModifiedProperties();
+    return new SerializedObject(made);
+}
+void Set(SerializedObject effect, string field, Action<SerializedProperty> write)
+{
+    var p = effect.FindProperty(field); write(p.FindPropertyRelative("value") ?? p.FindPropertyRelative("m_Value")); (p.FindPropertyRelative("overrideState") ?? p.FindPropertyRelative("m_OverrideState")).boolValue = true;
+}
+void Save(ScriptableObject profile, params SerializedObject[] effects)
+{
+    foreach (var e in effects.Where(x => x != null).Distinct()) { if (e.FindProperty("enabled") != null) Set(e, "enabled", v => v.boolValue = true); e.FindProperty("active").boolValue = true; e.ApplyModifiedProperties(); }
+    EditorUtility.SetDirty(profile); AssetDatabase.SaveAssetIfDirty(profile);
+}
+const string clouds = "UnityEngine.Rendering.HighDefinition.VolumetricClouds"; if (T(clouds) == null) return new { success = false, error = "HDRP is not in this project" };
+string preset = (string)args["preset"] ?? "cloudy"; if (!new[] { "sparse", "cloudy", "overcast", "stormy" }.Contains(preset)) return new { success = false, error = "preset: sparse, cloudy, overcast or stormy" };
+var profile = Profile((string)args["profilePath"]); if (profile == null || profile.GetType().Name != "VolumeProfile") return new { success = false, error = "profilePath required: a Volume Profile, or select an object whose Volume has one" };
+var effect = Effect(profile, clouds); var target = effect.targetObject; var property = target.GetType().GetProperty("cloudPreset");
+property.SetValue(target, Enum.Parse(property.PropertyType, preset, true)); EditorUtility.SetDirty(target); effect.Update(); // the property also sets the values that belong to the preset
+Set(effect, "enable", v => v.boolValue = true); effect.FindProperty("m_CloudPreset.m_OverrideState").boolValue = true; Save(profile, effect);
+var pipeline = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline; bool allowed = pipeline != null && (new SerializedObject(pipeline).FindProperty("m_RenderPipelineSettings.supportVolumetricClouds")?.boolValue ?? false);
+return new { success = true, profile = AssetDatabase.GetAssetPath(profile), preset, warning = allowed ? null : "Volumetric Clouds are off in the HDRP asset that the project uses, so nothing is drawn yet" };
 ```

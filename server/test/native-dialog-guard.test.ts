@@ -13,7 +13,7 @@ import type { Config } from "../src/config.js";
 import type { NativeDialog } from "../src/vcc.js";
 
 const os_ = vi.hoisted(() => ({
-  dialogs: [] as NativeDialog[],
+  dialogs: [] as NativeDialog[] | null,
   click: vi.fn(),
 }));
 
@@ -21,9 +21,9 @@ vi.mock("../src/vcc.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/vcc.js")>();
   return {
     ...real,
-    findUnityPidByProject: () => 4242,
-    describeNativeDialogs: () => os_.dialogs,
-    clickNativeDialogButton: (pid: number, title: string, button: string) => {
+    findUnityPidByProject: async () => 4242,
+    describeNativeDialogs: async () => os_.dialogs,
+    clickNativeDialogButton: async (pid: number, title: string, button: string) => {
       os_.click(pid, title, button);
       os_.dialogs = [];
       return { clicked: true, pid, title, button, dialogMatches: 1, buttonMatches: 1 };
@@ -155,6 +155,24 @@ describe("native_dialog tool", () => {
     expect(res.isError).toBe(true);
     const c = res.content[0];
     expect(c?.type === "text" ? c.text : "").toMatch(/human-only/);
+    expect(os_.click).not.toHaveBeenCalled();
+  });
+
+  it("says of a progress window that it closes by itself", async () => {
+    os_.dialogs = [{ title: "Importing", buttons: ["Cancel"], text: "Assets/a.fbx", kind: "progress" }];
+    const res = await call("Importing");
+    expect(res.isError).toBe(true);
+    const c = res.content[0];
+    expect(c?.type === "text" ? c.text : "").toMatch(/closes by itself/);
+    expect(c?.type === "text" ? c.text : "").not.toMatch(/human-only|ask the user/);
+    expect(os_.click).not.toHaveBeenCalled();
+  });
+
+  it("does not take dialogs that could not be read for none", async () => {
+    os_.dialogs = null;
+    const res = await call("Build failed");
+    const c = res.content[0];
+    expect(c?.type === "text" ? c.text : "").toMatch(/could not be read|Windows only/);
     expect(os_.click).not.toHaveBeenCalled();
   });
 

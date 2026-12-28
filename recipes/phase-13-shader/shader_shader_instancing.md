@@ -2,9 +2,9 @@
 name: shader_shader_instancing
 old_tool: shader_shader_instancing
 request_type: shaderShaderInstancing
-description: "Phase 13 / shader / ShaderShaderInstancing"
+description: "Count the materials in Assets with GPU instancing on and off, by shader."
 category: phase-13-shader
-tags: [unity, phase13]
+tags: [material, shader, instancing, count]
 params: []
 kind: recipe
 sync: sync
@@ -12,10 +12,6 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEditor.SceneManagement, UnityEngine.UI
-// alias: HandleShaderShaderInstancing delegates to HandleShaderInstancing in legacy code
-// --- injected helper shims (from Phase20RealHandler.cs) ---
-Material LoadMat(string p) => AssetDatabase.LoadAssetAtPath<Material>(p);
-// --- end shims ---
-try { var guids = AssetDatabase.FindAssets("t:Material"); int instancing = 0; foreach (var g in guids) { var m = LoadMat(AssetDatabase.GUIDToAssetPath(g)); if (m?.enableInstancing == true) instancing++; } return new { success = true, total = guids.Length, instancingEnabled = instancing }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+var materials = AssetDatabase.FindAssets("t:Material", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Distinct().Where(p => p.EndsWith(".mat")).Select(p => AssetDatabase.LoadAssetAtPath<Material>(p)).Where(m => m != null && m.shader != null).ToList();
+return new { success = true, materials = materials.Count, instancingOn = materials.Count(m => m.enableInstancing), byShader = materials.GroupBy(m => m.shader.name).OrderByDescending(g => g.Count()).Take(50).Select(g => new { shader = g.Key, on = g.Count(m => m.enableInstancing), off = g.Count(m => !m.enableInstancing) }).ToArray() };
 ```

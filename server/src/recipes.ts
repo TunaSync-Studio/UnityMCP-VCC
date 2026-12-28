@@ -10,6 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { RecipeRanking } from "./recipeSearch.js";
 
 export const RECIPE_INDEX_FILE = "_index.json";
 
@@ -29,10 +30,12 @@ export interface RecipeEntry {
 export interface RecipeHit {
   entry: RecipeEntry;
   score: number;
+  /** How much of the query it answers, 0..1. */
+  share: number;
 }
 
 export interface RecipeSearchOptions {
-  /** Entries must carry every one of these tags (case-insensitive). */
+  /** Entries must carry every one of these tags, or have it as their category (case-insensitive). */
   tags?: string[];
   topN?: number;
 }
@@ -43,6 +46,8 @@ export interface RecipeSearchResult {
   /** Number of entries with a positive score (or 1 for an exact hit). */
   totalMatches: number;
   hits: RecipeHit[];
+  /** Words of the query that no recipe has. */
+  unknown: string[];
 }
 
 function isStringArray(x: unknown): x is string[] {
@@ -69,18 +74,11 @@ function toEntry(x: unknown): RecipeEntry | null {
   };
 }
 
-function tokenize(query: string): string[] {
-  return query
-    .toLowerCase()
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0);
-}
-
 export class RecipeLibrary {
   private loadAttempted = false;
   private dir: string | null = null;
   private entries: RecipeEntry[] = [];
+  private ranking: RecipeRanking<RecipeEntry> | null = null;
   private loadError: string | null = null;
 
   constructor(private readonly explicitDir?: string) {}
@@ -163,6 +161,17 @@ export class RecipeLibrary {
     );
   }
 
+  /** By name, in any case; "category/name" and the recipe:// address work as well. */
+  byName(name: string): RecipeEntry | null {
+    const wanted = name.trim().replace(/^recipe:\/\//i, "").toLowerCase();
+    return (
+      this.list().find((e) => {
+        const own = e.name.toLowerCase();
+        return own === wanted || `${e.category.toLowerCase()}/${own}` === wanted;
+      }) ?? null
+    );
+  }
+
   /** Read a recipe's full markdown body; never escapes the recipes dir. */
   readBody(entry: RecipeEntry): string {
     this.ensureLoaded();
@@ -180,57 +189,28 @@ export class RecipeLibrary {
   }
 
   /**
-   * Search: exact name match wins outright; otherwise tokenized scoring with
-   * name hit x3, tag hit x3, description hit x2, doubled when every token
-   * hits at least one field.
+   * Search: exact name match wins outright; otherwise ranked by the words of
+   * the query (recipeSearch.ts).
    */
   search(query: string, opts: RecipeSearchOptions = {}): RecipeSearchResult {
     this.ensureLoaded();
     const topN = opts.topN !== undefined && opts.topN > 0 ? opts.topN : 3;
     const wantedTags = (opts.tags ?? []).map((t) => t.toLowerCase()).filter((t) => t.length > 0);
-    const pool = this.entries.filter((e) => {
+    const allowed = (e: RecipeEntry): boolean => {
       if (wantedTags.length === 0) return true;
-      const have = new Set(e.tags.map((t) => t.toLowerCase()));
+      const have = new Set([...e.tags, e.category].map((t) => t.toLowerCase()));
       return wantedTags.every((t) => have.has(t));
-    });
+    };
 
     const exactName = query.trim().toLowerCase();
-    const exact = pool.find((e) => e.name.toLowerCase() === exactName);
+    const exact = this.entries.find((e) => e.name.toLowerCase() === exactName && allowed(e));
     if (exact) {
-      return { exact: true, totalMatches: 1, hits: [{ entry: exact, score: Number.MAX_SAFE_INTEGER }] };
+      const hit = { entry: exact, score: Number.MAX_SAFE_INTEGER, share: 1 };
+      return { exact: true, totalMatches: 1, hits: [hit], unknown: [] };
     }
 
-    const tokens = tokenize(query);
-    if (tokens.length === 0) return { exact: false, totalMatches: 0, hits: [] };
-
-    const scored: RecipeHit[] = [];
-    for (const entry of pool) {
-      const name = entry.name.toLowerCase();
-      const tags = entry.tags.map((t) => t.toLowerCase());
-      const desc = entry.description.toLowerCase();
-      let score = 0;
-      let allTokensHit = true;
-      for (const tok of tokens) {
-        let hit = false;
-        if (name.includes(tok)) {
-          score += 3;
-          hit = true;
-        }
-        if (tags.some((t) => t.includes(tok))) {
-          score += 3;
-          hit = true;
-        }
-        if (desc.includes(tok)) {
-          score += 2;
-          hit = true;
-        }
-        if (!hit) allTokensHit = false;
-      }
-      if (score <= 0) continue;
-      if (allTokensHit) score *= 2; // AND-boost
-      scored.push({ entry, score });
-    }
-    scored.sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
-    return { exact: false, totalMatches: scored.length, hits: scored.slice(0, topN) };
+    this.ranking ??= new RecipeRanking(this.entries);
+    const { ranked, unknown } = this.ranking.rank(query, allowed);
+    return { exact: false, totalMatches: ranked.length, hits: ranked.slice(0, topN), unknown };
   }
 }

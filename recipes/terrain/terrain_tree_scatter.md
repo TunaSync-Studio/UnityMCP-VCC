@@ -2,37 +2,21 @@
 name: terrain_tree_scatter
 old_tool: terrain_tree_scatter
 request_type: terrainTreeScatter
-description: "Report Terrain tree/detail prototype + instance counts."
+description: "Read the trees and grass of one terrain: which prototypes it has and how many trees of each are placed. Changes nothing."
 category: terrain
 tags: [unity, terrain, tree]
 params:
-  - {name: terrainName, type: string, required: false, desc: ""}
+  - {name: terrainName, type: string, required: false, desc: "Name of the active terrain object; empty = the only one in the open scenes"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string terrainName = argd != null && argd.TryGetValue("terrainName", out var tn) ? tn?.ToString() : null;
-
-    Terrain terrain = null;
-    if (!string.IsNullOrEmpty(terrainName)) { var go = GameObject.Find(terrainName); if (go != null) terrain = go.GetComponent<Terrain>(); }
-    if (terrain == null) terrain = UnityEngine.Object.FindFirstObjectByType<Terrain>();
-    if (terrain == null) { return new { success = false, error = "no Terrain found" };  }
-
-    var data = terrain.terrainData;
-    return new
-    {
-        success = true,
-        terrainName = terrain.name,
-        treePrototypeCount = data.treePrototypes.Length,
-        treeInstanceCount = data.treeInstanceCount,
-        detailPrototypeCount = data.detailPrototypes.Length
-    };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+string terrainName = (string)args["terrainName"]; var all = UnityEngine.Object.FindObjectsByType<Terrain>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+var fits = string.IsNullOrEmpty(terrainName) ? all : all.Where(t => t.name == terrainName).ToArray();
+if (fits.Length != 1) return new { success = false, error = fits.Length == 0 ? "no terrain" + (string.IsNullOrEmpty(terrainName) ? "" : " named '" + terrainName + "'") + " in the open scenes" : "several terrains fit, give the name of one", terrains = all.Select(t => t.name).ToArray() };
+var terrain = fits[0]; var data = terrain.terrainData; if (data == null) return new { success = false, error = terrain.name + " has no terrain data" };
+var placed = data.treeInstances.GroupBy(i => i.prototypeIndex).ToDictionary(g => g.Key, g => g.Count());
+return new { success = true, terrain = terrain.name, treeInstances = data.treeInstanceCount, trees = data.treePrototypes.Select((p, i) => new { prefab = p.prefab != null ? p.prefab.name : null, placed = placed.TryGetValue(i, out var n) ? n : 0 }).ToArray(), details = data.detailPrototypes.Select(p => p.prototype != null ? p.prototype.name : p.prototypeTexture != null ? p.prototypeTexture.name : null).ToArray() };
 ```

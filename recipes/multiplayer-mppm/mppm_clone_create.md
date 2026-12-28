@@ -2,25 +2,20 @@
 name: mppm_clone_create
 old_tool: mppm_clone_create
 request_type: mppmCloneCreate
-description: "Detect Unity 6.x Multiplayer Play Mode package + report status."
+description: "Test with several players on one PC: Unity's Multiplayer Play Mode (Unity 6 only) and its list of virtual players, and what VRChat worlds use for that."
 category: multiplayer-mppm
-tags: [unity, mppm]
+tags: [unity, multiplayer, mppm, clientsim, build-and-test, note]
 params: []
-kind: recipe
+kind: doc
 sync: sync
 requires: []
 qa: clean
 ---
-```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.SceneManagement
-// --- injected helper shims (from MPPMSceneHandler.cs) ---
-Type FindType(string n) { foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { Type[] ts; try { ts = a.GetTypes(); } catch { continue; } var t = ts.FirstOrDefault(x => x.Name == n || x.FullName == n); if (t != null) return t; } return null; }
-// --- end shims ---
-try
-{
-    var mppmType = FindType("Unity.Multiplayer.Playmode.VirtualProjectsEditor") ?? FindType("VirtualProjectsEditor");
-    bool installed = mppmType != null;
-    return new { success = true, mppmInstalled = installed, note = "Multiplayer Play Mode requires Unity 6.0+ and com.unity.multiplayer.playmode package." };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+```text
+Multiplayer Play Mode (package com.unity.multiplayer.playmode) needs Unity 6; it is not for Unity 2022. The editor and up to
+three virtual players run side by side. The window of the package lists them, and they are switched on there by hand, before play
+mode starts; editor_play_mode_toggle shows how to start it.
+VRChat worlds do not need it: the SDK starts several VRChat clients by itself. VRChat SDK > Show Control Panel > Builder:
+choose the number of Clients, then Build & Test. In the editor alone, ClientSim adds other players during play mode:
+VRChat SDK > ClientSim > Spawn Remote Player.
 ```

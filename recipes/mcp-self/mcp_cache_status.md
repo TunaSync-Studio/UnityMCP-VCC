@@ -2,9 +2,9 @@
 name: mcp_cache_status
 old_tool: mcp_cache_status
 request_type: mcpCacheStatus
-description: "Temp dir cache size"
+description: "Size of the project's Temp folder. Unity empties it when the editor closes."
 category: mcp-self
-tags: [unity]
+tags: [mcp, cache, temp, disk]
 params: []
 kind: recipe
 sync: sync
@@ -12,9 +12,8 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection
-// --- injected helper shims (from Phase12BHandler.cs) ---
-string ProjRoot() => Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-// --- end shims ---
-try { var tempDir = Path.Combine(ProjRoot(), "Temp"); var size = Directory.Exists(tempDir) ? Directory.GetFiles(tempDir, "*", SearchOption.TopDirectoryOnly).Sum(f => new FileInfo(f).Length) : 0L; return new { success = true, tempDirBytes = size, tempDir }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+
+var folder = Path.GetFullPath("Temp"); long bytes = 0; int files = 0;
+foreach (var f in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)) try { bytes += new FileInfo(f).Length; files++; } catch (IOException) { }
+return new { success = true, folder, files, megabytes = bytes / 1048576 };
 ```

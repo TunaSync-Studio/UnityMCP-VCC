@@ -2,38 +2,27 @@
 name: asset_dependency_graph_export
 old_tool: asset_dependency_graph_export
 request_type: assetDependencyGraphExport
-description: "Phase 13 / asset / AssetDependencyGraphExport"
+description: "Write everything an asset depends on, directly or not, with file sizes to a JSON file."
 category: phase-13-asset
-tags: [unity, phase13]
-params: []
+tags: [asset, dependency, export, json, size]
+params:
+  - {name: assetPath, type: string, required: true, desc: "Asset path, for example of a scene or prefab"}
+  - {name: outputPath, type: string, required: true, desc: "JSON file to write"}
+  - {name: overwrite, type: boolean, required: false, desc: "Replace an existing file. Default false"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, System.Text, UnityEditor.Animations, UnityEngine.UI
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string assetPath = argd?.TryGetValue("assetPath", out var ap) == true ? ap?.ToString() : null;
-    string outputPath = argd?.TryGetValue("outputPath", out var op) == true ? op?.ToString() : null;
-    if (string.IsNullOrEmpty(assetPath) || string.IsNullOrEmpty(outputPath)) { return new { success = false, error = "assetPath + outputPath required" };  }
-
-    var deps = AssetDatabase.GetDependencies(assetPath, true);
-    var graph = new Dictionary<string, object>
-    {
-        ["root"] = assetPath,
-        ["totalDependencies"] = deps.Length,
-        ["dependencies"] = deps.Select(d => new Dictionary<string, object>
-        {
-            ["path"] = d,
-            ["sizeBytes"] = File.Exists(d) ? new FileInfo(d).Length : 0L
-        }).ToList()
-    };
-    Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
-    File.WriteAllText(outputPath, JsonConvert.SerializeObject(graph, Formatting.Indented), Encoding.UTF8);
-    return new { success = true, outputPath, totalDependencies = deps.Length };
-}
-catch (Exception e) { return new { success = false, error = e.Message }; }
+string assetPath = (string)args["assetPath"], outputPath = (string)args["outputPath"];
+if (string.IsNullOrEmpty(assetPath) || AssetDatabase.LoadMainAssetAtPath(assetPath) == null) return new { success = false, error = "assetPath: no asset at '" + assetPath + "'" };
+if (string.IsNullOrEmpty(outputPath)) return new { success = false, error = "outputPath required" };
+if (File.Exists(outputPath) && !((bool?)args["overwrite"] ?? false)) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
+var files = AssetDatabase.GetDependencies(assetPath, true).Where(p => p != assetPath)
+    .Select(p => (path: p, file: FileUtil.GetPhysicalPath(p))) // files of a package may lie in Library/PackageCache
+    .Select(p => new { p.path, sizeBytes = File.Exists(p.file) ? new FileInfo(p.file).Length : 0L }).OrderByDescending(f => f.sizeBytes).ToList();
+Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath)));
+File.WriteAllText(outputPath, JsonConvert.SerializeObject(new { root = assetPath, totalDependencies = files.Count, totalBytes = files.Sum(f => f.sizeBytes), dependencies = files }, Formatting.Indented));
+return new { success = true, outputPath, totalDependencies = files.Count, totalBytes = files.Sum(f => f.sizeBytes) };
 ```

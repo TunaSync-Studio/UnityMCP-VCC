@@ -2,38 +2,32 @@
 name: asset_bulk_rename_asset
 old_tool: asset_bulk_rename_asset
 request_type: assetBulkRenameAsset
-description: "Phase 13 / asset / AssetBulkRenameAsset"
+description: "Replace a text in the names of all assets and folders below a folder."
 category: phase-13-asset
-tags: [unity, phase13]
-params: []
+tags: [asset, rename, replace, batch, files]
+params:
+  - {name: folder, type: string, required: true, desc: "e.g. Assets/Textures"}
+  - {name: find, type: string, required: true, desc: "Text to replace (case-sensitive)"}
+  - {name: replace, type: string, required: false, desc: "default: remove the text"}
 kind: recipe
 sync: sync
 requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEditor.Animations, UnityEngine.UI
-try
-{
-    var argd = args.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>();
-    string folder = argd?.TryGetValue("folder", out var f) == true ? f?.ToString() : null;
-    string findText = argd?.TryGetValue("find", out var fd) == true ? fd?.ToString() : null;
-    string replaceText = argd?.TryGetValue("replace", out var rp) == true ? rp?.ToString() : "";
-    if (string.IsNullOrEmpty(folder) || string.IsNullOrEmpty(findText)) { return new { success = false, error = "folder + find required" };  }
 
-    var guids = AssetDatabase.FindAssets("", new[] { folder });
-    int renamed = 0;
-    foreach (var g in guids)
-    {
-        var path = AssetDatabase.GUIDToAssetPath(g);
-        var fileName = Path.GetFileNameWithoutExtension(path);
-        if (!fileName.Contains(findText)) continue;
-        var newName = fileName.Replace(findText, replaceText);
-        var err = AssetDatabase.RenameAsset(path, newName);
-        if (string.IsNullOrEmpty(err)) renamed++;
-    }
-    AssetDatabase.SaveAssets();
-    return new { success = true, folder, find = findText, replace = replaceText, renamed };
+string folder = ((string)args["folder"])?.TrimEnd('/'), find = (string)args["find"], replace = (string)args["replace"] ?? "";
+if (string.IsNullOrEmpty(folder) || !AssetDatabase.IsValidFolder(folder)) return new { success = false, error = "folder required: an existing one, like Assets/Textures" };
+if (string.IsNullOrEmpty(find)) return new { success = false, error = "find required: the text to replace" };
+int renamed = 0; var failed = new List<string>();
+// deepest first, so that a renamed folder does not change the paths that are still to come
+foreach (var path in AssetDatabase.FindAssets("", new[] { folder }).Select(AssetDatabase.GUIDToAssetPath).Distinct().OrderByDescending(p => p.Length))
+{
+    var name = AssetDatabase.IsValidFolder(path) ? Path.GetFileName(path) : Path.GetFileNameWithoutExtension(path);
+    if (!name.Contains(find)) continue;
+    var problem = AssetDatabase.RenameAsset(path, name.Replace(find, replace));
+    if (string.IsNullOrEmpty(problem)) renamed++; else failed.Add(path + ": " + problem);
 }
-catch (Exception e) { return new { success = false, error = e.Message }; }
+AssetDatabase.SaveAssets();
+return new { success = failed.Count == 0, folder, find, replace, renamed, failed };
 ```

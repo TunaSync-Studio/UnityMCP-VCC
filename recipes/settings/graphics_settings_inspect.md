@@ -2,9 +2,9 @@
 name: graphics_settings_inspect
 old_tool: graphics_settings_inspect
 request_type: graphicsSettingsInspect
-description: "GraphicsSettings inspection"
+description: "Read the render pipeline, color space, and which shader variants builds leave out (lightmap, fog and instancing stripping)."
 category: settings
-tags: [unity]
+tags: [graphics, render-pipeline, color-space, stripping]
 params: []
 kind: recipe
 sync: sync
@@ -12,6 +12,7 @@ requires: []
 qa: clean
 ---
 ```csharp
-// requires-using: System.IO, System.Reflection, UnityEngine.Tilemaps, UnityEngine.U2D
-try { return new { success = true, currentRenderPipeline = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline?.GetType().Name ?? "BuiltIn", note = "lightmapStripping API moved in Unity 2022 (configure via Graphics Project Settings)" }; } catch (Exception e) { return new { success = false, error = e.Message }; }
+var s = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/GraphicsSettings.asset")[0]); string Mode(string n) => s.FindProperty(n)?.intValue == 0 ? "Automatic" : s.FindProperty(n) == null ? null : "Custom";
+var pipeline = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline; int instancing = s.FindProperty("m_InstancingStripping")?.intValue ?? 0;
+return new { success = true, renderPipeline = pipeline != null ? pipeline.GetType().Name : "Built-in", colorSpace = PlayerSettings.colorSpace.ToString(), lightmapModes = Mode("m_LightmapStripping"), fogModes = Mode("m_FogStripping"), instancingVariants = new[] { "Strip Unused", "Strip All", "Keep All" }[Mathf.Clamp(instancing, 0, 2)] };
 ```

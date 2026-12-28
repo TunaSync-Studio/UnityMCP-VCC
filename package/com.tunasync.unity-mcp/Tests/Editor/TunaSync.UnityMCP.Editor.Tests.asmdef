@@ -9,13 +9,33 @@
     ],
     "excludePlatforms": [],
     "allowUnsafeCode": false,
-    "overrideReferences": false,
-    "precompiledReferences": [],
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll",
+        "Newtonsoft.Json.dll"
+    ],
     "autoReferenced": false,
     "defineConstraints": [
-        "UNITY_INCLUDE_TESTS"
+        "UNITY_INCLUDE_TESTS",
+        "MCP_TEST_FRAMEWORK"
     ],
-    "versionDefines": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.test-framework",
+            "expression": "",
+            "define": "MCP_TEST_FRAMEWORK"
+        },
+        {
+            "name": "com.vrchat.avatars",
+            "expression": "",
+            "define": "MCP_VRCSDK3_AVATARS"
+        },
+        {
+            "name": "com.vrchat.worlds",
+            "expression": "",
+            "define": "MCP_VRCSDK3_WORLDS"
+        }
+    ],
     "noEngineReferences": false,
     "optionalUnityReferences": [
         "TestAssemblies"
