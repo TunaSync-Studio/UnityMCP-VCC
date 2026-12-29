@@ -409,6 +409,35 @@
           ],
           "url": "https://tunasync-studio.github.io/UnityMCP-VCC/vpm/com.tunasync.unity-mcp-2.7.0.zip",
           "zipSHA256": "FF33ED21285DBE4710BF34B6E9742E7B1F638493F21CDD78208DA317B376A897"
+        },
+        "2.7.1": {
+          "name": "com.tunasync.unity-mcp",
+          "displayName": "TunaSync Unity MCP",
+          "version": "2.7.1",
+          "unity": "2022.3",
+          "description": "Local-first Unity Editor bridge for Codex, Claude, Cursor and other MCP hosts. Lets an AI assistant run C# in this editor, only after you enable it for the project. Includes a Creator Console, background jobs, diagnostics, NDMF bake, avatar checks and VRChat uploads that need a person's permission.",
+          "author": {
+            "name": "TunaSync"
+          },
+          "license": "MIT",
+          "documentationUrl": "https://github.com/TunaSync-Studio/UnityMCP-VCC",
+          "changelogUrl": "https://github.com/TunaSync-Studio/UnityMCP-VCC/blob/main/CHANGELOG.md",
+          "dependencies": {
+            "com.unity.nuget.newtonsoft-json": "3.2.1"
+          },
+          "legacyFolders": {
+            "Assets\\UnityMCPPlugin": ""
+          },
+          "keywords": [
+            "mcp",
+            "claude",
+            "codex",
+            "editor-automation",
+            "tcp",
+            "vrchat"
+          ],
+          "url": "https://tunasync-studio.github.io/UnityMCP-VCC/vpm/com.tunasync.unity-mcp-2.7.1.zip",
+          "zipSHA256": "BED5A6DDB29236B63ECAAB0C30A0C5ADA4D96FA49BEBBAD862EDDC9F61C752E2"
         }
       }
     }
