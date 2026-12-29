@@ -29,6 +29,6 @@ foreach (var p in properties.Properties())
     else { skipped[n] = "the value does not fit: the property is of type " + m.shader.GetPropertyType(m.shader.FindPropertyIndex(n)); continue; }
     set.Add(n);
 }
-if (set.Count > 0) { EditorUtility.SetDirty(m); AssetDatabase.SaveAssets(); }
+if (set.Count > 0) { EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m); }
 return new { success = skipped.Count == 0, error = skipped.Count == 0 ? null : "some properties were not set", materialPath, shader = m.shader.name, set, skipped };
 ```

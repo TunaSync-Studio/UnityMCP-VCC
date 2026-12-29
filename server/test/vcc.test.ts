@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -13,8 +13,10 @@ import { setVpmRunner } from "../src/mcp/tools.js";
 import { RecipeLibrary } from "../src/recipes.js";
 import { ProjectPool } from "../src/unity/pool.js";
 import {
+  VRC_GET_INSTALL_HINT,
   VrcGetTimeoutError,
   closeProcessGracefully,
+  createProject,
   defaultRunner,
   findVrcGet,
   listProjects,
@@ -22,9 +24,13 @@ import {
   registerInVcc,
   resetVrcGetCache,
   resolveUnityExe,
+  unityEnvironment,
   vpmActionSpec,
 } from "../src/vcc.js";
 import type { VrcGetResult } from "../src/vcc.js";
+
+// Keep real file operations, with a writable namespace for simulating concurrent writes.
+vi.mock("node:fs", async (load) => ({ ...await load<typeof import("node:fs")>() }));
 
 function textOf(res: CallToolResult, i = 0): string {
   const c = res.content[i];
@@ -64,6 +70,25 @@ function makeEditor(root: string, folder: string, version: string): string {
 }
 
 describe("vcc file reads", () => {
+  it("reads UTF-8 with a BOM from Windows editors without losing projects or packages", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-vcc-bom-"));
+    try {
+      const project = makeProject(tmp, "アバター A");
+      const settings = path.join(tmp, "settings.json");
+      const manifest = path.join(project, "Packages", "vpm-manifest.json");
+      fs.writeFileSync(settings, "\uFEFF" + JSON.stringify({ userProjects: [project] }));
+      fs.writeFileSync(manifest, "\uFEFF" + fs.readFileSync(manifest, "utf8"));
+      expect(listProjects(settings).projects[0]?.name).toBe("アバター A");
+      expect(projectInfo(project).packages).toHaveLength(2);
+      const next = path.join(tmp, "B");
+      expect(registerInVcc(next, settings).registered).toBe(true);
+      expect(registerInVcc(next, settings).registered).toBe(true);
+      expect(listProjects(settings).projects).toHaveLength(2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("says why the project list could not be read instead of showing none", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-vcc-broken-"));
     try {
@@ -158,6 +183,12 @@ describe("closeProcessGracefully", () => {
 });
 
 describe("findVrcGet", () => {
+  it("includes a Windows command and the Scoop prerequisite when vrc-get is absent", () => {
+    expect(VRC_GET_INSTALL_HINT).toContain("winget install anatawa12.vrc-get");
+    expect(VRC_GET_INSTALL_HINT).toContain("xrtools bucket");
+    expect(VRC_GET_INSTALL_HINT).toContain("https://github.com/vrc-get/vrc-get#installation");
+  });
+
   it("finds vrc-get installed after a miss without a server restart", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-vrcget-"));
     const savedPath = process.env.PATH;
@@ -219,9 +250,9 @@ describe("the editor for a project", () => {
   const saved = { vcc: process.env.UNITY_MCP_VCC_SETTINGS, programs: process.env.ProgramFiles };
 
   /** VCC's settings; no Hub install is visible. */
-  function settings(content: Record<string, unknown>): void {
+  function settings(content: Record<string, unknown>, bom = ""): void {
     const file = path.join(tmp, "settings.json");
-    fs.writeFileSync(file, JSON.stringify(content));
+    fs.writeFileSync(file, bom + JSON.stringify(content));
     process.env.UNITY_MCP_VCC_SETTINGS = file;
     process.env.ProgramFiles = tmp;
   }
@@ -249,6 +280,12 @@ describe("the editor for a project", () => {
       projectVersion: "2022.3.22f1",
       editorVersion: "2022.3.22f1",
     });
+  });
+
+  it("finds the matching editor in settings that start with a BOM", () => {
+    const exe = makeEditor(tmp, "エディター", "2022.3.22f1");
+    settings({ unityEditors: [exe] }, "\uFEFF");
+    expect(resolveUnityExe(project)).toMatchObject({ exe, source: "vcc" });
   });
 
   it("is not guessed when no such version is installed or the project's version is unknown", () => {
@@ -307,6 +344,32 @@ describe("vpm_manage over MCP (injected runner)", () => {
     };
   }
 
+  it("never drops a plural packages argument to run a wider operation", async () => {
+    const h = await setup();
+    const calls: string[][] = [];
+    setVpmRunner(async (argv) => {
+      calls.push(argv);
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    const project = "C:/Fox";
+    const base = { project, clean_library: false };
+    for (const action of ["upgrade", "resolve", "remove"]) {
+      for (const packages of [["nadena.dev.ndmf"], []]) {
+        const res = await h.callTool("vpm_manage", { ...base, action, packages });
+        expect(res.isError).toBe(true);
+        expect(textOf(res)).toMatch(/INVALID_PARAMS.*packages.*create/);
+        if (action === "upgrade") expect(textOf(res)).toContain("'package'");
+      }
+    }
+    expect(calls).toEqual([]);
+    await h.callTool("vpm_manage", { ...base, action: "upgrade", package: "nadena.dev.ndmf" });
+    await h.callTool("vpm_manage", { ...base, action: "upgrade" });
+    expect(calls).toEqual([
+      ["upgrade", "--project", project, "nadena.dev.ndmf", "-y"],
+      ["upgrade", "--project", project, "-y"],
+    ]);
+  });
+
   it("runs an action through the runner and returns command + output", async () => {
     const h = await setup();
     const calls: string[][] = [];
@@ -350,6 +413,55 @@ describe("vpm_manage over MCP (injected runner)", () => {
     expect(err.server.version).toBeDefined();
   });
 
+  it("vcc_project info reads a BOM and preserves other facts when the package list is unknown", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-info-"));
+    try {
+      const h = await setup();
+      const project = makeProject(root, "P");
+      fs.mkdirSync(path.join(project, "Assets", "VRCSDK"), { recursive: true });
+      const manifest = path.join(project, "Packages", "vpm-manifest.json");
+      const info = async () => {
+        const res = await h.callTool("vcc_project", { action: "info", project_path: project });
+        expect(res.isError, textOf(res)).toBeFalsy();
+        const body = JSON.parse(textOf(res));
+        expect(body).toMatchObject({
+          name: "P", exists: true, unityVersion: "2022.3.22f1", legacyAssetsFolders: ["VRCSDK"],
+        });
+        return body;
+      };
+      fs.writeFileSync(manifest, "\uFEFF" + fs.readFileSync(manifest, "utf8"));
+      const valid = await info();
+      expect(valid.packages.map((p: { name: string }) => p.name)).toEqual(["com.vrchat.avatars", "com.vrchat.base"]);
+      expect(valid.packagesWarning).toBeUndefined();
+      for (const content of [
+        '{"locked":{"com.a":{"version":"1"},"com.b":null,"com.c":{"version":"3"}}}',
+        '[]', '{"locked":[]}', '{"locked":{"com.a":{"version":7}}}',
+        '{"locked":{" ":{"version":"1"}}}', '{"locked":{"com.a":{"version":"  "}}}',
+        '{"locked":{"com.a":{"dependencies":{"com.b":false}}}}',
+        '{"locked":{"com.a":{"dependencies":{"com.b":" "}}}}',
+      ]) {
+        fs.writeFileSync(manifest, content);
+        const body = await info();
+        expect(body, content).toMatchObject({ hasVpmManifest: true, packages: [] });
+        expect(body.packagesWarning).toMatch(/could not read.*invalid.*vpm-manifest\.json/i);
+      }
+      fs.writeFileSync(manifest, '{"locked":');
+      expect(await info()).toMatchObject({ packages: [], packagesWarning: expect.stringMatching(/invalid JSON/i) });
+      fs.writeFileSync(manifest, '{"dependencies":{}}');
+      const unlocked = await info();
+      expect(unlocked).toMatchObject({ hasVpmManifest: true, packages: [] });
+      expect(unlocked.packagesWarning).toBeUndefined();
+      fs.unlinkSync(manifest);
+      const missing = await info();
+      expect(missing).toMatchObject({ hasVpmManifest: false, packages: [] });
+      expect(missing.packagesWarning).toBeUndefined();
+      fs.mkdirSync(manifest);
+      expect(await info()).toMatchObject({ packages: [], packagesWarning: expect.stringMatching(/folder|EISDIR/i) });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("vcc_project info without project_path is INVALID_PARAMS", async () => {
     const h = await setup();
     const res = await h.callTool("vcc_project", { action: "info" });
@@ -358,13 +470,13 @@ describe("vpm_manage over MCP (injected runner)", () => {
   });
 
   // F-22: vrc-get's benign "nothing to do" exit 1 is a success-equivalent.
-  it("maps 'nothing to do' exits to ok({noop:true})", async () => {
+  it.each([
+    ["nothing to do\n", ""],
+    ["warning: old index\r\nNOTHING TO DO\r\n\r\n", "checking packages"],
+    ["nothing to do", "error: access denied"],
+  ])("uses the last nonempty stderr line for a no-op (%s)", async (stderr, stdout) => {
     const h = await setup();
-    setVpmRunner(async (): Promise<VrcGetResult> => ({
-      code: 1,
-      stdout: "",
-      stderr: "nothing to do\n",
-    }));
+    setVpmRunner(async () => ({ code: 1, stdout, stderr }));
     const res = await h.callTool("vpm_manage", {
       action: "add",
       project: "P",
@@ -374,6 +486,47 @@ describe("vpm_manage over MCP (injected runner)", () => {
     const body = JSON.parse(textOf(res)) as { noop: boolean; exitCode: number };
     expect(body.noop).toBe(true);
     expect(body.exitCode).toBe(0);
+  });
+
+  it("does not hide package failures behind a path or mixed 'nothing to do' output", async () => {
+    const h = await setup();
+    const error = "error: cannot write C:/Nothing To Do/Packages/vpm-manifest.json: access denied";
+    for (const [code, stderr, stdout] of [
+      [2, error, ""], [1, error, ""], [2, "nothing to do", ""],
+      [1, "nothing to do\naccess denied", ""], [1, "error: nothing to do", ""],
+      [1, " nothing to do", ""], [1, "nothing to do ", ""], [1, "", "nothing to do"],
+    ] as const) {
+      setVpmRunner(async () => ({ code, stderr, stdout }));
+      const res = await h.callTool("vpm_manage", { action: "resolve", project: "C:/Nothing To Do" });
+      expect(res.isError).toBe(true);
+      expect(JSON.parse(textOf(res, 1)).error.detail).toMatchObject({
+        exitCode: code, output: stdout, ...(stderr ? { stderr } : {}),
+      });
+    }
+  });
+
+  it("keeps a failed resolve in the creation steps alongside a real no-op", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-steps-"));
+    const before = process.env.UNITY_MCP_VCC_TEMPLATES;
+    try {
+      makeProject(root, "Avatar");
+      process.env.UNITY_MCP_VCC_TEMPLATES = root;
+      const h = await setup();
+      const error = "access denied: C:/Nothing To Do/Packages";
+      setVpmRunner(async (argv) => argv[0] === "resolve"
+        ? { code: 1, stdout: "", stderr: error }
+        : { code: 1, stdout: "checking", stderr: "warning: old index\nNothing to do\r\n" });
+      const res = await h.callTool("vpm_manage", {
+        action: "create", project: path.join(root, "Fox"), packages: ["com.x"], register: false,
+      });
+      expect(JSON.parse(textOf(res)).steps).toMatchObject([
+        { step: "resolve", exitCode: 1, stderr: error }, { step: "add com.x", exitCode: 0, noop: true },
+      ]);
+    } finally {
+      if (before === undefined) delete process.env.UNITY_MCP_VCC_TEMPLATES;
+      else process.env.UNITY_MCP_VCC_TEMPLATES = before;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   // F-23: a timeout kill answers VRC_GET_FAILED with retryable:true, not a
@@ -481,6 +634,66 @@ describe("vpm_manage over MCP (injected runner)", () => {
       expect(textOf(res)).toContain("allow_version_change");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["same", "below", "junction"])("create refuses the template before making any folders (%s)", (where) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-template-"));
+    try {
+      vi.stubEnv("UNITY_MCP_VCC_TEMPLATES", root);
+      const template = makeProject(root, "Avatar");
+      const parent = where === "junction" ? path.join(root, "alias") : template;
+      if (where === "junction") fs.symlinkSync(template, parent, "junction");
+      const dest = where === "same" ? parent : path.join(parent, "New", "Fox");
+      const create = (p: string) => createProject({ name: "Avatar", unityVersion: null }, p);
+      expect(() => create(dest)).toThrow(/outside.*template/i);
+      expect(fs.existsSync(path.join(template, "New"))).toBe(false);
+      expect(create(path.join(root, "Avatar Copy")).copiedFiles).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("create reports the partial folder and leaves it alone if copying stops halfway", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-partial-"));
+    try {
+      vi.stubEnv("UNITY_MCP_VCC_TEMPLATES", root);
+      makeProject(root, "Avatar");
+      const h = await setup();
+      const runner = vi.fn(async () => ({ code: 0, stdout: "", stderr: "" }));
+      setVpmRunner(runner);
+      const copy = fs.cpSync;
+      vi.spyOn(fs, "cpSync").mockImplementationOnce(copy).mockImplementationOnce(() => { throw new Error("disk full"); });
+      const project = path.join(root, "Fox");
+      const res = await h.callTool("vpm_manage", { action: "create", project });
+      expect(res.isError).toBe(true);
+      expect(textOf(res)).toContain(project);
+      expect(textOf(res)).toMatch(/partial/i);
+      expect(textOf(res)).toContain("disk full");
+      expect(fs.readdirSync(project)).toHaveLength(1);
+      expect(runner).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reserves the destination even when a competing create wins after an existence check", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-race-"));
+    try {
+      vi.stubEnv("UNITY_MCP_VCC_TEMPLATES", root);
+      makeProject(root, "Avatar");
+      const dest = makeProject(root, "Fox", "other-template");
+      // Simulate a stale negative check. Only an exclusive mkdir can reserve this directory.
+      vi.spyOn(fs, "existsSync").mockReturnValueOnce(false);
+      expect(() => createProject({ name: "Avatar", unityVersion: null }, dest)).toThrow(/already exists/);
+      expect(fs.readFileSync(path.join(dest, "ProjectSettings/ProjectVersion.txt"), "utf8")).toContain("other-template");
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -648,5 +861,30 @@ describe("vpm_manage over MCP (injected runner)", () => {
       delete process.env.UNITY_MCP_VCC_TEMPLATES;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("unityEnvironment: a Unity that the server starts gets what Unity needs", () => {
+  // What the MCP SDK hands on by default on Windows, and so do the apps built on it.
+  const short = { APPDATA: "C:\\U\\Roaming", LOCALAPPDATA: "C:\\U\\Local", PATH: "C:\\Windows", SYSTEMDRIVE: "D:", SYSTEMROOT: "D:\\Win", TEMP: "C:\\T" };
+
+  it("puts back the variables that an AI app has left out", () => {
+    expect(unityEnvironment(short, "win32")).toEqual({
+      ...short,
+      ProgramData: "D:\\ProgramData",
+      ALLUSERSPROFILE: "D:\\ProgramData",
+      windir: "D:\\Win",
+      ComSpec: "D:\\Win\\System32\\cmd.exe",
+    });
+    expect(unityEnvironment({}, "win32")).toMatchObject({ ProgramData: "C:\\ProgramData", windir: "C:\\Windows" });
+  });
+
+  it("changes nothing that is set, in whatever spelling", () => {
+    const full = { ...short, PROGRAMDATA: "E:\\Data", AllUsersProfile: "E:\\Data", WINDIR: "D:\\Win", COMSPEC: "D:\\shell.exe" };
+    expect(unityEnvironment(full, "win32")).toEqual(full);
+  });
+
+  it("leaves macOS and Linux alone", () => {
+    expect(unityEnvironment({ HOME: "/home/a" }, "linux")).toEqual({ HOME: "/home/a" });
   });
 });

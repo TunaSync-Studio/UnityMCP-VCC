@@ -116,6 +116,26 @@ describe("tools over MCP", () => {
   const evals = (): unknown[] =>
     h?.mock.received.reqs.filter((r) => r.method === "eval.run").map((r) => r.params) ?? [];
 
+  it("never edits or imports into another project for a blank selector", async () => {
+    h = await setup({}, undefined, { projectSelector: "C:/P/Closed" });
+    for (const project of ["", "  "]) {
+      const edit = await h.callTool("execute_editor_command", { project, code: "return 1;" });
+      const load = await h.callTool("asset_import", { project, path: "C:/A.unitypackage" });
+      for (const result of [edit, load]) {
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toMatch(/PROJECT_NOT_FOUND/);
+      }
+    }
+    expect(h.mock.received.reqs).toHaveLength(0);
+  });
+
+  it("a blank project counts as left out, as some AI programs send it", async () => {
+    h = await setup({});
+    const result = await h.callTool("execute_editor_command", { project: "", code: "return 1;" });
+    expect(result.isError).toBeFalsy();
+    expect(evals()).toHaveLength(1);
+  });
+
   it("execute_editor_command runs a recipe by its name", async () => {
     h = await setup({ features: ["evalArgs"] }, recipesFixture(recipesDir));
     const args = { target: "Room/Cube", colour: [1, 0, 0] };
@@ -196,6 +216,23 @@ describe("tools over MCP", () => {
     expect(textOf(res)).toMatch(/^\[INVALID_PARAMS\] nothing ran: /);
     expect(textOf(res)).toMatch(text);
     expect(evals()).toEqual([]);
+  });
+
+  it("refuses malformed asset labels before eval but keeps explicit and default lists", async () => {
+    h = await setup({ features: ["evalArgs"] }, path.resolve("../recipes"));
+    const set = (args: Record<string, unknown>) => h!.callTool("execute_editor_command", {
+      recipe: "asset_label_set", args: { assetPath: "Assets/Hat.mat", ...args },
+    });
+    for (const labels of ["summer", null, {}, ["summer", 1]]) {
+      const res = await set({ labels });
+      expect(res.isError).toBe(true);
+      expect(textOf(res)).toMatch(/labels.*array of strings/);
+    }
+    expect(evals()).toEqual([]);
+    for (const args of [{}, { labels: [] }, { labels: ["summer"] }]) {
+      await set(args);
+      expect(evals().at(-1)).toMatchObject({ args: { assetPath: "Assets/Hat.mat", ...args } });
+    }
   });
 
   it("a recipe that does not compile names the package it needs", async () => {
@@ -333,10 +370,57 @@ describe("tools over MCP", () => {
     expect(reqs[1]?.params).toEqual({ query: "Player", limit: 50 });
   });
 
+  const png = Buffer.from("89504e470d0a1a0a", "hex");
+
+  it("camera_capture refuses non-PNG files even with overwrite and an older plugin", async () => {
+    h = await setup({ projectPath: recipesDir });
+    fs.writeFileSync(path.join(recipesDir, "short.png"), png.subarray(0, 7));
+    fs.writeFileSync(path.join(recipesDir, "scene.png"), "original");
+    for (const args of [
+      { output_path: "Assets/Room.unity", overwrite: true },
+      { output_path: "Assets/photo.png/../Room.unity" },
+      { output_path: "short.png", overwrite: true },
+      { output_path: "scene.png", overwrite: true },
+    ]) {
+      const result = await h.callTool("camera_capture", args);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(/png/i);
+    }
+    expect(h.mock.received.reqs.some((r) => r.method === "camera.capture")).toBe(false);
+  });
+
+  it("camera_capture can repeat a PNG outside project assets and still accepts an automatic path", async () => {
+    h = await setup({ projectPath: recipesDir });
+    fs.mkdirSync(path.join(recipesDir, "Assets-old"));
+    fs.writeFileSync(path.join(recipesDir, "Assets-old", "photo.PNG"), png);
+    fs.writeFileSync(path.join(h.tmp, "photo.png"), png);
+    for (const output_path of ["Assets-old/photo.PNG", path.join(h.tmp, "photo.png"), "", "Assets/new.png"]) {
+      const result = await h.callTool("camera_capture", { output_path });
+      expect(result.isError, textOf(result)).toBeFalsy();
+    }
+    expect(h.mock.received.reqs.filter((r) => r.method === "camera.capture")).toHaveLength(4);
+  });
+
+  it.each(["Assets", "Packages"])("camera_capture needs overwrite only to replace a project PNG in %s", async (dir) => {
+    h = await setup({ projectPath: recipesDir });
+    fs.mkdirSync(path.join(recipesDir, dir, "Art"), { recursive: true });
+    const file = path.join(recipesDir, dir, "Art", "photo.png");
+    fs.writeFileSync(file, png);
+    for (const output_path of [file, `Temp/../${dir}/Art/photo.png`]) {
+      const result = await h.callTool("camera_capture", { output_path });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain("overwrite:true");
+    }
+    expect(h.mock.received.reqs.some((r) => r.method === "camera.capture")).toBe(false);
+    await h.callTool("camera_capture", { output_path: file, overwrite: true });
+    expect(h.mock.received.reqs.find((r) => r.method === "camera.capture")?.params)
+      .toMatchObject({ outputPath: file, overwrite: true });
+  });
+
   it("camera_capture maps output_path/focus_target and returns the PNG path as text", async () => {
     h = await setup();
     const res = await h.callTool("camera_capture", {
-      view: "game",
+      view: "scene",
       width: 800,
       height: 600,
       output_path: "C:/Temp/out.png",
@@ -344,7 +428,7 @@ describe("tools over MCP", () => {
     });
     const req = h.mock.received.reqs.find((r) => r.method === "camera.capture");
     expect(req?.params).toEqual({
-      view: "game",
+      view: "scene",
       width: 800,
       height: 600,
       outputPath: "C:/Temp/out.png",
@@ -362,6 +446,8 @@ describe("tools over MCP", () => {
     h = await setup(undefined, undefined, { images: loadConfig({ UNITY_MCP_IMAGES: " Off " }).images });
     const res = await h.callTool("camera_capture", {});
     expect(res.content.map((c) => c.type)).toEqual(["text", "text"]);
+    expect(textOf(res, 0)).toBe("C:/Temp/mock-capture.png");
+    expect(JSON.parse(textOf(res, 1))).toMatchObject({ path: textOf(res, 0) });
     expect(h.mock.received.reqs.find((r) => r.method === "camera.capture")?.params).toEqual({ view: "scene" });
     expect(loadConfig({}).images).toBe(true);
     expect(loadConfig({ UNITY_MCP_IMAGES: "1" }).images).toBe(true);
@@ -419,6 +505,27 @@ describe("tools over MCP", () => {
     });
     // No implicit job.cancel was sent.
     expect(h.mock.received.reqs.some((r) => r.method === "job.cancel")).toBe(false);
+  });
+
+  it("keeps the warning for a cancelled eval without listing stale progress", async () => {
+    const message = "Cancelled while its code was running. Code that waits goes on by itself and can still change the project. Look at the project before you run it again.";
+    const job = { jobId: "job-1", state: "cancelled", method: "eval.run", phase: "execute", message };
+    const reply = { cancelled: true, state: job.state, message };
+    h = await setup({
+      handlers: {
+        "job.cancel": () => reply,
+        "job.status": () => [
+          job,
+          { ...job, jobId: "job-2", phase: "compile", message: "compiling" },
+          { ...job, jobId: "job-3", state: "completed", message: "executing" },
+        ],
+      },
+    });
+    expect(jsonOf(await h.callTool("job_cancel", { job_id: job.jobId }))).toEqual(reply);
+    const jobs = jsonOf(await h.callTool("job_status", {})).jobs as Record<string, unknown>[];
+    expect(jobs[0]).toEqual(job);
+    expect(jobs[1]?.message).toBeUndefined();
+    expect(jobs[2]?.message).toBeUndefined();
   });
 
   it("a job that keeps Unity busy to the end of the wait is reported as running", async () => {
@@ -613,7 +720,8 @@ describe("tools over MCP", () => {
     });
     const res = await h.callTool("asset_import", { path: "C:/x.unitypackage" });
     expect(res.isError).toBe(true);
-    expect(textOf(res)).toMatch(/^\[DOMAIN_RELOAD\].*goes on by itself.*Check the result/);
+    expect(textOf(res)).toMatch(/^\[DOMAIN_RELOAD\].*If the import had started.*booth_unitypackage_import/);
+    expect(h.mock.received.reqs.filter((r) => r.method === "asset.importPackage")).toHaveLength(1);
     expect((jsonOf(res, 1).error as { retryable: boolean }).retryable).toBe(false);
   });
 
@@ -645,6 +753,24 @@ describe("tools over MCP", () => {
     const evalReq = h.mock.received.reqs.find((r) => r.method === "eval.run");
     expect((evalReq?.params as Record<string, unknown>).runAsJob).toBe(true);
     expect(h.mock.received.reqs.some((r) => r.method === "job.wait")).toBe(true);
+  });
+
+  it("checks the full JSON depth before sending eval, including on a ready connection", async () => {
+    h = await setup({ features: ["evalArgs"] });
+    const run = (levels: number) => {
+      let deep: unknown = 0;
+      for (let i = 0; i < levels; i++) deep = i % 2 ? [deep] : { deep };
+      return h!.callTool("execute_editor_command", {
+        code: "return args.Count;", args: { deep, text: "[".repeat(100) },
+      });
+    };
+    expect((await run(60)).isError).toBeFalsy(); // envelope, payload, params, args + 60 levels
+    for (const levels of [61, 70]) {
+      const res = await run(levels);
+      expect(textOf(res)).toMatch(/INVALID_PARAMS.*nothing ran.*64/i);
+      expect(jsonOf(res, 1).error).toMatchObject({ detail: { started: false } });
+    }
+    expect(evals()).toHaveLength(1);
   });
 
   it("execute_editor_command without run_as_job stays inline", async () => {
@@ -753,6 +879,20 @@ describe("tools over MCP", () => {
     expect(body.status).toBe("unresponsive");
     expect(body.modal).toEqual(dialog);
     expect(body.waitedForCompile).toBeUndefined();
+  });
+
+  it("unity_health_check uses the full error count when Unity caps diagnostics", async () => {
+    h = await setup({
+      handlers: {
+        "sys.status": () => ({ compiling: false, scriptsFailed: true, lastTickAgoMs: 12 }),
+        "sys.compile.status": () => ({
+          diagnostics: [{ severity: "error", text: "Broken.cs" }], errors: 215, warnings: 200, truncated: true,
+        }),
+      },
+    });
+    expect(jsonOf(await h.callTool("unity_health_check", {}))).toMatchObject({
+      compileErrorCount: 215, compileErrors: ["Broken.cs"], diagnosticsTruncated: true,
+    });
   });
 
   it("unity_health_check names the scripts that do not compile", async () => {

@@ -48,8 +48,12 @@ env `UNITY_MCP_AUTOCONSENT=1`. Priority: UnityMCP.disabled marker >
 consent file > env autoconsent > (batchmode: stay off) > GUI one-time
 dialog.
 
-- Kill switch: if `<projectRoot>/UnityMCP.disabled` exists, the plugin does
-  not listen and does not write a registry entry.
+- `<projectRoot>/UnityMCP.disabled` prevents startup. While listening, the editor
+  checks for it once a second on the main thread and just before a write,
+  including eval and queued package imports. On detection it stops listening,
+  disconnects clients and removes its registry entry. Code already running may
+  continue. In `Tools > TunaSync Unity MCP > Creator Console`, **Stop** stops
+  immediately. Click **Enable** to restart, even if you removed the file.
 - Registry invariant: **one project = one entry, written by the MAIN editor
   process only.** Unity side processes (AssetImportWorker, launched with
   `-adb2` / `-name AssetImportWorkerN`) must never run the bootstrap: they
@@ -180,14 +184,14 @@ plugin does not advertise a feature the call needs) and `STREAM_MODE_LOCKED`
 | `sys.info` | static info (same shape as `welcome` minus v) |
 | `sys.status` | volatile snapshot: compiling, scriptsFailed (2.7.0: the project has scripts that do not compile, so Unity goes on with the assemblies from before), playMode (`edit`, `play` or, on the way from one to the other, `changing` (2.7.0)), lastTickAgoMs, jobs summary, lease. Served from transport thread (no main-thread hop) |
 | `sys.modal` | (2.6.4) `{pid, lastTickAgoMs, modal?, modalCount}` — native-dialog probe (user32), served from the transport thread so it answers while the main thread is blocked. The server asks it for `unity_health_check` and while it waits for a job |
-| `sys.compile.status` | last compile result: `{compiling, finishedAt?, diagnostics[]}` (persisted across reload) |
+| `sys.compile.status` | Last compile result `{compiling, finishedAt?, diagnostics[], errors?, warnings?, truncated?}` persisted across reload. Counts include all messages. At most 200 are kept, errors first in priority. Older plugins omit counts and truncation. |
 | `sys.echo` | `{...}` → same back (tests) |
-| `eval.run` | `{code, args?, captureLogs?, runAsJob?, allowPlayMode?}` → `{result, resultErrors?, logs[], logsDropped?, executionMs, engine, cached, wrapped}`, see "Eval results"; refused with `PLAY_MODE_ACTIVE` in play mode unless `allowPlayMode:true` (checked again right before the snippet runs). What a snippet changes in the open scenes is one step of Unity's `Undo` (2.7.0). `args` (2.7.0, feature `evalArgs`) is an object that the code reads as the JObject `args`; a class of its own takes it as `Execute(JObject args)`. Code that does not take the values it was given is `INVALID_PARAMS` and does not run |
+| `eval.run` | `{code, args?, captureLogs?, runAsJob?, allowPlayMode?}` → `{result, resultErrors?, logs[], logsDropped?, executionMs, engine, cached, wrapped}`, see "Eval results"; refused with `PLAY_MODE_ACTIVE` in play mode unless `allowPlayMode:true` (checked again right before the snippet runs). The plugin groups recorded scene changes into one `Undo` step per call (2.7.0). Some changes, such as edits after `await`, may go unrecorded. `args` (2.7.0, feature `evalArgs`) is an object that the code reads as the JObject `args`; a class of its own takes it as `Execute(JObject args)`. Code that does not take the values it was given is `INVALID_PARAMS` and does not run |
 | `lease.acquire` / `lease.release` / `lease.status` / `lease.takeover` | write lease, default TTL 120 s; `{ttlMs?}` per acquire/takeover (clamped 5 s-1 h). After a script reload the holder keeps it for its whole TTL again (2.7.0). Identity = the connection's `hello.client.sessionId`; a foreign `clientId` is INVALID_PARAMS. A takeover cancels the previous holder's running requests; its background jobs go on |
 | `job.submit` | `{method, params}` → `{jobId}` |
 | `job.status` | `{jobId?}` → one JobRecord; omitted → ALL records as a **bare array** (`JobManager.AllRecords()`). Served from the transport thread since 2.7.0, so it also answers while the job keeps the main thread busy |
 | `job.wait` | `{jobId, timeoutMs}` — long-poll; progress frames stream on this req id |
-| `job.cancel` | `{jobId}` |
+| `job.cancel` | `{jobId}` → `{cancelled, state, message?}`. An eval is marked `cancelled` at once. If its code had started, the reply and job record warn that it can still change the project. Check the project before retrying. |
 
 Product tools (P3) add `scene.query`, `state.get`, `logs.get`,
 `logs.clear`, `camera.capture`, `editor.wake`, `asset.importPackage`,

@@ -21,6 +21,6 @@ if (args["loop"] == null) return new { success = false, error = "loop required: 
 if (!AssetDatabase.IsNativeAsset(clip)) return new { success = false, error = "this clip is inside a model file, a change would be lost at the next import: duplicate the clip first (Ctrl+D), or change it in the model's Animation tab" };
 var settings = AnimationUtility.GetAnimationClipSettings(clip); settings.loopTime = (bool)args["loop"];
 AnimationUtility.SetAnimationClipSettings(clip, settings);
-EditorUtility.SetDirty(clip); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(clip); AssetDatabase.SaveAssetIfDirty(clip);
 return new { success = true, clipPath, loop = settings.loopTime };
 ```

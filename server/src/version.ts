@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 // Single source for the server's own version (package.json mirrors it).
-export const SERVER_VERSION = "2.7.0";
+export const SERVER_VERSION = "2.7.1";
 
 // Injected by esbuild at bundle time (F-13); absent when running from src
 // (tsx dev / vitest), which is exactly the information "dev" conveys.
@@ -43,9 +43,14 @@ export function reloadNote(running: Version, onDisk: Version): string | null {
   );
 }
 
+export const PACKAGE_UPDATE_HELP =
+  "Use the original install method. Update in VCC (Manage Project) or ALCOM. " +
+  "For a Git URL, use Unity's Package Manager > Update or add the matching URL. " +
+  "For a local file: link, update the linked package folder.";
+
 /**
  * What to tell somebody whose Unity package is of another release, or null.
- * npx updates this server by itself, VCC updates the package only when asked:
+ * npx can pick up a new release before VCC updates the Unity package:
  * after a release most projects have an older package for a while.
  */
 export function pairingNote(
@@ -55,13 +60,18 @@ export function pairingNote(
 ): string | null {
   const diff = compareReleases(pluginVersion, server);
   if (diff === 0) return null;
-  return diff < 0
-    ? (reloadNote(pluginVersion, onDisk) ??
-        `This project has the Unity package ${pluginVersion}, this server is ${server}. They are ` +
-          "released together: ask the user to update TunaSync Unity MCP in VCC (Manage Project). " +
-          "Until then recipes may fail and real uploads are refused.")
-    : `This server is ${server}, the Unity package of this project ${pluginVersion}. They are ` +
-        "released together: after a restart of the AI client npx fetches the newer server.";
+  const reload = reloadNote(pluginVersion, onDisk);
+  if (reload !== null) return reload;
+  const versions = `Unity package ${pluginVersion}, server ${server}. `;
+  const check = 'Wait for Unity to reload, then repeat unity_health_check with wait:"compile_idle". ';
+  if (diff < 0) {
+    return versions + check +
+      "If the package is still older, update TunaSync Unity MCP. " + PACKAGE_UPDATE_HELP;
+  }
+  return versions + "Restart the AI client. " + check +
+    `If npx still runs an older server and Unity still shows ${pluginVersion}, check that the release is published on npm. ` +
+    `Only then change the existing npx package argument to tunasync-unity-mcp@${pluginVersion}. ` +
+    "Restart and check again. Update this pin on later upgrades. For a source build, rebuild the matching release instead.";
 }
 
 /** Process start marker: distinguishes two processes of the same build. */

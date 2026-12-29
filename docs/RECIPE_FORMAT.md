@@ -52,8 +52,8 @@ What the recipes have in common:
 - Objects are found by name or path (`Avatar/Armature/Hips`) while they are
   active. A name that does not exist, or that several objects have, is an error,
   never a reason to take another object.
-- Changes to a scene can be undone with Ctrl+Z, one step for each run. Changes to
-  files cannot.
+- Scene changes recorded by Unity can be undone with Ctrl+Z, one step per run.
+  Changes to files cannot.
 - A recipe that could change many things at once reports first, or needs the
   folder or the root object.
 

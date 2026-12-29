@@ -12,25 +12,60 @@ Unity Editor を AI から操縦する MCP ブリッジ — VRChat のアバタ�
 
 ## クイックスタート
 
-**1 — Unity 側 (VCC):** このリポジトリを追加して ([ワンクリック追加ページ](https://tunasync-studio.github.io/UnityMCP-VCC/))、**TunaSync Unity MCP** をプロジェクトに導入:
+**1 — VCC または ALCOM**
+
+先にバックアップを取り、Unity でプロジェクトを閉じます。使うアプリのリポジトリ一覧で
+**TunaSync VPM** を有効にします。なければ次の URL を登録します。
+VCC では [追加ボタン](https://tunasync-studio.github.io/UnityMCP-VCC/) も使えます。
 
 ```
 https://tunasync-studio.github.io/UnityMCP-VCC/vpm/index.json
 ```
 
-**2 — AI 側 (MCP クライアント・Node 20.19+):**
+次に**プロジェクトごとに** **TunaSync Unity MCP** を追加します。保留中の変更を適用し、
+導入済みの版を確認します。[アプリ別の手順](docs/INSTALL.ja.md)
 
-```bash
-# Claude Code
-claude mcp add unity-mcp -- npx -y tunasync-unity-mcp
+**2 — AI アプリを 1 つ設定します**
 
-# OpenAI Codex CLI
+コマンドプロンプトで `node --version` (20.19 以上) と `npx --version` を確認します。
+見つからない場合や Node.js が古い場合は [AI 側の設定](docs/INSTALL.ja.md#2-mcp-サーバー-ai-クライアント側) を見ます。
+Cursor、Claude Desktop、Codex のアプリや拡張の手順もそちらにあります。
+
+コマンドを使う場合は、コマンドプロンプトで次の **1 つだけ** を 1 回実行します。
+どのフォルダーで起動しても使えます。別の Unity プロジェクトも編集できます。
+
+Claude Code
+
+```text
+claude mcp add --scope user unity-mcp -- npx -y tunasync-unity-mcp
+```
+
+OpenAI Codex CLI
+
+```text
 codex mcp add unity-mcp -- npx -y tunasync-unity-mcp
 ```
 
-**3 —** プロジェクトを開いて初回の同意ダイアログを承認 (`Tools > TunaSync Unity MCP > Creator Console`)、AI に `unity_health_check` を頼んで接続を確認。つながらない時も、何が足りないかを教えてくれます ([つながらない時](docs/INSTALL.ja.md#つながらない時))。
+**3 —** Unity で開き、同意する場合は **有効にする** を押します。編集前に AI に
+`unity_health_check` を頼み、目的のプロジェクトのパスか確認します。
+[つながらない時](docs/INSTALL.ja.md#つながらない時)
 
-MCPセッション不要のローカル診断:
+<details><summary>Tools &gt; TunaSync Unity MCP がない時や更新を求められた時</summary>
+
+Unity の読み込みを待ち、Console にスクリプトのエラーがあれば直します。
+`PLUGIN_UPDATE_REQUIRED` は接続先のプラグインに必要な機能がないという意味です。
+選んだプロジェクトでパッケージを確認します。
+
+- **VCC または ALCOM** では、そのプロジェクトで TunaSync Unity MCP を追加または更新し、変更を適用します。
+- **Git URL** なら Unity の Package Manager で更新するか、[同じ URL](docs/INSTALL.ja.md) を再度追加します。
+- **手元の `file:`** なら参照先を確認します。新版や移動先を使う時は保存してプロジェクトを閉じます。
+  [導入スクリプト](#インストール) の `-PackagePath` に新しいパッケージのフォルダーを指定して再実行します。
+
+読み込み後、再度 `unity_health_check` で [版を確認します](docs/INSTALL.ja.md#更新のしかた)。
+
+</details>
+
+AI アプリを使わず手元で点検することもできます。
 
 ```bash
 npx -y tunasync-unity-mcp doctor
@@ -68,8 +103,10 @@ package/com.tunasync.unity-mcp  (Editor 専用 VPM/UPM パッケージ)
   進捗ストリームとリロード耐性を持ちます。
 - 複数セッションの書き込みは自動取得リースで直列化 (TTL 120 秒・takeover 可・
   切断ホルダーは奪取可能)。
-- キルスイッチ: プロジェクト直下に `UnityMCP.disabled` を置く
-  (メニュー: Tools > TunaSync Unity MCP > Toggle Disabled Marker)。
+- `Tools > TunaSync Unity MCP > Creator Console` の **停止** で接続を切れます。
+  プロジェクト直下に `UnityMCP.disabled` を置いても停止します。Unity が応答できる間は
+  1 秒ごとに、また書き込みの直前にも確認します。実行中のコードは変更を続けることがあります。
+  ファイルを自分で削除した場合も、再開には **有効にする** を押してください。
 
 ## ツール面 (19)
 
@@ -90,7 +127,7 @@ resolve と追加パッケージ導入まで Unity 起動前に済ませる — 
 オープンソースの [vrc-get](https://github.com/vrc-get/vrc-get) CLI 経由で実行。
 vrc-get が PATH に無い場合はインストール案内を返し、`vcc_project` はそのまま
 動き続けます)。「MA 入りの新しいアバタープロジェクト作って」が Unity を
-開く前に完了します。変更系は配信モードでは他の破壊系ツールと同様ロックされます。
+開く前に完了します。配信モードでは、一覧の読み取りも含めて両方のツールがロックされます。
 
 エディタライフサイクル3本: `unity_editor` (launch / quit / status —
 Unity.exe は VCC 設定か Hub から解決・`-projectPath` 起動のみ。開いているかの
@@ -113,15 +150,14 @@ transport thread 上の user32 プローブなので、main thread が固まっ�
 同意・アカウントの確認 — は `human-only` と表示され、このツールは決して押しません。
 
 旧 426 ツールの知識は、412 本の **レシピ** (`recipes/`) として入っています
-(C# のコード付きが 367 本、説明と案内だけのものが 45 本)。`find_recipe` に、
-したい事を短い言葉で渡すと (英語。「ミラー」のようなよく使う日本語でも
-見つかります)、合うレシピと、それぞれに渡せる引数が返ります。
-`execute_editor_command {recipe, args}` は、レシピを名前で実行します。引数の
-間違いや不足は、動かす前に知らせます。`find_recipe` に名前をそのまま渡すと、
-コードが返ります。先に中身を確かめたい時や、書き換えて
-`execute_editor_command {code}` で使いたい時は、こちらを使います。レシピは MCP
-リソース (`recipe://<category>/<name>`) としても読めます。レシピは、実行した
-プロジェクトを書き換えます。コード付きのレシピは、2.7.0 で全部、Unity 2022.3 と
+(C# 付きが 367 本、説明や案内だけのものが 45 本)。`find_recipe` でどちらも検索できます。
+英語や「ミラー」などの身近な日本語で探し、名前をそのまま渡すと全文を読めます。
+`execute_editor_command {recipe, args}` で名前を指定して実行できるのは C# 付きだけです。
+引数の間違いや不足は実行前に知らせます。コードを書き換えて
+`execute_editor_command {code}` でも使えます。実行するとプロジェクトが変わることが
+あるので、先に中身を確認してください。どのレシピも MCP リソース
+(`recipe://<category>/<name>`) として読めます。
+コード付きのレシピは、2.7.0 で全部、Unity 2022.3 と
 6000.0 でコンパイルし、試験用のプロジェクトで動かしました。
 
 ## インストール前に — できること・状態・AI に何を許すことになるか
@@ -133,9 +169,10 @@ transport thread 上の user32 プローブなので、main thread が固まっ�
   すべて到達可能です。変更されてもよいプロジェクトでのみ有効化し、必ず
   バージョン管理下に置き、AI が信頼できないコンテンツ (Web ページ・
   インポートしたファイル) から読んだ指示に影響され得ることを意識してください。
-- **同意+認証**: そのプロジェクトで有効化するまで何もリッスンしません
-  (初回のみのダイアログ)。ソケットはループバック専用で、クライアントは
-  あなたの OS ユーザーしか読めないトークンの提示が必要です。
+- **有効にする** と **停止** は Unity との接続を切り替えます。接続はこの PC 内だけで、
+  自分のユーザーの認証用の鍵が必要です。接続前や停止中も AI はレシピの検索、
+  VCC のプロジェクトの確認、`vrc-get` でのパッケージ変更、Unity の起動や終了ができます。
+  **強制終了すると未保存の作業が失われることがあります。**
 - **プラットフォーム**: 開発・検証は **Windows**。Windows 固定だった箇所は
   POSIX にも対応しました (eval の拡張子なし `dotnet` の検出・両側でそろえた
   レジストリの既定フォルダー (`$XDG_DATA_HOME` か `~/.local/share`)・
@@ -150,7 +187,7 @@ transport thread 上の user32 プローブなので、main thread が固まっ�
   (`vrc_upload`) は止めています。一度 Unity 6 から上げたものは、Unity 2022
   から更新できなくなるためです。
 - **`vrc_upload`** は、非公開のアバターとワールドを上げます (新規と更新)。
-  実アップロードは 2026-12-29 に VRChat SDK 3.10.7 で検証しました。
+  実アップロードは 2026-12-30 に VRChat SDK 3.10.7 で検証しました。
   - 実アップロードは二重ゲートです。`confirm:true` (呼び出し側の意思) **と**、
     人の許可が要ります。最初は、アップロードのたびに Creator Console でボタンを
     押す方法です。いつもチャットで許可しているなら、同じ画面で、PC ごとに 1 回
@@ -173,9 +210,12 @@ transport thread 上の user32 プローブなので、main thread が固まっ�
     (`dry_run` は影響を受けません)。
 
   許可のくわしい説明: `docs/INSTALL.ja.md` の「実 VRChat アップロードの許可」。
-- **配信モード**: `UNITY_MCP_STREAM_MODE=1` で破壊系・公開系ツールをロックし、
-  全出力のユーザーパスをマスクします (画面共有セッション用) —
-  `docs/STREAMING.md`。
+- **配信前に**、今あるサーバーの設定に `UNITY_MCP_STREAM_MODE=1` を追加します。
+  隠すプロジェクト名は正確に `UNITY_MCP_STREAM_MASK` に書き、`;` で区切ります。
+  制限のない接続を無効にしてアプリを再起動し、接続ごとに `vcc_project` の `list` を
+  頼みます。`STREAM_MODE_LOCKED` が出ることを確認してください。端末の `doctor` は
+  その端末の環境変数を使います。画像、Unity の画面、AI の履歴に見せたくない情報が
+  ないかも確認します。[配信の手順](docs/STREAMING.md)
 - **NDMF ベイク** はアバターの複製をベイクします。プレハブと、そのために
   作られた素材は `Assets/UnityMCP_Bakes/` に入り、元のアバターは変わりません。
   ベイクのたびにファイルが増えるので、要らなくなったものは消してください。
@@ -193,23 +233,33 @@ transport thread 上の user32 プローブなので、main thread が固まっ�
 
 ## インストール
 
-最短: MCP コマンドに `npx -y tunasync-unity-mcp`、Unity 側に VCC/UPM
-パッケージ — 詳細は `docs/INSTALL.ja.md` (日本語) / `docs/INSTALL.md` (英語)。
-ソースから (パスはすべてリポジトリルート基準):
+通常の導入は [日本語の手順](docs/INSTALL.ja.md) / [English](docs/INSTALL.md) を見てください。
+ソースから作る場合は `server` と `tools` があるフォルダーで始めます。
+Windows PowerShell では 1 行ずつ実行し、エラーが出たら先に直します。
 
-```bash
-npm --prefix server install && npm --prefix server run build
+```powershell
+npm.cmd --prefix server install
+npm.cmd --prefix server run build
 ```
 
-MCP クライアントへの登録 (stdio): `node <repo>/server/build/index.js`。
+macOS や Linux では `npm.cmd` の代わりに `npm` を使います。
+`node ./server/build/index.js doctor` で動作を確認します。AI には方式 `stdio`、
+コマンド `node`、引数に `server\build\index.js` のフルパスを 1 つ登録します。
+例は `C:\Unity Tools\server\build\index.js` です。自分の場所に置き換えてください。
+JSON に書く時は `\` を `\\` と書きます。
 
-Unity プロジェクトへのプラグイン導入 — 1 行・フォルダコピー無し:
+Windows でテスト用プロジェクトを閉じます。引用符は残し、パスをその `Assets` と
+`Packages` があるフォルダーに置き換え、先ほどと同じ場所で実行します。
 
-```bash
+```powershell
 powershell -ExecutionPolicy Bypass -File tools/install-to-project.ps1 -ProjectPath "C:\path\to\YourProject"
 ```
 
-(UPM の `file:` 参照を 1 行追加するだけです)。VRC SDK / NDMF 連携は該当パッケージが
+UPM の `file:` でこのフォルダーを参照するため、移動や削除はしないでください。
+参照を外すには、同じコマンドの末尾に `-Remove` を付けます。パッケージの
+フォルダーがなくても外せます。変更前の控えは `Packages` の `manifest.json.bak-*` です。
+
+VRC SDK / NDMF 連携は該当パッケージが
 あるとき asmdef の versionDefines で自動的に有効化されます。素の Unity
 プロジェクトでも動作します。
 
@@ -217,7 +267,8 @@ powershell -ExecutionPolicy Bypass -File tools/install-to-project.ps1 -ProjectPa
 
 - プロトコル契約: `docs/PROTOCOL.md` = `server/src/protocol.ts` =
   `package/.../Editor/Core/Protocol.cs` (3 つ全部変えるか、どれも変えないか)。
-- テスト: `cd server && npm test` (vitest・モックプラグイン・Unity 不要)。
+- テストは Windows で `npm.cmd --prefix server test`、ほかでは `npm --prefix server test`
+  を使います (Vitest・模擬プラグイン・Unity 不要)。
 - ライブゲート: `tools/smoke-p1.mjs` (トランスポート)、`tools/smoke-p2.mjs`
   (eval/ジョブ/リロード)、`tools/smoke-p3-mcp.mjs` (MCP フルチェーン)。
   手順書: `docs/SMOKE_TEST_PROTOCOL.md`。

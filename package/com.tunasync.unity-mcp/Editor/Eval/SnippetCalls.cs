@@ -28,18 +28,101 @@ namespace TunaSync.UnityMCP.Editor
     public static class SnippetCalls
     {
         private static readonly Regex CallRx = new Regex(
-            @"(?<![\w.])(?:(?:global\s*::\s*)?UnityE(?:ditor|ngine)\s*\.\s*)?(?:" +
+            @"(?<![\w.])(?=[\w@])(?<!\.\s*)(?:(?:global\s*::\s*)?UnityE(?:ditor|ngine)\s*\.\s*)?(?:" +
             @"(?:SceneManagement\s*\.\s*)?EditorSceneManager\s*\.\s*(?<method>SaveOpenScenes|SaveScenes)" +
-            @"|(?:Object|GameObject|Component)\s*\.\s*(?<method>DestroyImmediate)" +
+            @"|(?<owner>@?\w+)\s*\.\s*(?<method>DestroyImmediate)" +
+            @"|(?<!\.\s*)(?<!\bnew\s+)(?<method>DestroyImmediate)(?=\s*\()" +
             @"|EditorApplication\s*\.\s*(?<method>ExecuteMenuItem)" +
-            @"|PrefabUtility\s*\.\s*(?<method>(?<instance>SaveAsPrefabAssetAndConnect|UnpackPrefabInstance|RevertPrefabInstance))(?=\s*\()" +
+            @"|PrefabUtility\s*\.\s*(?<method>(?<instance>SaveAsPrefabAssetAndConnect|UnpackPrefabInstance|RevertPrefabInstance" +
+            @"|RevertAddedComponent|RevertAddedGameObject))(?=\s*\()" +
             @"|(?<=[,:]\s*(?:UnityEditor\s*\.\s*)?)InteractionMode\s*\.\s*(?<method>(?<action>UserAction|AutomatedAction))(?=\s*[,)])" +
-            @"|Undo\s*\.\s*(?<method>AddComponent|ClearAll|ClearUndo|CollapseUndoOperations|DestroyObjectImmediate" +
-            @"|FlushUndoRecordObjects|GetCurrentGroup|IncrementCurrentGroup|MoveGameObjectToScene|PerformRedo|PerformUndo" +
+            @"|(?<undo>Undo)\s*\.\s*(?<method>AddComponent|ClearAll|ClearUndo|CollapseUndoOperations|DestroyObjectImmediate" +
+            @"|FlushUndoRecordObjects|GetCurrentGroup|IncrementCurrentGroup|MoveGameObjectToScene|(?<takesBack>PerformRedo|PerformUndo)" +
             @"|RecordObjects?|RegisterChildrenOrderUndo|RegisterCompleteObjectUndo|RegisterCreatedObjectUndo" +
             @"|RegisterFullObjectHierarchyUndo|RevertAllDownToGroup|RevertAllInCurrentGroup|SetCurrentGroupName|SetSiblingIndex" +
             @"|SetTransformParent)" +
             @")\b", RegexOptions.CultureInvariant);
+
+        // An alias names the type, whereas a static import brings the method in by itself.
+        private static readonly HashSet<string> ObjectTypes = new HashSet<string> { "Object", "GameObject", "Component" };
+        private static readonly Regex ObjectImport = new Regex(
+            @"(?m)^[ \t]*#[ \t]*(?<branch>if|endif)\b|" +
+            @"\busing\s+(?:(?<alias>@?\w+)\s*=\s*|static\s+)(?<unity>(?:global\s*::\s*)?UnityEngine\s*\.\s*Object\s*;)?",
+            RegexOptions.CultureInvariant);
+
+        private static HashSet<string> DestructionNames(string only)
+        {
+            HashSet<string> names = new HashSet<string>(ObjectTypes);
+            HashSet<string> ambiguous = new HashSet<string>();
+            int depth = 0;
+            foreach (Match use in ObjectImport.Matches(only))
+            {
+                if (use.Groups["branch"].Success)
+                {
+                    depth += use.Groups["branch"].Value == "if" ? 1 : -1;
+                    continue;
+                }
+                string alias = use.Groups["alias"].Value.TrimStart('@');
+                // Only the compiler knows which branch is in effect. Even Object can name a preview.
+                if (depth != 0 || !use.Groups["unity"].Success)
+                {
+                    if (alias.Length > 0) ambiguous.Add(alias);
+                    continue;
+                }
+                // An empty name means a bare call.
+                if (Declared(only, alias.Length == 0 ? "DestroyImmediate" : alias)) ambiguous.Add(alias);
+                else names.Add(alias);
+            }
+            names.ExceptWith(ambiguous);
+            return names;
+        }
+
+        /// <summary>A word on the same line that can be a type, so that the name after it is a new one.</summary>
+        private const string TypeInFront =
+            @"\b(?!(?:as|is|not|and|or|using|return|else|do|new|in|case|goto|throw|await|operator)\b)[\w.<>?\[\]]+[^\S\n]+";
+
+        private static bool Declared(string only, string name)
+        {
+            string id = @"@?" + Regex.Escape(name) + @"\b";
+            // A typed parameter or variable (including foreach), a method, a type, a pattern, or a name
+            // on its own in a lambda or a list of variables. Leave the whole snippet alone for that name.
+            // "hat as Object" and "static Object Make()" only use the type: nothing has a new meaning there.
+            return Regex.IsMatch(only,
+                TypeInFront + id + @"\s*(?:=(?!=)|[;,:)({]|in\b|<[^;(){}]*>\s*\()" +
+                @"|\b(?:class|struct|interface|record|enum)\s+" + id +
+                @"|\b(?:is|case)\s+(?:not\s+)?" + TypeInFront + id +
+                @"|(?<!\w)" + id + @"\s*=>" +
+                @"|\((?:[^()]*,)?\s*" + id + @"\s*(?:,[^()]*)?\)\s*(?:=(?!=)|in\b)" +
+                @"|,\s*" + id + @"\s*=(?!=)");
+        }
+
+        // Leave a type or alias of the snippet's own to the compiler, even on the second
+        // attempt. A field called Undo in another class says nothing about this call.
+        private static readonly Regex OwnUndo = new Regex(
+            @"\busing\s+@?Undo\s*=(?!\s*(?:global\s*::\s*)?UnityEditor\s*\.\s*Undo\s*;)" +
+            @"|\b(?:class|struct|interface|record|enum)\s+@?Undo\b" +
+            @"|\bdelegate\s+[^;{}=]+\s+@?Undo\s*[(<]", RegexOptions.CultureInvariant);
+
+        private static IEnumerable<Match> Calls(string code, out string only)
+        {
+            bool[] startsInCode;
+            only = EvalWrap.CodeOnly(code, out startsInCode);
+            bool ownUndo = OwnUndo.IsMatch(only);
+            if (!ownUndo && only.Contains("Undo") && code.IndexOf("requires-using", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string[] lines = code.Split('\n');
+                for (int i = 0; i < lines.Length && !ownUndo; i++)
+                    if (startsInCode[i]) ownUndo = EvalWrap.RequiredUsings(lines[i]).Any(OwnUndo.IsMatch);
+            }
+            IEnumerable<Match> calls = CallRx.Matches(only).Cast<Match>();
+            // UnityEditor.Undo is unambiguous.
+            return ownUndo ? calls.Where(m => !m.Groups["undo"].Success || m.Index != m.Groups["undo"].Index) : calls;
+        }
+
+        internal static bool TakesBack(string code)
+        {
+            return code.Contains("Perform") && Calls(code, out _).Any(m => m.Groups["takesBack"].Success);
+        }
 
         /// <summary>
         /// GameObject.AddComponent, which has a type and no argument, or one argument. What it is called
@@ -61,18 +144,27 @@ namespace TunaSync.UnityMCP.Editor
         internal static string Redirect(string code, bool careful = false)
         {
             if (!careful) code = RedirectMoves(RedirectAdd(code));
-            bool[] unused;
-            string only = EvalWrap.CodeOnly(code, out unused);
+            string only;
+            HashSet<string> destruction = null;
             StringBuilder to = new StringBuilder(code.Length + 64);
             int done = 0, inside = 0;
-            foreach (Match call in CallRx.Matches(only))
+            foreach (Match call in Calls(code, out only))
             {
                 int count;
+                if (call.Groups["method"].Value == "DestroyImmediate")
+                {
+                    Group owner = call.Groups["owner"];
+                    bool qualified = owner.Success && call.Index < owner.Index;
+                    if (!qualified && destruction == null) destruction = DestructionNames(only);
+                    if (!(qualified ? ObjectTypes : destruction).Contains(owner.Value.TrimStart('@'))) continue;
+                }
                 if (call.Groups["action"].Success && call.Index < inside) continue; // the method itself sees to that
                 if (call.Groups["instance"].Success)
                 {
+                    // On a retry leave the mode of a revert alone too: it must not start an Undo step.
+                    if (!careful || call.Groups["instance"].Value.StartsWith("RevertAdded", StringComparison.Ordinal))
+                        inside = EndOfCall(only, only.IndexOf('(', call.Index), out count);
                     if (careful) continue;
-                    inside = EndOfCall(only, only.IndexOf('(', call.Index), out count);
                 }
                 to.Append(code, done, call.Index - done);
                 // Without global:: in front: in the {hole} of a $"string" its colon would begin a format.
@@ -242,6 +334,35 @@ namespace TunaSync.UnityMCP.Editor
             SceneChanges.OnInstance(instanceRoot, action, () =>
             {
                 PrefabUtility.RevertPrefabInstance(instanceRoot, action);
+                return true;
+            });
+        }
+
+        public static void RevertAddedComponent(Component component, InteractionMode action)
+        {
+            if (action != InteractionMode.AutomatedAction || component == null || !PrefabUtility.IsAddedComponentOverride(component))
+            {
+                PrefabUtility.RevertAddedComponent(component, action);
+                return;
+            }
+            SceneChanges.OnInstance(component.gameObject, action, () =>
+            {
+                PrefabUtility.RevertAddedComponent(component, action);
+                return true;
+            });
+        }
+
+        public static void RevertAddedGameObject(GameObject gameObject, InteractionMode action)
+        {
+            if (action != InteractionMode.AutomatedAction || gameObject == null || !PrefabUtility.IsAddedGameObjectOverride(gameObject))
+            {
+                PrefabUtility.RevertAddedGameObject(gameObject, action);
+                return;
+            }
+            // The parent belongs to the instance. The added child need not.
+            SceneChanges.OnInstance(gameObject.transform.parent.gameObject, action, () =>
+            {
+                PrefabUtility.RevertAddedGameObject(gameObject, action);
                 return true;
             });
         }

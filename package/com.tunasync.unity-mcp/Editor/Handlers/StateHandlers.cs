@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
@@ -225,7 +226,7 @@ namespace TunaSync.UnityMCP.Editor
 
         // ---- scene.query ----------------------------------------------------
 
-        private static Task<object> SceneQuery(JObject p, RequestContext ctx)
+        internal static Task<object> SceneQuery(JObject p, RequestContext ctx)
         {
             string query = (ReadString(p, "query") ?? "").Trim();
             string type = ReadString(p, "type");
@@ -277,7 +278,7 @@ namespace TunaSync.UnityMCP.Editor
 
             for (int i = 0; i < roots.Count; i++)
             {
-                Visit(roots[i], query, nameRegex, type, under, places, limit, items, ref total);
+                Visit(roots[i], query, nameRegex, type, under, places, limit, items, ref total, ctx.Token);
             }
 
             JObject result = new JObject();
@@ -289,8 +290,9 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         private static void Visit(Transform t, string query, Regex nameRegex, string type, string under,
-            bool places, int limit, JArray items, ref int total)
+            bool places, int limit, JArray items, ref int total, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             string path = HandlerUtil.GetHierarchyPath(t);
             if (Matches(t, path, query, nameRegex, type, under))
             {
@@ -308,7 +310,7 @@ namespace TunaSync.UnityMCP.Editor
             }
             for (int i = 0; i < t.childCount; i++)
             {
-                Visit(t.GetChild(i), query, nameRegex, type, under, places, limit, items, ref total);
+                Visit(t.GetChild(i), query, nameRegex, type, under, places, limit, items, ref total, token);
             }
         }
 
@@ -333,7 +335,11 @@ namespace TunaSync.UnityMCP.Editor
             {
                 bool hit;
                 try { hit = nameRegex.IsMatch(query.IndexOf('/') < 0 ? t.name : path); }
-                catch (RegexMatchTimeoutException) { hit = false; }
+                catch (RegexMatchTimeoutException)
+                {
+                    throw new McpHandlerException(ErrorCodes.InvalidParams,
+                        "Scene search took too long. Use fewer * wildcards.");
+                }
                 if (!hit) return false;
             }
             else if (query.Length > 0 &&

@@ -61,9 +61,6 @@ namespace TunaSync.UnityMCP.Editor
         /// </summary>
         internal static long ToolMilliseconds = 1000;
 
-        private static readonly Regex TakesBackRx = new Regex(
-            @"\bUndo\s*\.\s*Perform(Undo|Redo)\b", RegexOptions.CultureInvariant);
-
         // Of the lighting settings. Unity works it out by itself, some time after a scene is opened.
         private const string FromTheSky = "m_IndirectSpecularColor";
         private static readonly Regex FromTheSkyRx = new Regex(
@@ -260,8 +257,7 @@ namespace TunaSync.UnityMCP.Editor
 
         private SceneChanges(string code)
         {
-            bool[] unused;
-            _takesBack = TakesBackRx.IsMatch(EvalWrap.CodeOnly(code, out unused));
+            _takesBack = SnippetCalls.TakesBack(code);
             _values = new SceneValues(_moves);
         }
 

@@ -20,6 +20,26 @@ namespace TunaSync.UnityMCP.Editor.Tests
     {
         private const string Ours = "TunaSync.UnityMCP.Editor.SnippetCalls.";
 
+        [TestCase("PrefabUtility.RevertAddedComponent(c, InteractionMode.AutomatedAction);")]
+        [TestCase("UnityEditor.PrefabUtility.RevertAddedComponent(c, InteractionMode.UserAction);")]
+        [TestCase("PrefabUtility.RevertAddedGameObject(go, InteractionMode.AutomatedAction);")]
+        [TestCase("UnityEditor.PrefabUtility.RevertAddedGameObject(gameObject: go, action: InteractionMode.UserAction);")]
+        public void RevertSeesTheAdditionBeforeUnityRemovesIt(string code)
+        {
+            Assert.AreEqual(Ours + code.Substring(code.IndexOf("RevertAdded", StringComparison.Ordinal)),
+                SnippetCalls.Redirect(code));
+            Assert.AreEqual(code, SnippetCalls.Redirect(code, true));
+        }
+
+        [Test]
+        public void UnityStillChecksTheArgumentsOfARevert()
+        {
+            Assert.AreEqual("component", Assert.Throws<ArgumentNullException>(() =>
+                SnippetCalls.RevertAddedComponent(null, InteractionMode.AutomatedAction)).ParamName);
+            Assert.AreEqual("gameObject", Assert.Throws<ArgumentNullException>(() =>
+                SnippetCalls.RevertAddedGameObject(null, InteractionMode.AutomatedAction)).ParamName);
+        }
+
         [TestCase("EditorSceneManager.SaveOpenScenes();", Ours + "SaveOpenScenes();")]
         [TestCase("if (x) UnityEditor.SceneManagement.EditorSceneManager.SaveScenes(new[] { s }); y();", "if (x) " + Ours + "SaveScenes(new[] { s }); y();")]
         [TestCase("bool ok = EditorSceneManager\n    .SaveOpenScenes();", "bool ok = " + Ours + "SaveOpenScenes\n();")]
@@ -68,6 +88,133 @@ namespace TunaSync.UnityMCP.Editor.Tests
             Assert.AreEqual(code, SnippetCalls.Redirect(code));
         }
 
+        [TestCase("class EditorCommand { static class Undo { public static void ClearAll() {} } static object Execute() { Undo.ClearAll(); return 1; } }")]
+        [TestCase("using Undo = MyTools.History; Undo.ClearAll();")]
+        [TestCase("// requires-using: Undo = MyTools.History\nUndo.ClearAll();")]
+        [TestCase("// requires-using: System, Undo = MyTools.History, UnityEngine\r\nUndo.ClearAll();")]
+        [TestCase("struct Undo {} Undo.ClearAll();")]
+        [TestCase("enum Undo {} Undo.ClearAll();")]
+        [TestCase("interface Undo {} Undo.ClearAll();")]
+        [TestCase("record Undo(int X); Undo.ClearAll();")]
+        [TestCase("delegate void Undo(); Undo.ClearAll();")]
+        public void ANameOfTheSnippetsOwnMustNotClearUnitysHistory(string code)
+        {
+            foreach (bool careful in new[] { false, true })
+                Assert.AreEqual(EvalWrap.Apply(code).Source, EvalWrap.Apply(SnippetCalls.Redirect(code, careful)).Source);
+        }
+
+        [TestCase("using Undo = MyTools.History; global::UnityEditor.Undo.ClearAll();", "using Undo = MyTools.History; ")]
+        [TestCase("using Undo = UnityEditor.Undo; Undo.ClearAll();", "using Undo = UnityEditor.Undo; ")]
+        [TestCase("/* class Undo {} */ Undo.ClearAll();", "/* class Undo {} */ ")]
+        public void UnitysOwnUndoIsStillTracked(string code, string before)
+        {
+            Assert.AreEqual(before + Ours + "ClearAll();", SnippetCalls.Redirect(code));
+        }
+
+        [TestCase("class Options { public bool Undo; }")]
+        [TestCase("class Options { public bool Undo { get; set; } }")]
+        [TestCase("void Undo() {}")]
+        [TestCase("void Reset(History Undo) {}")]
+        [TestCase("void Reset() { var Undo = false; }")]
+        [TestCase("items.Select(Undo => Undo);")]
+        [TestCase("/*\n// requires-using: Undo = Preview\n*/")]
+        [TestCase("var s = @\"example\n// requires-using: Undo = Preview\n\";")]
+        [TestCase("// requires-using: Undo = global::UnityEditor.Undo")]
+        public void UnrelatedNamesDoNotDisableUndo(string before)
+        {
+            foreach (bool careful in new[] { false, true })
+                Assert.AreEqual(before + "\n" + Ours + "PerformUndo();",
+                    SnippetCalls.Redirect(before + "\nUndo.PerformUndo();", careful));
+            Assert.IsTrue(SnippetCalls.TakesBack(before + "\nUndo.PerformUndo();"));
+        }
+
+        [TestCase("class Undo {} Undo.PerformUndo();", false)]
+        [TestCase("using Undo = Tools.History; Undo.PerformRedo();", false)]
+        [TestCase("// requires-using: Undo = Tools.History\nUndo.PerformUndo();", false)]
+        [TestCase("Tools.Undo.PerformUndo(); // Undo.PerformRedo()", false)]
+        [TestCase("class Undo {} Undo.PerformUndo(); global::UnityEditor.Undo.PerformRedo();", true)]
+        [TestCase("using Undo = UnityEditor.Undo; Undo.PerformUndo();", true)]
+        public void OnlyUnitysUndoTakesBackAStep(string code, bool takesBack)
+        {
+            Assert.AreEqual(takesBack, SnippetCalls.TakesBack(code));
+            Assert.AreEqual(takesBack, SnippetCalls.Redirect(code).Contains(Ours + "Perform"));
+        }
+
+        [TestCase("using UObj = UnityEngine.Object; ", "UObj.")]
+        [TestCase("using U = global::UnityEngine.Object; ", "U /* receiver */ . ")]
+        [TestCase("using static UnityEngine.Object; ", "")]
+        public void DeletionThroughAnImportIsStillUndoable(string directive, string receiver)
+        {
+            const string Call = "DestroyImmediate(GameObject.Find(\"Hat\"));";
+            foreach (bool careful in new[] { false, true })
+            {
+                string source = EvalWrap.Apply(SnippetCalls.Redirect(directive + receiver + Call, careful)).Source;
+                StringAssert.Contains(directive.Trim(), source);
+                StringAssert.Contains(Ours + Call, source);
+            }
+        }
+
+        [TestCase("using UObj = Tools.Object; UObj.DestroyImmediate(go);")]
+        [TestCase("using UObj = UnityEngine.Object; var UObj = new History(); UObj.DestroyImmediate(go);")]
+        [TestCase("#if PREVIEW\nusing U = Preview;\n#else\nusing U = UnityEngine.Object;\n#endif\nU.DestroyImmediate(go);")]
+        [TestCase("#if A\n#if B\n#endif\nusing U = UnityEngine.Object;\n#endif\nU.DestroyImmediate(go);")]
+        [TestCase("#if A\nusing static UnityEngine.Object;\n#endif\nif (ok) DestroyImmediate(go);")]
+        [TestCase("#if A\nusing Object = Preview;\n#else\nusing Object = UnityEngine.Object;\n#endif\nObject.DestroyImmediate(go);")]
+        [TestCase("using Object = UnityEngine.Object; foreach (var Object in previews) Object.DestroyImmediate(go);")]
+        [TestCase("using U = UnityEngine.Object; UnityEngine.U.DestroyImmediate(go);")]
+        [TestCase("using U = UnityEngine.Object; void Show(Preview U) { U.DestroyImmediate(go); }")]
+        [TestCase("using U = UnityEngine.Object; foreach (var U in previews) U.DestroyImmediate(go);")]
+        [TestCase("using U = UnityEngine.Object; previews.ForEach(U => U.DestroyImmediate(go));")]
+        [TestCase("using U = UnityEngine.Object; previews.ForEach((U) => U.DestroyImmediate(go));")]
+        [TestCase("using U = UnityEngine.Object; Visit((i, U, x) => U.DestroyImmediate(go));")]
+        [TestCase("using U = UnityEngine.Object; class U : Preview {} U.DestroyImmediate(go);")]
+        [TestCase("using U = UnityEngine.Object; Preview first = null, U = preview; U.DestroyImmediate(go);")]
+        [TestCase("using static UnityEngine.Object; Other . DestroyImmediate(go);")]
+        [TestCase("using static UnityEngine.Object; void DestroyImmediate(GameObject go) {} DestroyImmediate(go);")]
+        [TestCase("using static UnityEngine.Object; bool DestroyImmediate<T>(T o) => false; DestroyImmediate(go);")]
+        [TestCase("using static UnityEngine.Object; Action<GameObject> f = DestroyImmediate;")]
+        [TestCase("using static UnityEngine.Object; var preview = new { DestroyImmediate = false };")]
+        [TestCase("using UObj = UnityEngine.Object; var s = \"UObj.DestroyImmediate(x)\"; // UObj.DestroyImmediate(x)")]
+        [TestCase("using Object = UnityEngine.Object; if (x is Preview Object && ok) Object.DestroyImmediate(go);")]
+        [TestCase("using Object = UnityEngine.Object; if (x is not Preview Object) return; Object.DestroyImmediate(go);")]
+        [TestCase("using Object = UnityEngine.Object; switch (x) { case Preview Object: Object.DestroyImmediate(go); break; }")]
+        [TestCase("using Object = UnityEngine.Object; Find(out var Object); Object.DestroyImmediate(go);")]
+        [TestCase("using Object = UnityEngine.Object; class Object<T> {} Object.DestroyImmediate(go);")]
+        [TestCase("using U = UnityEngine.Object; foreach (var (i, U) in previews) U.DestroyImmediate(go);")]
+        [TestCase("using U = UnityEngine.Object; Preview U; U.DestroyImmediate(go);")]
+        public void AnImportDoesNotChangeOtherMethodsOrText(string code)
+        {
+            foreach (bool careful in new[] { false, true })
+                Assert.AreEqual(code, SnippetCalls.Redirect(code, careful));
+        }
+
+        [TestCase("#if A\nusing X = Preview;\n#endif\nusing U = UnityEngine.Object;\n", "U.")]
+        [TestCase("using Object = Preview; Object.DestroyImmediate(go); ", "UnityEngine.Object.")]
+        [TestCase("using static UnityEngine.Object; var preview = new { DestroyImmediate = false }; ", "")]
+        [TestCase("using static UnityEngine.Object; new DestroyImmediate(go); ", "")]
+        [TestCase("using static UnityEngine.Object; preview . DestroyImmediate(go); ", "")]
+        [TestCase("using static UnityEngine.Object; if (preview) return; else ", "")]
+        [TestCase("using static UnityEngine.Object; if (preview) return; else\n    ", "")]
+        [TestCase("using static UnityEngine.Object;\n#if A\n#endif\n", "")]
+        [TestCase("using static UnityEngine.Object; all.ForEach(DestroyImmediate); ", "")]
+        [TestCase("using Object = UnityEngine.Object; var hat = go as Object; ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; if (go is Object) ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; if (go is not Object) return; ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; if (go is Object o && o) ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; switch (go) { case Object o: break; } ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; static Object Make() => null; ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; void Clear(params Object[] all) {} ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; Find(out Object o); ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; Func<string, Object, bool> f = null; ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object; if (typeof(Object) == t) ", "Object.")]
+        [TestCase("using Object = UnityEngine.Object;\n#if A\nObject o = null;\n#endif\n", "Object.")]
+        public void OnlyTheCallGoesThroughUndo(string before, string receiver)
+        {
+            const string call = "DestroyImmediate /* now */ (go);";
+            foreach (bool careful in new[] { false, true })
+                Assert.AreEqual(before + Ours + call, SnippetCalls.Redirect(before + receiver + call, careful));
+        }
+
         /// <summary>For code that the compiler refuses otherwise.</summary>
         [Test]
         public void WhatIsNotCertainCanStay()
@@ -99,9 +246,10 @@ namespace TunaSync.UnityMCP.Editor.Tests
 
     public sealed class SceneChangesTests
     {
-        private const string Folder = "Assets/UnityMcpSceneChangesTest";
-        private const string ScenePath = Folder + "/Scene.unity";
-        private const string PrefabPath = Folder + "/Avatar.prefab";
+        private string _folderId;
+        private string Folder => string.IsNullOrEmpty(_folderId) ? null : AssetDatabase.GUIDToAssetPath(_folderId);
+        private string ScenePath => Folder + "/Scene.unity";
+        private string PrefabPath => Folder + "/Avatar.prefab";
 
         // Any script with a value will do; a reference to its assembly is not worth it.
         private static readonly Type Script = Type.GetType("UnityEngine.EventSystems.EventSystem, UnityEngine.UI");
@@ -114,7 +262,9 @@ namespace TunaSync.UnityMCP.Editor.Tests
         public void Prepare()
         {
             if (Value == null) Assert.Ignore("needs com.unity.ugui");
-            AssetDatabase.CreateFolder("Assets", "UnityMcpSceneChangesTest");
+            // Unity picks a different name if this folder already exists.
+            _folderId = AssetDatabase.CreateFolder("Assets", "UnityMcpSceneChangesTest");
+            Assert.IsFalse(string.IsNullOrEmpty(Folder));
             Scene scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             GameObject avatar = new GameObject("Avatar");
             GameObject hair = new GameObject("Hair", typeof(Light));
@@ -128,9 +278,10 @@ namespace TunaSync.UnityMCP.Editor.Tests
         [TearDown]
         public void CleanUp()
         {
-            if (!AssetDatabase.IsValidFolder(Folder)) return;
+            if (string.IsNullOrEmpty(Folder) || !AssetDatabase.IsValidFolder(Folder)) return;
             EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             AssetDatabase.DeleteAsset(Folder);
+            _folderId = null;
         }
 
         private static void Run(Action snippet, string code = "")
@@ -563,6 +714,72 @@ namespace TunaSync.UnityMCP.Editor.Tests
             Assert.AreEqual(before, Places());
         }
 
+        [TestCase(InteractionMode.AutomatedAction)]
+        [TestCase(InteractionMode.UserAction)]
+        public void AnInvalidRevertDoesNotStartAnUndoStep(InteractionMode action)
+        {
+            Light inherited = _hair.GetComponent<Light>();
+            Assert.IsFalse(PrefabUtility.IsAddedComponentOverride(inherited));
+            Assert.IsFalse(IsDirty());
+            Run(() =>
+            {
+                int group = Undo.GetCurrentGroup();
+                var error = Assert.Throws<ArgumentException>(() => SnippetCalls.RevertAddedComponent(inherited, action));
+                Assert.AreEqual("component", error.ParamName);
+                error = Assert.Throws<ArgumentException>(() => SnippetCalls.RevertAddedGameObject(_hair.gameObject, action));
+                Assert.AreEqual("gameObject", error.ParamName);
+                Assert.AreEqual(group, Undo.GetCurrentGroup());
+            });
+            Assert.IsFalse(IsDirty());
+        }
+
+        [Test]
+        public void RevertingAnAddedComponentKeepsItsValuesForUndo()
+        {
+            GameObject avatar = _hair.root.gameObject;
+            BoxCollider added = avatar.AddComponent<BoxCollider>();
+            Vector3 size = new Vector3(2, 3, 4);
+            added.size = size;
+            Assert.IsTrue(EditorSceneManager.SaveScene(SceneManager.GetActiveScene()));
+            Assert.IsTrue(PrefabUtility.IsAddedComponentOverride(added));
+            Run(() => SnippetCalls.RevertAddedComponent(added, InteractionMode.AutomatedAction));
+            Assert.IsTrue(avatar.GetComponent<BoxCollider>() == null);
+            Assert.IsTrue(IsDirty());
+            Undo.PerformUndo();
+            BoxCollider restored = avatar.GetComponent<BoxCollider>();
+            Assert.IsTrue(PrefabUtility.IsAddedComponentOverride(restored));
+            Assert.AreEqual(size, restored.size);
+            Undo.PerformRedo();
+            Assert.IsTrue(avatar.GetComponent<BoxCollider>() == null);
+        }
+
+        [UnityTest]
+        public System.Collections.IEnumerator RevertingAnAddedChildKeepsItsHierarchyForUndo()
+        {
+            EvalService.Init();
+            GameObject hat = new GameObject("Hat");
+            hat.transform.SetParent(_hair, false);
+            new GameObject("Pin").transform.SetParent(hat.transform, false);
+            hat.transform.localPosition = Vector3.up;
+            Assert.IsTrue(EditorSceneManager.SaveScene(SceneManager.GetActiveScene()));
+            Assert.IsTrue(PrefabUtility.IsAddedGameObjectOverride(hat));
+            const string code = "PrefabUtility.RevertAddedGameObject(gameObject: GameObject.Find(\"Hat\"), " +
+                "action: InteractionMode.AutomatedAction);";
+            using (var limit = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            {
+                var run = EvalService.RunAsync(code, false, limit.Token, null);
+                while (!run.IsCompleted) yield return null;
+                run.GetAwaiter().GetResult();
+            }
+            Assert.IsTrue(_hair.Find("Hat") == null);
+            Assert.IsTrue(IsDirty());
+            Undo.PerformUndo();
+            Assert.IsTrue(_hair.Find("Hat/Pin") != null);
+            Assert.AreEqual(Vector3.up, _hair.Find("Hat").localPosition);
+            Undo.PerformRedo();
+            Assert.IsTrue(_hair.Find("Hat") == null);
+        }
+
         private static int InstanceOf(GameObject go)
         {
             Object instance = PrefabUtility.GetPrefabInstanceHandle(go);
@@ -924,7 +1141,7 @@ namespace TunaSync.UnityMCP.Editor.Tests
         {
             AnimationClip clip = new AnimationClip { frameRate = 60 };
             AssetDatabase.CreateAsset(clip, Folder + "/Clip.anim");
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(clip);
             Run(() =>
             {
                 SnippetCalls.RecordObject(clip, "Rate");
@@ -1001,6 +1218,70 @@ namespace TunaSync.UnityMCP.Editor.Tests
             Undo.PerformUndo();
             Assert.IsTrue(_hair != null);
             Assert.AreEqual(1f, _hair.position.x, 0.0001f);
+        }
+
+        [UnityTest]
+        public System.Collections.IEnumerator APrivateUndoLeavesBothStepsIntact()
+        {
+            EvalService.Init();
+            new GameObject("Hat");
+            Run(() => _hair.localPosition = Vector3.up);
+            const string code = "class EditorCommand { static class Undo { public static void PerformUndo() {} } " +
+                "public static void Execute() { Undo.PerformUndo(); " +
+                "UnityEngine.Object.DestroyImmediate(UnityEngine.GameObject.Find(\"Hat\")); } }";
+            using (var limit = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            {
+                var run = EvalService.RunAsync(code, false, limit.Token, null);
+                while (!run.IsCompleted) yield return null;
+                run.GetAwaiter().GetResult();
+            }
+            Assert.IsTrue(GameObject.Find("Hat") == null);
+            Undo.PerformUndo();
+            Assert.IsTrue(GameObject.Find("Hat") != null);
+            Assert.AreEqual(Vector3.up, _hair.localPosition);
+            Undo.PerformUndo();
+            Assert.AreEqual(Vector3.zero, _hair.localPosition);
+        }
+
+        [UnityTest]
+        public System.Collections.IEnumerator APreviewDoesNotDeleteTheObject()
+        {
+            EvalService.Init();
+            var hat = new GameObject("Hat");
+            const string code = "#if false\nusing U = UnityEngine.Object;\n#else\nusing U = Preview;\n#endif\n" +
+                "class Preview { public static void DestroyImmediate(UnityEngine.GameObject go) { go.name = \"Kept\"; } }\n" +
+                "class EditorCommand { public static void Execute() { U.DestroyImmediate(UnityEngine.GameObject.Find(\"Hat\")); } }";
+            using (var limit = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            {
+                var run = EvalService.RunAsync(code, false, limit.Token, null);
+                while (!run.IsCompleted) yield return null;
+                run.GetAwaiter().GetResult();
+            }
+            Assert.IsTrue(hat != null);
+            Assert.AreEqual("Kept", hat.name);
+        }
+
+        [UnityTest]
+        public System.Collections.IEnumerator DeletionFromSourceCanBeUndone()
+        {
+            EvalService.Init();
+            new GameObject("Hat").transform.position = Vector3.up;
+            EditorSceneManager.SaveScene(SceneManager.GetActiveScene());
+            foreach (string start in new[] { "using UObj = UnityEngine.Object; UObj.", "using static UnityEngine.Object; " })
+            {
+                using (var limit = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30)))
+                {
+                    var run = EvalService.RunAsync(start + "DestroyImmediate(GameObject.Find(\"Hat\"));", false, limit.Token, null);
+                    while (!run.IsCompleted) yield return null;
+                    run.GetAwaiter().GetResult();
+                }
+                Assert.IsTrue(GameObject.Find("Hat") == null);
+                Undo.PerformUndo();
+                Assert.AreEqual(Vector3.up, GameObject.Find("Hat").transform.position);
+                Undo.PerformRedo();
+                Assert.IsTrue(GameObject.Find("Hat") == null);
+                Undo.PerformUndo();
+            }
         }
 
         [Test]

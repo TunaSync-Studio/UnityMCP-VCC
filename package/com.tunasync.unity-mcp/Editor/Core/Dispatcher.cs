@@ -9,6 +9,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -87,7 +88,7 @@ namespace TunaSync.UnityMCP.Editor
             public Func<JObject, RequestContext, Task<object>> Handler;
         }
 
-        private sealed class InFlight
+        internal sealed class InFlight
         {
             public string Key;                     // sessionInstanceId + ":" + reqId
             public string ReqId;
@@ -99,12 +100,17 @@ namespace TunaSync.UnityMCP.Editor
             public volatile string CancelReason;   // null => deadline (TIMEOUT)
             public int Resolved;                   // 0/1 via Interlocked
             public int ProgressSeq;
+            private static long _received;
+            public readonly long Order = Interlocked.Increment(ref _received);
             private int _phase;                    // 0 waiting, 1 may have changed something, 2 closed unstarted
 
             /// <summary>Right before the first side effect. Throws once the request was answered as "nothing ran".</summary>
             public void MarkStarted()
             {
+                if (Session.IsClosed) throw new McpHandlerException(ErrorCodes.Cancelled, "Connection closed.");
                 if (Interlocked.CompareExchange(ref _phase, 1, 0) == 2) throw new OperationCanceledException();
+                if (RequiresLease && !LeaseManager.EnsureHeldForWrite(SessionId))
+                    throw new McpHandlerException(ErrorCodes.LeaseLost, "Write lease lost before the command started.");
             }
 
             /// <summary>
@@ -178,6 +184,11 @@ namespace TunaSync.UnityMCP.Editor
 
         private static void DispatchCore(Envelope env, ClientSession session)
         {
+            if (McpEditorInfo.Stopped)
+            {
+                session.Send(Frames.ResError(env.Id, ErrorObj.Make(ErrorCodes.Cancelled, McpEditorInfo.DisabledMessage)));
+                return;
+            }
             JObject payload = env.Payload ?? new JObject();
             string method = payload["method"] != null ? payload["method"].Value<string>() : null;
             if (string.IsNullOrEmpty(method))
@@ -289,9 +300,21 @@ namespace TunaSync.UnityMCP.Editor
             }
             session.IncrementInFlight();
 
+            // A reader can finish decoding after CloseCore scanned the in-flight requests.
+            // Check after registration so either this check or that scan sees the close.
+            if (session.IsClosed)
+            {
+                ResolveThenCancel(inf, ErrorObj.Make(ErrorCodes.Cancelled, "Connection closed."));
+                return;
+            }
+
             // Register before CancelAfter so an instantly-elapsed deadline still fires.
-            inf.Cts.Token.Register(() => OnTokenFired(inf));
-            inf.Cts.CancelAfter(timeoutMs);
+            try
+            {
+                inf.Cts.Token.Register(() => OnTokenFired(inf));
+                inf.Cts.CancelAfter(timeoutMs);
+            }
+            catch (ObjectDisposedException) when (Volatile.Read(ref inf.Resolved) != 0) { return; }
 
             MainThreadPump.Post(() => RunOnMain(reg, inf, prm));
         }
@@ -340,13 +363,17 @@ namespace TunaSync.UnityMCP.Editor
         /// </summary>
         public static void FailAllInFlight(string code, bool retryable, string message)
         {
-            foreach (InFlight inf in _inflight.Values)
+            // In the order in which they came: the server sends them again in the order of the answers. And all
+            // are answered before the first is cancelled, because the end of one import lets the next one begin.
+            InFlight[] open = _inflight.Values.OrderBy(i => i.Order).ToArray();
+            foreach (InFlight inf in open)
             {
                 inf.CancelReason = code;
                 ErrorObj error = ErrorObj.Make(code, message, retryable);
                 if (inf.CloseUnstarted()) error.Detail = new { started = false };
-                ResolveThenCancel(inf, error);
+                Resolve(inf, false, null, error, false);
             }
+            foreach (InFlight inf in open) CancelAnswered(inf);
         }
 
         /// <summary>Lease takeover: resolve the old holder's in-flight mutating reqs with LEASE_LOST.</summary>
@@ -433,7 +460,7 @@ namespace TunaSync.UnityMCP.Editor
             string advice = m.kind == "progress"
                 ? "\n  This is a progress dialog; it clears itself. Do NOT press Cancel - that aborts the operation. Retry after it finishes."
                 : m.kind == "human-only"
-                ? "\n  This dialog is the user's own decision (a choice, certification, terms, consent or account prompt). Ask the user to answer it in the editor UI; native_dialog will refuse it."
+                ? "\n  Ask the user to answer this dialog in Unity. Do not use native_dialog, even if an older server allows it."
                 : "\n  A human must dismiss this dialog in the editor UI; retrying alone will not clear it.";
             return "\n  modal: \"" + m.title + "\"  buttons: [" +
                 string.Join(", ", m.buttons.ToArray()) + "]  kind: " + m.kind +
@@ -484,6 +511,11 @@ namespace TunaSync.UnityMCP.Editor
         private static void ResolveThenCancel(InFlight inf, ErrorObj error)
         {
             Resolve(inf, false, null, error, false);
+            CancelAnswered(inf);
+        }
+
+        private static void CancelAnswered(InFlight inf)
+        {
             SafeCancel(inf);
             try { inf.Cts.Dispose(); } catch { }
         }
@@ -508,6 +540,11 @@ namespace TunaSync.UnityMCP.Editor
         {
             // Main thread from here; awaits resume on the main thread.
             if (Volatile.Read(ref inf.Resolved) != 0) return;
+            if (inf.Session.IsClosed)
+            {
+                ResolveThenCancel(inf, ErrorObj.Make(ErrorCodes.Cancelled, "Connection closed."));
+                return;
+            }
             try
             {
                 if (inf.Cts.IsCancellationRequested)
@@ -516,6 +553,8 @@ namespace TunaSync.UnityMCP.Editor
                     return;
                 }
 
+                // Late writers check the file where they actually start, after their wait.
+                McpEditorInfo.ThrowIfDisabled(checkMarker: reg.RequiresLease && !reg.StartsLate);
                 if (reg.RequiresLease && !LeaseManager.EnsureHeldForWrite(inf.SessionId))
                 {
                     Resolve(inf, false, null, ErrorObj.Make(ErrorCodes.LeaseHeld,

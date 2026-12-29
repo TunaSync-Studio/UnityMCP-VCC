@@ -15,5 +15,5 @@ qa: clean
 transition.AddCondition(AnimatorConditionMode.If, 0f, "ParameterName");
 Modes: If / IfNot (Bool, Trigger), Greater / Less (Float, Int), Equals / NotEqual (Int). The order is
 mode, threshold, parameter. The parameter must exist in the controller. Then EditorUtility.SetDirty(controller)
-and AssetDatabase.SaveAssets().
+and AssetDatabase.SaveAssetIfDirty(controller).
 ```

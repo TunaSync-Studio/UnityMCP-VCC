@@ -75,17 +75,18 @@ namespace TunaSync.UnityMCP.Editor
         {
             EnsureStyles();
             TcpHost host = TcpHost.Current;
-            bool disabled = File.Exists(McpMenu.MarkerPath());
+            bool disabled = McpMenu.SessionStop || McpEditorInfo.Stopped;
             bool consentGated = !disabled && host == null &&
                 ConsentStore.Read() != ConsentStore.ConsentState.Enabled;
 
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
             DrawHeader(host, disabled, consentGated);
             DrawRuntime(host, disabled);
+            if (McpMenu.SessionStop) EditorGUILayout.HelpBox(McpLoc.Tr("status.sessionStop"), MessageType.Warning);
             DrawClients(host);
             DrawJobs();
             DrawCompile();
-            DrawControls(host, disabled, consentGated);
+            DrawControls(host);
             DrawSetup();
             DrawUploads();
 
@@ -103,7 +104,8 @@ namespace TunaSync.UnityMCP.Editor
                 : host != null && host.ClientCount > 0 ? new Color(0.2f, 0.85f, 0.3f)
                 : host != null ? new Color(0.95f, 0.7f, 0.1f)
                 : new Color(0.9f, 0.25f, 0.2f);
-            string headline = disabled ? McpLoc.Tr("status.disabled")
+            string headline = McpMenu.SessionStop ? McpLoc.Tr("status.notRunning")
+                : disabled ? McpLoc.Tr("status.disabled")
                 : consentGated ? McpLoc.Tr("status.consent")
                 : host != null && host.ClientCount > 0 ? McpLoc.Tr("status.connected")
                 : host != null ? McpLoc.Tr("status.listening")
@@ -134,7 +136,7 @@ namespace TunaSync.UnityMCP.Editor
                 Row(McpLoc.Tr("label.project"), McpEditorInfo.ProjectName);
                 Row("Unity", McpEditorInfo.UnityVersion + "  ·  protocol v" + Protocol.Version);
                 Row(McpLoc.Tr("label.transport"), host == null
-                    ? (disabled ? McpLoc.Tr("status.disabled") : McpLoc.Tr("status.notRunning"))
+                    ? (disabled && !McpMenu.SessionStop ? McpLoc.Tr("status.disabled") : McpLoc.Tr("status.notRunning"))
                     : "127.0.0.1:" + host.Port + "  ·  " + EvalService.EngineName);
                 MainThreadPump.Snapshot snap = MainThreadPump.Current;
                 string editor = CompileGate.State.ToString() + "  ·  " +
@@ -153,7 +155,12 @@ namespace TunaSync.UnityMCP.Editor
             Section(McpLoc.Tr("section.clients"));
             using (new EditorGUILayout.VerticalScope("HelpBox"))
             {
-                TcpHost.ClientInfo[] clients = host != null ? host.Clients : new TcpHost.ClientInfo[0];
+                if (host == null || McpEditorInfo.Stopped)
+                {
+                    EditorGUILayout.LabelField(McpLoc.Tr("status.notRunning"), _wrapped);
+                    return;
+                }
+                TcpHost.ClientInfo[] clients = host.Clients;
                 if (clients.Length == 0)
                 {
                     EditorGUILayout.LabelField(McpLoc.Tr("clients.none"), _wrapped);
@@ -201,7 +208,11 @@ namespace TunaSync.UnityMCP.Editor
                             }
                         }
                     }
-                    if (job.Pct.HasValue)
+                    if (job.CancelledDuringEval)
+                    {
+                        EditorGUILayout.HelpBox(McpLoc.Tr("jobs.evalCancelled"), MessageType.Warning);
+                    }
+                    else if (job.Pct.HasValue)
                     {
                         Rect progress = GUILayoutUtility.GetRect(10f, 16f, GUILayout.ExpandWidth(true));
                         EditorGUI.ProgressBar(progress,
@@ -221,18 +232,15 @@ namespace TunaSync.UnityMCP.Editor
         {
             Section(McpLoc.Tr("section.compile"));
             Diagnostic[] diagnostics = CompileGate.LastDiagnostics ?? new Diagnostic[0];
-            int errors = 0;
-            for (int i = 0; i < diagnostics.Length; i++)
-            {
-                if (diagnostics[i].Severity == "error") errors++;
-            }
             using (new EditorGUILayout.VerticalScope("HelpBox"))
             {
                 Row(McpLoc.Tr("label.compileState"), CompileGate.State.ToString());
-                Row(McpLoc.Tr("label.diagnostics"), errors + " errors  ·  " +
-                    (diagnostics.Length - errors) + " warnings" +
+                Row(McpLoc.Tr("label.diagnostics"),
+                    string.Format(McpLoc.Tr("label.compileTotals"), CompileGate.Errors, CompileGate.Warnings) +
                     (string.IsNullOrEmpty(CompileGate.FinishedAtIso) ? "" :
                         "  ·  " + AgoIso(CompileGate.FinishedAtIso)));
+                if (CompileGate.Truncated)
+                    EditorGUILayout.LabelField(string.Format(McpLoc.Tr("label.compileSample"), diagnostics.Length), _wrapped);
                 using (new EditorGUI.DisabledScope(diagnostics.Length == 0))
                 {
                     if (GUILayout.Button(McpLoc.Tr("btn.copyDiagnostics")))
@@ -244,29 +252,25 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private void DrawControls(TcpHost host, bool disabled, bool consentGated)
+        private void DrawControls(TcpHost host)
         {
             Section(McpLoc.Tr("section.controls"));
-            if (consentGated && GUILayout.Button(McpLoc.Tr("btn.enableProject"), GUILayout.Height(25f)))
-            {
-                McpMenu.EnableForThisProject();
-            }
             using (new EditorGUILayout.HorizontalScope())
             {
-                if (GUILayout.Button(disabled ? McpLoc.Tr("btn.enableNow") : McpLoc.Tr("btn.disableNow"),
+                if (GUILayout.Button(host == null ? McpLoc.Tr("btn.enableNow") : McpLoc.Tr("btn.disableNow"),
                     GUILayout.Height(25f)))
                 {
-                    if (disabled)
+                    if (host == null)
                     {
                         McpMenu.SetDisabled(false);
-                        Toast(McpLoc.Tr("toast.enabled"));
+                        if (Bootstrap.IsStarted) Toast(McpLoc.Tr("toast.enabled"));
                     }
                     else if (EditorUtility.DisplayDialog("Unity MCP", McpLoc.Tr("dialog.disable"),
                         McpLoc.Tr("btn.disableNow"), McpLoc.Tr("btn.keep")))
                     {
                         int cancelled = McpMenu.SetDisabled(true);
-                        Toast(McpLoc.Tr("toast.disabled") +
-                            (cancelled > 0 ? " (jobs: " + cancelled + ")" : ""));
+                        Toast(McpMenu.SessionStop ? McpLoc.Tr("status.sessionStop") :
+                            McpLoc.Tr("toast.disabled") + (cancelled > 0 ? " (jobs: " + cancelled + ")" : ""));
                     }
                 }
                 using (new EditorGUI.DisabledScope(host == null))
@@ -297,13 +301,20 @@ namespace TunaSync.UnityMCP.Editor
             Section(McpLoc.Tr("section.setup"));
             using (new EditorGUILayout.VerticalScope("HelpBox"))
             {
-                string[] labels = { "Codex", "Claude", "Cursor", "JSON" };
-                _preset = (McpClientPreset)GUILayout.Toolbar((int)_preset, labels);
-                EditorGUILayout.SelectableLabel(McpUiModel.ConfigText(_preset),
-                    EditorStyles.textArea, GUILayout.MinHeight(_preset == McpClientPreset.Codex ? 106f : 58f));
+                string[] labels = {
+                    McpUiModel.PresetLabel(McpClientPreset.Codex),
+                    McpUiModel.PresetLabel(McpClientPreset.Claude),
+                    McpUiModel.PresetLabel(McpClientPreset.Cursor),
+                    McpUiModel.PresetLabel(McpClientPreset.GenericJson)
+                };
+                _preset = (McpClientPreset)GUILayout.SelectionGrid((int)_preset, labels, 2);
+                string config = McpUiModel.ConfigText(_preset);
+                EditorGUILayout.SelectableLabel(config, EditorStyles.textArea,
+                    GUILayout.MinHeight((config.Split('\n').Length + 1) * EditorGUIUtility.singleLineHeight));
+                EditorGUILayout.LabelField(McpUiModel.ConfigHint(_preset), EditorStyles.wordWrappedMiniLabel);
                 if (GUILayout.Button(McpLoc.Tr("btn.copySetup") + " — " + McpUiModel.PresetLabel(_preset)))
                 {
-                    EditorGUIUtility.systemCopyBuffer = McpUiModel.ConfigText(_preset);
+                    EditorGUIUtility.systemCopyBuffer = config;
                     Toast(McpLoc.Tr("toast.mcpConfigCopied"));
                 }
             }

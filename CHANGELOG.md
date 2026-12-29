@@ -4,6 +4,124 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions tag the
 repo as `v2.x.y`; server-only releases explicitly note the unchanged Unity
 package version.
 
+## [2.7.1] - 2026-12-30
+
+Unity plugin + npm server release that repairs 2.7.0. There is nothing new to
+learn. Update both together: the Unity package in VCC, the server by restarting
+your AI client.
+
+**Claude Code set up with an older guide** knows the server only in the folder where
+the command was typed. To have it in every folder, type once in Command Prompt:
+`claude mcp add --scope user unity-mcp -- npx -y tunasync-unity-mcp`
+
+### Fixed - setting up and updating
+- **Claude Code** is registered for every folder now, in all guides, on the page and in the
+  window in Unity.
+- **Codex**: the text to copy mixed a command with a settings file, so pasting it failed.
+  It is one command now. Claude Code, Claude Desktop, Cursor and Codex have a text each,
+  and none has a project name in it that has to be replaced first.
+- The guides name **Command Prompt**: PowerShell on a new Windows refuses `npx`. The window
+  in Unity says where its text goes.
+- **A Unity that the assistant opened could stop at "Unity Package Manager Error".** Some AI
+  apps hand on only a few of Windows' variables, and Unity needs one that was missing.
+- **The install script** (`tools/install-to-project.ps1`) changed the project next door when a
+  folder name had brackets, stopped at Japanese names, and lost the first backup when it was
+  run again within a second. It now checks what it has written, and it can take the package out
+  of a project after the package folder has moved.
+- `arm-vrc-upload.bat` and `disarm-vrc-upload.bat` did nothing unless `UNITY_MCP_ARM_FILE`
+  was set, or when its path had spaces or brackets.
+- `doctor` tells VCC settings that cannot be read from an empty project list, reads settings
+  that Windows saved with a BOM, says when two editors share a port or the wrong one answers,
+  and does not say "ready" while a warning is left.
+- The server answers `--help` and `--version`, and says so when Node.js is too old. When an old
+  server keeps running after an update, the note says how to get the new one, for each way of
+  installing.
+- The page works without JavaScript, and "Copied" appears only when something was copied.
+- Streaming mode also hides the project's name in the messages at the start and the whole name
+  of a home folder with spaces or an apostrophe.
+
+### Fixed - uploads
+- An upload is refused when another scene, avatar or ID has taken the place of the permitted
+  one while it was prepared. A ticket is good only for the thumbnail of its dry run.
+- An upload counts as done only when the new file is for the same platform. The ID of a new
+  world is never read from another open scene.
+- `UnityMCP.disabled` also stops an upload right before it would use its permission.
+
+### Fixed - nothing gets lost
+- **`camera_capture` replaced any file that was named as its target.** It writes PNG files only,
+  and replaces one in `Assets` or `Packages` only with `overwrite:true`. The recipes that take
+  pictures (`camera_capture`, `vrc_avatar_thumbnail`, `workflow_promo1`) replace PNG files only,
+  too, and outside the project's `Temp` folder only with `overwrite: true`.
+- Recipes that change a material, an animation, an Animator Controller, a mesh or a VRChat menu
+  save only that. They saved every other unsaved asset of the project as well. With
+  `unitypackage_export` and `scene_template_create` Unity itself does so, and they say it.
+- `modular_avatar_toggle_add` keeps the clothes and their children when it makes a switch again,
+  and checks its settings before it changes anything.
+- `vrc_avatar_quest_port` removes only its own previews. `vrc_avatar_menu_try` keeps the last
+  copy until a new one is ready.
+- `anim_missing_paths` changes a shared clip once, breaks no other Animator, and leaves keys
+  alone that would collide. `anim_write_defaults` names the controller behind an override
+  instead of changing it, because other avatars may share it.
+- `script_switch_off` puts everything back when a script cannot be moved.
+  `material_property_set` sees files that Unity has not imported yet.
+- `reflection_probe_setup` bakes probes that share a picture into files of their own.
+  `aac_layer_generate` keeps earlier controllers. `unity_test_run` leaves test folders alone
+  that are there already.
+- `unity_editor` quit with `force`: when you cancel the request while it waits, Unity is not
+  ended by force any more.
+- `vpm_manage` create never writes into a folder that exists, not even when two ask for it at
+  once, and names a copy that was not finished. Before Unity's build cache is
+  emptied, it is checked for each folder that Unity has not been opened again.
+- Changes that something else makes to VCC's settings while a project is added are kept.
+
+### Fixed - connection and jobs
+- **`UnityMCP.disabled` stops a running editor, too.** It was looked at only at the start. Unity
+  now checks once a second and before each write.
+- The write lease is renewed when a change begins, also when it had to wait for scripts to
+  compile. A connection that has closed starts nothing any more.
+- A cancelled job that waited for scripts to compile does not start after all. When code is
+  running already, the answer says that it may still change something.
+- When it is not certain which project is meant, the assistant is told so, instead of the server
+  picking one. A blank project name counts as none, so the project that was set is used.
+  A blank job ID lists the jobs and cancels none.
+- `scene_query` can be cancelled, and a pattern that takes too long ends the search with a
+  message instead of half a result.
+- All compiler errors are counted and errors are kept when there are too many messages. A log
+  that had to be shortened says so.
+- One Ctrl+Z also takes back what a snippet deletes through a `using` alias, and components
+  that it reverted on a prefab. An `async void Execute()` is refused with the reason: Unity
+  cannot wait for it.
+- After a script reload, `asset_import` says how to see what has arrived before importing again,
+  and packages that waited for their turn keep their order.
+
+### Fixed - recipes
+- `vrc_avatar_menu_try` keeps the chosen outfit when another switch goes off, does not take the
+  idle movement for the effect of a switch, and names parameters that FX lacks.
+- `vrc_world_camera_setup` puts spawn points into the scene of the world, and `tmp_text_batch_set`
+  puts a text where it was asked for, also below a parent.
+- `vrc_mirror_toggle_setup` takes a mirror whose reflecting part is a child.
+  `vrc_world_trigger_setup` and `vrc_world_dropbox_setup` say when a trigger is switched off.
+- `hierarchy_delete_batch` and `animator_transition_create` find names with a slash.
+- `bundle_size_estimate` no longer hangs on references that go round in a circle.
+- `unity_yaml_repair` knows the packages in Unity's cache, `asset_orphan_finder` warns about
+  lighting that was not looked at, and `unitypackage_export` about unsaved scenes.
+- `anim_parameter_rename` leaves fields of other scripts alone that have the same name.
+  `asset_bulk_move_asset` moves only the types that were asked for.
+- `material_render_queue_set` refuses a wrong number before it changes anything, and can be
+  undone. `vrc_raycast_setup` keeps its Animator when no parameter is given.
+- `mesh_combine` names the extra material passes that the result lacks.
+  `scene_lighting_preset_apply` names the settings file that other scenes share.
+- `vrc_i_k_setup` reports missing shoulders. `vrc_avatar_dynamics_pose_test` skips ignored
+  PhysBone branches, and the two checks of shaders for Quest skip what is EditorOnly.
+- The menu checks follow transitions out of child state machines, and ignore old submenus that
+  a control kept after its type was changed.
+- `find_recipe` finds sound recipes with Japanese words, and says which recipes are notes to read.
+
+### Notes
+- From this version on, two more checks run before every release. One starts with nothing and does
+  what the guides say, word for word, up to the first calls in a new project. The other uses names
+  with Japanese, spaces and brackets, does everything twice, and puts other files in the way.
+
 ## [2.7.0] - 2026-12-29
 
 Unity plugin + npm server release. Update both together: the Unity package in

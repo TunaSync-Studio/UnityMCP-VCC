@@ -34,6 +34,7 @@ namespace TunaSync.UnityMCP.Editor
 
             if (runAsJob)
             {
+                McpEditorInfo.ThrowIfDisabled();
                 ctx.MarkStarted();
                 string jobId = JobManager.Submit("eval.run", p, ctx.SessionId);
                 return new { jobId };
@@ -124,6 +125,8 @@ namespace TunaSync.UnityMCP.Editor
                 throw new McpHandlerException(ErrorCodes.JobNotFound, "unknown job '" + jobId + "'");
             }
             bool cancelled = JobManager.Cancel(jobId);
+            if (record.CancelledDuringEval)
+                return Task.FromResult<object>(new { cancelled, state = record.State, message = record.Message });
             return Task.FromResult<object>(new { cancelled, state = record.State });
         }
 
@@ -189,8 +192,15 @@ namespace TunaSync.UnityMCP.Editor
             EvalHandlers.ThrowIfPlayModeBlocked(allowPlayMode);
             return EvalService.RunAsync(code, captureLogs, ctx.Token,
                 (pct, message, phase) => ctx.Report(pct, message, phase),
-                () => EvalHandlers.ThrowIfPlayModeBlocked(allowPlayMode),
+                () => Begins(JobManager.GetRecord(ctx.JobId)?.OwnerSessionId, allowPlayMode),
                 EvalHandlers.ReadArgs(ctx.Params));
+        }
+
+        /// <summary>Right before the code runs.</summary>
+        internal static void Begins(string owner, bool allowPlayMode)
+        {
+            EvalHandlers.ThrowIfPlayModeBlocked(allowPlayMode);
+            LeaseManager.Renew(owner);
         }
 
         /// <summary>

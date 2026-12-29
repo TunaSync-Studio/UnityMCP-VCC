@@ -30,8 +30,7 @@ foreach (var menu in menus)
         if (fix) { type.enumValueIndex = index; repaired++; }
         report.Add(new { menu = AssetDatabase.GetAssetPath(menu) + " > " + menu.name, control = i, name = list.GetArrayElementAtIndex(i).FindPropertyRelative("name").stringValue, value = raw, meant, repaired = fix });
     }
-    if (so.ApplyModifiedProperties()) EditorUtility.SetDirty(menu);
+    if (so.ApplyModifiedProperties()) { EditorUtility.SetDirty(menu); AssetDatabase.SaveAssetIfDirty(menu); }
 }
-if (repaired > 0) AssetDatabase.SaveAssets();
 return new { success = true, menus = menus.Count, controls, bad = report.Count, repaired, dryRun, report = report.Take(100).ToArray() };
 ```

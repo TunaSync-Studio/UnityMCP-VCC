@@ -28,8 +28,7 @@ foreach (var g in AssetDatabase.FindAssets("t:Material", new[] { folder.TrimEnd(
     if (m.shader == shader || !Wanted(m)) { leftAlone++; continue; }
     if (!AssetDatabase.IsNativeAsset(m)) { inModels++; continue; } // material inside an .fbx: extract it first
     Undo.RecordObject(m, "MCP shader swap"); m.shader = shader;
-    EditorUtility.SetDirty(m); changed.Add(path);
+    EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m); changed.Add(path);
 }
-AssetDatabase.SaveAssets();
 return new { success = true, targetShader, fromShader, affected = changed.Count, materials = changed.Take(50).ToArray(), leftAlone, inModels };
 ```

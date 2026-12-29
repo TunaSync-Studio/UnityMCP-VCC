@@ -6,8 +6,8 @@ description: "Save a camera view as a PNG in the size of a VRChat thumbnail (120
 category: vrchat-vision
 tags: [vrchat, avatar, world, thumbnail, screenshot, png]
 params:
-  - {name: outputPath, type: string, required: false, desc: "PNG file. Default Temp/mcp-avatar-thumb.png in the project"}
-  - {name: overwrite, type: boolean, required: false, desc: "Replace an existing file. Default false"}
+  - {name: outputPath, type: string, required: false, desc: "PNG file. Default: a new file Temp/mcp-avatar-thumb-<number>.png in the project"}
+  - {name: overwrite, type: boolean, required: false, desc: "Set true to replace an existing PNG. Not needed in the project's Temp folder."}
   - {name: sourceCamera, type: string, required: false, desc: "Name of an active camera object. Default: the main camera"}
   - {name: width, type: number, required: false, desc: "Pixels. Default 1200"}
   - {name: height, type: number, required: false, desc: "Pixels. Default 900"}
@@ -29,7 +29,11 @@ object Capture(Camera cam, string outputPath, int width, int height)
 {
     int max = SystemInfo.maxTextureSize;
     if (width < 1 || height < 1 || width > max || height > max) return new { success = false, error = "width and height: 1 to " + max };
-    outputPath = Path.GetFullPath(outputPath);
+    outputPath = Path.GetFullPath(outputPath); bool exists = File.Exists(outputPath);
+    bool Inside(string dir) => outputPath.StartsWith(Path.GetFullPath(dir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    if (!outputPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) return new { success = false, error = "Choose a .png file." };
+    if (exists) using (var file = File.OpenRead(outputPath)) if (new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }.Any(b => file.ReadByte() != b)) return new { success = false, error = "This is not a PNG. Choose another name." };
+    if (exists && !Inside("Temp") && !(args["overwrite"] is JValue { Value: true })) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
     Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
     var target = new RenderTexture(width, height, 24) { antiAliasing = 4 };
     var image = new Texture2D(width, height, TextureFormat.RGB24, false);
@@ -59,7 +63,6 @@ string sourceCamera = (string)args["sourceCamera"];
 Camera cam = sourceCamera != null ? Named(sourceCamera)?.GetComponent<Camera>() : Camera.main ?? UnityEngine.Object.FindFirstObjectByType<Camera>();
 if (cam == null) return new { success = false, error = sourceCamera != null ? "no active camera object named '" + sourceCamera + "'" : "no active camera in the open scenes" };
 string outputPath = (string)args["outputPath"];
-if (outputPath != null && File.Exists(outputPath) && !((bool?)args["overwrite"] ?? false)) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
-outputPath = outputPath ?? "Temp/mcp-avatar-thumb.png";
+for (int n = 1; string.IsNullOrWhiteSpace(outputPath); n++) if (!File.Exists("Temp/mcp-avatar-thumb-" + n + ".png")) outputPath = "Temp/mcp-avatar-thumb-" + n + ".png";
 return Capture(cam, outputPath, (int?)args["width"] ?? 1200, (int?)args["height"] ?? 900);
 ```

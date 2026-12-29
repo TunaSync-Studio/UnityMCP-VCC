@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 
 namespace TunaSync.UnityMCP.Editor
@@ -68,9 +69,9 @@ namespace TunaSync.UnityMCP.Editor
             switch (preset)
             {
                 case McpClientPreset.Codex: return "Codex";
-                case McpClientPreset.Claude: return "Claude";
+                case McpClientPreset.Claude: return "Claude Code";
                 case McpClientPreset.Cursor: return "Cursor";
-                default: return "JSON";
+                default: return "Claude Desktop";
             }
         }
 
@@ -79,16 +80,12 @@ namespace TunaSync.UnityMCP.Editor
             switch (preset)
             {
                 case McpClientPreset.Codex:
-                    return "codex mcp add unity-mcp -- npx -y tunasync-unity-mcp\n\n" +
-                           "# Optional ~/.codex/config.toml for long Unity jobs:\n" +
-                           "[mcp_servers.unity-mcp]\n" +
-                           "command = \"npx\"\n" +
-                           "args = [\"-y\", \"tunasync-unity-mcp\"]\n" +
-                           "tool_timeout_sec = 1300\n";
+                    return "codex mcp add unity-mcp -- npx -y tunasync-unity-mcp";
                 case McpClientPreset.Claude:
-                    return "claude mcp add unity-mcp -- npx -y tunasync-unity-mcp\n";
+                    return "claude mcp add --scope user unity-mcp -- npx -y tunasync-unity-mcp";
                 case McpClientPreset.Cursor:
                     return "{\n  \"mcpServers\": {\n    \"unity-mcp\": {\n" +
+                           "      \"type\": \"stdio\",\n" +
                            "      \"command\": \"npx\",\n" +
                            "      \"args\": [\"-y\", \"tunasync-unity-mcp\"]\n" +
                            "    }\n  }\n}\n";
@@ -100,13 +97,54 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        internal static string DiagnosticsJson()
+        /// <summary>Where the text of ConfigText goes.</summary>
+        internal static string ConfigHint(McpClientPreset preset)
         {
+            switch (preset)
+            {
+                case McpClientPreset.Codex:
+                case McpClientPreset.Claude:
+                    return McpLoc.Tr("setup.command");
+                case McpClientPreset.Cursor:
+                    return string.Format(McpLoc.Tr("setup.file"), @"%USERPROFILE%\.cursor\mcp.json", "Cursor");
+                default:
+                    return string.Format(McpLoc.Tr("setup.file"),
+                        @"%APPDATA%\Claude\claude_desktop_config.json", "Claude Desktop");
+            }
+        }
+
+        // Hide just the name. A message can contain several paths, options and the reason for the error.
+        private static readonly Regex UserName = new Regex(
+            @"([a-z]:[\\/]Users[\\/]|(?<![\w.\\/\]])[\\/](?:Users|home)[\\/])(?:[^\\/:\r\n""']|'(?=\w))+",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        // Match a known folder with either separator, not the start of a longer folder name.
+        private static Regex Folder(string path)
+        {
+            string folder = (path ?? "").Replace('\\', '/').TrimEnd('/');
+            if (folder.Length == 0) return null;
+            return new Regex(Regex.Escape(folder).Replace("/", @"[\\/]") + @"(?=[\\/""':\r\n]|$)",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+
+        internal static string DiagnosticsJson()
+            => DiagnosticsJson(CompileGate.LastDiagnostics ?? new Diagnostic[0]);
+
+        internal static string DiagnosticsJson(Diagnostic[] diagnostics, string project = null, string home = null)
+        {
+            Regex projectFolder = Folder(project ?? McpEditorInfo.ProjectPath);
+            Regex homeFolder = Folder(home ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             JArray rows = new JArray();
-            Diagnostic[] diagnostics = CompileGate.LastDiagnostics ?? new Diagnostic[0];
             for (int i = 0; i < diagnostics.Length; i++)
             {
                 Diagnostic d = diagnostics[i];
+                string text = d.Text;
+                if (text != null)
+                {
+                    if (projectFolder != null) text = projectFolder.Replace(text, "[project]");
+                    if (homeFolder != null) text = homeFolder.Replace(text, "[home]");
+                    text = UserName.Replace(text, "$1****");
+                }
                 rows.Add(new JObject
                 {
                     ["file"] = ProjectRelativePath(d.File),
@@ -114,7 +152,7 @@ namespace TunaSync.UnityMCP.Editor
                     ["col"] = d.Col,
                     ["severity"] = d.Severity,
                     ["csCode"] = d.CsCode,
-                    ["text"] = d.Text,
+                    ["text"] = text,
                 });
             }
             return new JObject
@@ -123,6 +161,9 @@ namespace TunaSync.UnityMCP.Editor
                 ["unityVersion"] = McpEditorInfo.UnityVersion,
                 ["pluginVersion"] = McpEditorInfo.PluginVersion,
                 ["finishedAt"] = CompileGate.FinishedAtIso,
+                ["errors"] = CompileGate.Errors,
+                ["warnings"] = CompileGate.Warnings,
+                ["truncated"] = CompileGate.Truncated,
                 ["diagnostics"] = rows,
             }.ToString(Newtonsoft.Json.Formatting.Indented);
         }

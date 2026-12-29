@@ -22,8 +22,12 @@ const editor = vi.hoisted(() => ({
   reachable: true,
   /** The programs of this PC can be listed. */
   listed: true,
+  verified: true,
+  closes: 0,
   looks: 0,
   launches: 0,
+  projectVersion: "2022.3.22f1" as string | null,
+  editorVersion: "2022.3.22f1" as string | null,
   dialogs: (_look: number, _pid: number): NativeDialog[] | null => [],
 }));
 
@@ -34,8 +38,8 @@ vi.mock("../src/vcc.js", async (importOriginal) => {
     resolveUnityExe: () => ({
       exe: "Unity.exe",
       source: "test",
-      projectVersion: "2022.3.22f1",
-      editorVersion: "2022.3.22f1",
+      projectVersion: editor.projectVersion,
+      editorVersion: editor.editorVersion,
     }),
     editorOpenOn: () =>
       editor.registered
@@ -49,10 +53,18 @@ vi.mock("../src/vcc.js", async (importOriginal) => {
       editor.open = true;
       return { pid: 4242 };
     },
-    findUnityPidByProject: async () =>
-      !editor.listed ? null : !editor.open ? undefined : editor.alive ? 4242 : editor.next,
-    isUnityPid: async () => (editor.listed ? true : null),
-    closeProcessGracefully: async () => ({ requested: editor.reachable, detail: "" }),
+    findUnityPidByProject: async (project: string) => {
+      if (!editor.listed) return null;
+      if (!editor.open) return undefined;
+      if (!editor.alive) return editor.next;
+      const lines = real.parseProcessList(`4242 Unity -projectPath "${project}"`);
+      return real.pickUnityEditorPid(lines, project);
+    },
+    isUnityPid: async () => (editor.listed ? editor.verified : null),
+    closeProcessGracefully: async () => {
+      editor.closes++;
+      return { requested: editor.reachable, detail: "" };
+    },
     killProcess: async () => {
       if (editor.reachable) editor.alive = false;
       return { requested: editor.reachable, detail: "" };
@@ -118,8 +130,12 @@ describe("unity_editor", () => {
       next: undefined,
       reachable: true,
       listed: true,
+      verified: true,
+      closes: 0,
       looks: 0,
       launches: 0,
+      projectVersion: "2022.3.22f1",
+      editorVersion: "2022.3.22f1",
       dialogs: () => [],
     });
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-editor-"));
@@ -142,6 +158,7 @@ describe("unity_editor", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllGlobals();
     vi.useRealTimers();
     await close?.();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -161,6 +178,17 @@ describe("unity_editor", () => {
     const c = (await answer).content[0];
     return { body: JSON.parse(c?.type === "text" ? c.text : "{}") as Record<string, unknown>, s };
   };
+
+  it.each(["projectVersion", "editorVersion"] as const)("requires consent when %s is unknown", async (version) => {
+    editor[version] = null;
+    const args = { action: "launch", project: tmp, editor_path: "Unity.exe", wait_ready: false };
+    const refused = await mcp!.callTool({ name: "unity_editor", arguments: args }) as CallToolResult;
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]).toMatchObject({ text: expect.stringContaining("allow_version_change") });
+    expect(editor.launches).toBe(0);
+    expect((await run({ ...args, allow_version_change: true })).body.launched).toBe(true);
+    expect(editor.launches).toBe(1);
+  });
 
   it("launch stops waiting when a question is up, and names it", async () => {
     editor.dialogs = () => [CONSENT, IMPORT];
@@ -215,6 +243,45 @@ describe("unity_editor", () => {
     expect((await run({ action: "quit" })).body).toMatchObject({ closed: false, running: false });
   });
 
+  it.each(["darwin", "linux"])("on %s an unverified editor prevents launch but gets no close or force", async (platform) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    Object.assign(editor, { open: true, unlocked: true, verified: false });
+    expect((await run({ action: "launch" })).body).toMatchObject({ launched: false, pid: 4242 });
+    for (const registered of [false, true]) {
+      editor.registered = registered;
+      const { body } = await run({ action: "quit", force: true });
+      expect(body).toMatchObject({ closed: false, pid: 4242 });
+      expect(body.note).toMatch(/4242.*close/i);
+      expect(body.running).toBeUndefined();
+    }
+    expect(editor.closes).toBe(0);
+    expect(editor.alive).toBe(true);
+    editor.verified = true;
+    editor.dialogs = () => {
+      editor.verified = false; // the PID no longer belongs to this project
+      return [UNSAVED];
+    };
+    const { body } = await run({ action: "quit", force: true });
+    expect(body).toMatchObject({ closed: false, pid: 4242 });
+    expect(body.note).toMatch(/4242.*close/i);
+    expect(editor.closes).toBe(1);
+    expect(editor.alive).toBe(true);
+  });
+
+  it("on Windows preserves the crash report and trusts the OS scan only for graceful close", async () => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    Object.assign(editor, { open: true, registered: true, verified: false });
+    const args = { action: "quit", project: "C:/work/Fox", force: true };
+    const { body } = await run(args);
+    expect(body).toMatchObject({ closed: false, running: false });
+    expect(body.note).toMatch(/4242.*editor has crashed.*Nothing was quit/);
+    expect(editor.closes).toBe(0);
+    editor.registered = false;
+    expect((await run(args)).body.closed).toBe(false);
+    expect(editor.closes).toBe(1);
+    expect(editor.alive).toBe(true);
+  });
+
   it("two launches at the same time start one editor", async () => {
     const both = [0, 1].map(() => run({ action: "launch", wait_ready: false }));
     const bodies = (await Promise.all(both)).map((r) => r.body);
@@ -223,6 +290,17 @@ describe("unity_editor", () => {
     expect(editor.launches).toBe(1);
     Object.assign(editor, { open: false, alive: false }); // it has ended: another one may start
     expect((await run({ action: "launch", wait_ready: false })).body.launched).toBe(true);
+  });
+
+  it("never escalates a scanned PID if the editor can no longer be verified", async () => {
+    editor.open = true;
+    editor.dialogs = () => {
+      editor.listed = false;
+      return [UNSAVED];
+    };
+    const { body } = await run({ action: "quit", force: true });
+    expect(body.closed).toBe(false);
+    expect(editor.alive).toBe(true);
   });
 
   it("quit names the question that keeps the editor open", async () => {
@@ -263,6 +341,23 @@ describe("unity_editor", () => {
       expect(body).toMatchObject({ closed: false, note: expect.stringMatching(/could not be listed/) });
       expect(editor.alive).toBe(true);
     }
+  });
+
+  it("cancelling quit at the save prompt stops polling and prevents force", async () => {
+    editor.registered = true;
+    editor.dialogs = () => [UNSAVED];
+    const cancel = new AbortController();
+    const result = mcp!.callTool(
+      { name: "unity_editor", arguments: { project: tmp, action: "quit", force: true, timeout_ms: 60_000 } },
+      undefined, { signal: cancel.signal },
+    ).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(editor.looks).toBe(1);
+    cancel.abort();
+    await vi.advanceTimersByTimeAsync(65_000);
+    await result;
+    expect(editor.alive).toBe(true);
+    expect(editor.looks).toBe(1);
   });
 
   it("quit says that it is closed, and force ends the one that asks", async () => {

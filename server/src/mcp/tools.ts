@@ -1,9 +1,10 @@
-// MCP tool surface (19 tools as of v2.7.0). Tools are declared in a small table
+// MCP tool surface (19 tools as of v2.7.1). Tools are declared in a small table
 // so later phases can append entries without touching the registration
 // plumbing. Every handler is wrapped: UnityClient errors become
 // "[CODE] message" content plus a structured detail JSON block - a tool never
 // throws raw. Wire params are camelCase (snake_case is MCP-surface only).
 
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -23,7 +24,7 @@ import {
   pluginUpdateRequiredResult,
   type RequiredFeature,
 } from "../pluginFeatures.js";
-import type { Diagnostic, ErrorObj } from "../protocol.js";
+import type { CompileStatus, ErrorObj } from "../protocol.js";
 import {
   argsNotGiven,
   parseRecipe,
@@ -67,6 +68,7 @@ import {
   vpmActionSpec,
   waitForEditor,
   type NativeDialog,
+  type VrcGetResult,
   type VrcGetRunner,
 } from "../vcc.js";
 import {
@@ -93,6 +95,28 @@ const JOB_SUBMIT_TIMEOUT_MS = 15_000;
 const WEAK_SHARE = 0.45;
 /** Local slack past the wire job.wait timeout so the plugin answers first. */
 const JOB_WAIT_SLACK_MS = 5_000;
+
+// Older plugins write directly to this path, ignoring overwrite.
+function checkCapturePath(project: string, requested: string, overwrite: boolean): void {
+  const file = path.resolve(project, requested);
+  if (!requested.toLowerCase().endsWith(".png") || requested.includes("\0")) {
+    throw makeError("INVALID_PARAMS", "Choose a .png file for output_path.");
+  }
+  const existing = fs.statSync(file, { throwIfNoEntry: false });
+  if (!existing) return;
+  const signature = Buffer.from("89504e470d0a1a0a", "hex");
+  const header = Buffer.alloc(signature.length);
+  if (existing.isFile()) {
+    const fd = fs.openSync(file, "r");
+    try { fs.readSync(fd, header); } finally { fs.closeSync(fd); }
+  }
+  if (!header.equals(signature)) {
+    throw makeError("INVALID_PARAMS", "This is not a PNG. Choose another file name.");
+  }
+  if (!overwrite && /^(Assets|Packages)[\\/]/i.test(path.relative(project, file))) {
+    throw makeError("INVALID_PARAMS", "Project PNG already exists. Choose another file name or pass overwrite:true.");
+  }
+}
 
 function ok(data: unknown): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
@@ -173,6 +197,11 @@ export function setVpmRunner(runner: VrcGetRunner): void {
   vpmRunner = runner;
 }
 
+/** F-22: vrc-get may print warnings before its final, standalone diagnostic. */
+function isVpmNoop(run: VrcGetResult): boolean {
+  return run.code === 1 && /(?:^|\n)nothing to do(?:\r?\n)*$/i.test(run.stderr);
+}
+
 /** path.isAbsolute accepts "\\x" on Windows, which means the drive the AI client was started on. */
 function isFullPath(p: string): boolean {
   return process.platform === "win32"
@@ -182,9 +211,9 @@ function isFullPath(p: string): boolean {
 
 /**
  * vpm_manage action:"create" - template copy + resolve + extras + VCC
- * registration. The copy either fully succeeds or throws before touching
- * anything; the follow-up steps report their own exit codes instead of
- * failing the whole call, because at that point the project EXISTS and the
+ * registration. A failed copy names the partial folder. The follow-up
+ * steps report their own exit codes instead of failing the whole call,
+ * because at that point the project EXISTS and the
  * honest answer is "created, but step X needs a retry".
  */
 async function vpmCreate(args: {
@@ -269,7 +298,7 @@ async function vpmCreate(args: {
     try {
       const run = await vpmRunner(argv, args.timeout_ms);
       const step: Record<string, unknown> = { step: label, exitCode: run.code };
-      if (run.code !== 0 && !/nothing to do/i.test(run.stderr)) {
+      if (run.code !== 0 && !isVpmNoop(run)) {
         step.stderr = run.stderr.slice(0, 4 * 1024);
         step.hint = `retry with vpm_manage action:'${label.startsWith("add") ? "add" : "resolve"}'`;
       } else if (run.code !== 0) {
@@ -288,16 +317,17 @@ async function vpmCreate(args: {
   const body: Record<string, unknown> = { ...created, steps };
   if (args.register !== false) {
     const reg = registerInVcc(project);
-    body.vccRegistration = {
+    body.vccRegistration = reg.registered ? {
       ...reg,
       note:
         "if VCC was running, it may rewrite settings.json on exit and drop this " +
         "entry - opening the project from VCC once re-registers it",
-    };
+    } : reg;
   }
-  body.next =
-    "open the project in Unity (first import takes a while); the MCP plugin is NOT " +
-    "included by default - run install-to-project or add the VPM package if you want it";
+  body.next = steps.some((s) => s.exitCode !== 0)
+    ? "Project created. Check the failed package steps and retry them before opening Unity."
+    : "open the project in Unity (first import takes a while); the MCP plugin is NOT " +
+      "included by default - run install-to-project or add the VPM package if you want it";
   return ok(body);
 }
 
@@ -342,6 +372,9 @@ function summarizeJobList(result: unknown): unknown {
     const out: Record<string, unknown> = {};
     for (const key of JOB_SUMMARY_KEYS) {
       if (job[key] !== undefined) out[key] = job[key];
+    }
+    if (job.state === "cancelled" && job.method === "eval.run" && job.phase === "execute") {
+      out.message = job.message;
     }
     const err = job.error;
     if (typeof err === "object" && err !== null) {
@@ -496,8 +529,8 @@ async function waitForJob(
         status: "wait_timeout",
         jobId,
         message:
-          `job.wait exceeded ${timeoutMs} ms but the job is still running plugin-side. ` +
-          `Poll it with ${follow} or stop it with job_cancel. ` +
+          `job.wait exceeded ${timeoutMs} ms. The job may still be running. ` +
+          `Poll it with ${follow} or request cancellation with job_cancel. ` +
           "It was NOT cancelled implicitly.",
       });
     }
@@ -584,7 +617,7 @@ function updateRequired(client: UnityClient, features: readonly RequiredFeature[
 async function compileErrors(client: UnityClient, signal: AbortSignal): Promise<Record<string, unknown>> {
   const last = (await client
     .call("sys.compile.status", {}, { timeoutMs: LIGHT_CALL_TIMEOUT_MS, signal })
-    .catch(() => null)) as { diagnostics?: Diagnostic[] } | null;
+    .catch(() => null)) as CompileStatus | null;
   const errors = (last?.diagnostics ?? []).filter((d) => d.severity === "error").map((d) => d.text);
   return {
     detail:
@@ -596,7 +629,8 @@ async function compileErrors(client: UnityClient, signal: AbortSignal): Promise<
         : "Unity names the errors again when it compiles: " +
           "UnityEditor.Compilation.CompilationPipeline.RequestScriptCompilation() makes it do that. ") +
       "The recipe script_switch_off takes a script out that is not needed or cannot be mended",
-    ...(errors.length > 0 ? { compileErrorCount: errors.length, compileErrors: errors.slice(0, 5) } : {}),
+    ...(errors.length > 0 ? { compileErrorCount: last?.errors ?? errors.length, compileErrors: errors.slice(0, 5) } : {}),
+    ...(last?.truncated ? { diagnosticsTruncated: true } : {}),
   };
 }
 
@@ -753,6 +787,9 @@ function tool<S extends z.ZodRawShape>(
 ): ToolRegistrar {
   return (server, ctx) => {
     const cb = async (args: ArgsOf<S>, extra: ToolExtra): Promise<CallToolResult> => {
+      // Some AI programs fill in every field and send "" for what they leave out.
+      const given = args as { project?: unknown };
+      if (typeof given.project === "string" && given.project.trim() === "") delete given.project;
       const stream = ctx.cfg.stream ?? STREAM_DISABLED;
       const lockReason = streamLockReason(name, args as Record<string, unknown>, stream);
       if (lockReason !== null) return streamLockedResult(lockReason);
@@ -780,8 +817,8 @@ function tool<S extends z.ZodRawShape>(
 const toolTable: readonly ToolRegistrar[] = [
   tool(
     "execute_editor_command",
-    "Run C# in the Unity Editor (eval.run): a recipe of find_recipe by its name, " +
-      "with its parameters in args (nothing has to be pasted), or code of your own. " +
+    "Run C# in the Unity Editor (eval.run). Give your own code or name a C# recipe " +
+      "from find_recipe and pass its args. Notes cannot run. " +
       "Statements are compiled with the usual editor usings; `await` works in them, " +
       "and compile errors name the lines of your code. Returns the result, the " +
       "captured logs, execution time and engine. Return the values you need: a Unity " +
@@ -789,9 +826,9 @@ const toolTable: readonly ToolRegistrar[] = [
       "ScriptableObject or importer returned by itself also with its fields), and " +
       "resultErrors names what could not be read. GameObject.Find can return the hidden " +
       "copy of an avatar that a preview keeps (NDMF): look among the root objects of the scene. " +
-      "Each call is one step of Undo: Undo.PerformUndo() takes back what the last one did in the " +
-      "open scenes, except a new order of the same children, components that the project's own " +
-      "scripts add and what they delete without Undo, and what comes after an await. " +
+      "Undo groups recorded scene edits by call. It can miss changes to child order, components " +
+      "added by project scripts, deletions and edits after await. Use Undo.DestroyObjectImmediate " +
+      "to delete scene objects. " +
       "A changed asset is saved only after EditorUtility.SetDirty. " +
       "run_as_job=true runs it as a background job and waits for completion.",
     {
@@ -825,8 +862,8 @@ const toolTable: readonly ToolRegistrar[] = [
         .boolean()
         .optional()
         .describe(
-          "Run as a background job, for operations longer than one call (a recipe that needs " +
-            "it does so by itself). A domain reload ends the job; it is not resumed",
+          "Run long operations as a background job. Recipes that need this do it automatically. " +
+            "After a script reload, code that had not started may still run. Check job_status before retrying.",
         ),
       allow_play_mode: z
         .boolean()
@@ -911,7 +948,7 @@ const toolTable: readonly ToolRegistrar[] = [
     "Report Unity plugin health: discovery, TCP connection state and a live " +
       "sys.status snapshot. Every answer carries server{version, build, pid, " +
       "startedAt} identifying THIS server process/build. wake=true puts Unity's window " +
-      "in front; verbose=true adds sys.info and the registry listing.",
+      "in front; verbose=true adds sys.info and, off stream, the registry listing.",
     {
       wake: z.boolean().optional().describe("Put Unity's window in front of the others first"),
       wait: z
@@ -922,12 +959,25 @@ const toolTable: readonly ToolRegistrar[] = [
             "out of play mode are over and Unity answers again; status compile_errors: scripts do not compile",
         ),
       timeout_s: z.number().positive().optional().describe("Overall budget in seconds (default 30)"),
-      verbose: z.boolean().optional().describe("Also fetch sys.info and include the registry list"),
+      verbose: z.boolean().optional().describe("Also fetch sys.info and, off stream, list the registry"),
       project: projectArg,
     },
     async (args, ctx, extra) => {
+      const streaming = ctx.cfg.stream?.enabled;
+      // Both the message and the error detail can name other projects.
+      const healthError = (err: unknown): ErrorObj => {
+        const error = toUnityMcpError(err).obj;
+        if (!streaming) return error;
+        const { code, retryable } = error;
+        const message = code === "PROJECT_AMBIGUOUS"
+          ? "Try again with the full project path."
+          : code === "PROJECT_NOT_FOUND"
+            ? "Open the intended project and check that Unity MCP is enabled."
+            : "Check Unity and try again.";
+        return { code, retryable, message };
+      };
       const discovered = ctx.pool.listRegistry();
-      const registry = discovered.map((d) => ({
+      const registry = streaming ? undefined : discovered.map((d) => ({
         projectPath: d.entry.projectPath,
         projectName: d.entry.projectName,
         port: d.entry.port,
@@ -939,6 +989,11 @@ const toolTable: readonly ToolRegistrar[] = [
       }));
       const connectable = discovered.filter(isOpen).map((d) => d.entry.pid);
       if (connectable.length === 0) {
+        if (streaming) return ok({
+          status: "no_unity",
+          server: serverIdentity(),
+          detail: "No Unity Editor is connected. Open the project and check that Unity MCP is enabled.",
+        });
         const open = await unreachableEditors();
         // Left behind by an editor that did not close normally.
         const ended = discovered.filter((d) => d.reason === "pid_dead").map((d) => d.entry.projectName);
@@ -967,9 +1022,9 @@ const toolTable: readonly ToolRegistrar[] = [
       try {
         resolved = ctx.pool.resolve(args.project);
       } catch (err) {
-        const error = toUnityMcpError(err).obj;
+        const error = healthError(err);
         const ambiguous = error.code === "PROJECT_AMBIGUOUS";
-        const open = ambiguous ? [] : await unreachableEditors(connectable);
+        const open = ambiguous || streaming ? [] : await unreachableEditors(connectable);
         return ok({
           status: ambiguous ? "ambiguous" : "not_found",
           server: serverIdentity(),
@@ -992,14 +1047,13 @@ const toolTable: readonly ToolRegistrar[] = [
           })) as { woke?: boolean; foreground?: boolean; reason?: string } | null;
           wake =
             woken?.woke === false
-              ? `not possible: ${woken.reason}`
+              ? streaming ? "not possible" : `not possible: ${woken.reason}`
               : woken?.foreground === false
                 ? "Windows kept Unity's window behind the others: only the user can put it in front"
                 : "ok";
         } catch (err) {
-          wake = isCode(err, "METHOD_NOT_FOUND")
-            ? "unsupported"
-            : `error: ${toUnityMcpError(err).message}`;
+          const error = toUnityMcpError(err);
+          wake = error.code === "METHOD_NOT_FOUND" ? "unsupported" : `error: ${streaming ? error.code : error.message}`;
         }
       }
 
@@ -1020,8 +1074,7 @@ const toolTable: readonly ToolRegistrar[] = [
         }
       };
       const project = {
-        projectPath: entry.projectPath,
-        projectName: entry.projectName,
+        ...(streaming ? {} : { projectPath: entry.projectPath, projectName: entry.projectName }),
         port: entry.port,
         unityVersion: entry.unityVersion,
         pluginVersion: entry.pluginVersion,
@@ -1050,13 +1103,13 @@ const toolTable: readonly ToolRegistrar[] = [
         }
       } catch (err) {
         // The editor runs, so this is its state and not a failure of the question.
-        const error = toUnityMcpError(err).obj;
+        const error = healthError(err);
         const noAnswer = ["TIMEOUT", "UNITY_UNREACHABLE", "RECONNECT_TIMEOUT"].includes(error.code);
-        if (!noAnswer || !pidAlive(entry.pid)) throw err;
+        if (!noAnswer || !pidAlive(entry.pid)) throw new UnityMcpError(error);
         return ok({
           status: "unresponsive",
           detail:
-            `Unity is open (pid ${entry.pid}), but does not answer: ${error.message}. It may be compiling ` +
+            `Unity is open (pid ${entry.pid}), but does not answer${streaming ? "" : ": " + error.message}. It may be compiling ` +
             "or starting: ask again later. If that does not help, the user has to look at the editor.",
           error,
           server: serverIdentity(),
@@ -1142,9 +1195,12 @@ const toolTable: readonly ToolRegistrar[] = [
       if (args.verbose === true) {
         // Unity's main thread answers this one. A blocked editor must not cost the whole answer.
         if (!frozen) {
-          out.sysInfo = await client
+          const info = await client
             .call("sys.info", {}, { timeoutMs: Math.max(1000, deadline - Date.now()), signal: extra.signal })
-            .catch((err: unknown) => ({ error: toUnityMcpError(err).obj }));
+            .catch((err: unknown) => ({ error: healthError(err) })) as { unity?: { version: string } } | null;
+          out.sysInfo = streaming && info?.unity
+            ? { ...info, unity: { version: info.unity.version } }
+            : info;
         }
         out.registry = registry;
       }
@@ -1161,7 +1217,7 @@ const toolTable: readonly ToolRegistrar[] = [
         .array(z.enum(["summary", "hierarchy", "selection", "project", "packages"]))
         .optional()
         .describe("Sections to include; omit for the plugin default set"),
-      max_bytes: z.number().int().positive().default(30_000).describe("Response size cap"),
+      max_bytes: z.number().int().positive().default(30_000).describe("Approximate size limit, in characters"),
       hierarchy_depth: z.number().int().positive().optional().describe("Max hierarchy depth"),
       project: projectArg,
     },
@@ -1234,8 +1290,8 @@ const toolTable: readonly ToolRegistrar[] = [
   tool(
     "camera_capture",
     "Take a picture (camera.capture): from the scene view, the game view or a named " +
-      "camera, or from any point of the scene with position and look_at. Returns the picture, " +
-      "scaled down, for you to look at, and the path of the full-size PNG. An avatar with Modular " +
+      "camera, or from any point of the scene with position and look_at. Returns the full-size " +
+      "PNG path, capture details and, when enabled, a small preview. An avatar with Modular " +
       "Avatar or other NDMF tools looks like it will after the build; ndmfPreview then names what " +
       "is not drawn as it is in the scene.",
     {
@@ -1243,7 +1299,8 @@ const toolTable: readonly ToolRegistrar[] = [
       target: z.string().optional().describe("view=camera only: the camera object's name or path"),
       width: z.number().int().positive().optional(),
       height: z.number().int().positive().optional(),
-      output_path: z.string().optional().describe("Where to write the PNG"),
+      output_path: z.string().optional().describe("Where to write the picture (a .png file)"),
+      overwrite: z.boolean().optional().describe("Required to replace a PNG in this project's Assets or Packages"),
       focus_target: z
         .string()
         .optional()
@@ -1257,7 +1314,8 @@ const toolTable: readonly ToolRegistrar[] = [
       project: projectArg,
     },
     async (args, ctx, extra) => {
-      const { client } = ctx.pool.resolve(args.project);
+      const { client, entry } = ctx.pool.resolve(args.project);
+      if (args.output_path) checkCapturePath(entry.projectPath, args.output_path, args.overwrite === true);
       const fromPoint = args.position !== undefined || args.look_at !== undefined || args.fov !== undefined;
       const features: RequiredFeature[] = fromPoint ? [CAPTURE_POSITION_FEATURE] : [];
       let result: unknown;
@@ -1270,6 +1328,7 @@ const toolTable: readonly ToolRegistrar[] = [
             ...(args.width !== undefined ? { width: args.width } : {}),
             ...(args.height !== undefined ? { height: args.height } : {}),
             ...(args.output_path !== undefined ? { outputPath: args.output_path } : {}),
+            ...(args.overwrite === true ? { overwrite: true } : {}),
             ...(args.focus_target !== undefined ? { focusTarget: args.focus_target } : {}),
             ...(args.position !== undefined ? { position: args.position } : {}),
             ...(args.look_at !== undefined ? { lookAt: args.look_at } : {}),
@@ -1527,11 +1586,10 @@ const toolTable: readonly ToolRegistrar[] = [
 
   tool(
     "find_recipe",
-    "Search the library of tested C# recipes for Unity and VRChat (no Unity call): " +
-      "the best matches for the words with the args they take, and in notInLibrary the " +
-      "words no recipe has: write that part yourself. Run one with " +
-      "execute_editor_command {recipe, args}. The exact name returns the recipe's full " +
-      "markdown with its code, to read or to adapt (also as recipe://<category>/<name>).",
+    "Search Unity and VRChat recipes and notes without calling Unity. Matches include " +
+      "args or note text. notInLibrary lists unmatched words. Write that part yourself. " +
+      "Run only entries containing C# with execute_editor_command {recipe, args}. " +
+      "An exact name returns the full Markdown (also at recipe://<category>/<name>).",
     {
       query: z.string().describe("Recipe name, or what it should do in a few English words"),
       tags: z.array(z.string()).optional().describe("Require all of these tags (a category counts as one)"),
@@ -1658,7 +1716,10 @@ const toolTable: readonly ToolRegistrar[] = [
       let incomplete: string | undefined;
       if (state === "ready" || logs.size === 0) {
         try {
-          await syncLogs();
+          const shortened = await syncLogs();
+          if (shortened) {
+            incomplete = "Some older messages may be missing. See the console_log_filter recipe for filters or check Editor.log.";
+          }
         } catch (err) {
           if (logs.size === 0) throw err;
           incomplete = `newer messages may be missing: ${toUnityMcpError(err).message}`;
@@ -1710,7 +1771,7 @@ const toolTable: readonly ToolRegistrar[] = [
 
   tool(
     "job_status",
-    "Fetch one job record by id, or all jobs when job_id is omitted " +
+    "Fetch one job record by id, or all jobs when job_id is omitted or blank " +
       "(job.status). The all-jobs listing is summarized (no result/logs " +
       "payloads) unless include_details:true.",
     {
@@ -1723,12 +1784,13 @@ const toolTable: readonly ToolRegistrar[] = [
     },
     async (args, ctx, extra) => {
       const { client } = ctx.pool.resolve(args.project);
+      const jobId = args.job_id?.trim() === "" ? undefined : args.job_id;
       const result = await client.call(
         "job.status",
-        args.job_id !== undefined ? { jobId: args.job_id } : {},
+        jobId !== undefined ? { jobId } : {},
         { timeoutMs: LIGHT_CALL_TIMEOUT_MS, signal: extra.signal },
       );
-      if (args.job_id === undefined && args.include_details !== true) {
+      if (jobId === undefined && args.include_details !== true) {
         return ok(summarizeJobList(result));
       }
       return ok(result);
@@ -1737,9 +1799,9 @@ const toolTable: readonly ToolRegistrar[] = [
 
   tool(
     "job_cancel",
-    "Cancel a running background job (job.cancel).",
+    "Request cancellation of a background job (job.cancel). Code can still change the project after cancellation. Check the project before retrying.",
     {
-      job_id: z.string(),
+      job_id: z.string().regex(/\S/, "job_id cannot be blank. Use the ID from job_status."),
       project: projectArg,
     },
     async (args, ctx, extra) => {
@@ -1875,6 +1937,12 @@ const toolTable: readonly ToolRegistrar[] = [
       if (args.action === "create") {
         return vpmCreate(args);
       }
+      if (args.packages !== undefined) {
+        return fail(makeError("INVALID_PARAMS",
+          "'packages' is only for create." +
+            (args.action === "upgrade" ? " Use 'package' to upgrade one package." : ""),
+        ));
+      }
       // An injected runner (tests) does not spawn vrc-get - only the real
       // default runner needs the CLI on PATH. (Surfaced by CI's first Linux
       // run: the Windows dev machines all had vrc-get.exe installed.)
@@ -1963,7 +2031,7 @@ const toolTable: readonly ToolRegistrar[] = [
         // F-22: vrc-get answers "nothing to do" with exit 1 for benign
         // no-ops (already installed / nothing to resolve). That is a
         // success-equivalent, not a failure an agent should retry.
-        if (/nothing to do/i.test(run.stderr)) {
+        if (isVpmNoop(run)) {
           body.noop = true;
           body.exitCode = 0;
           return ok(body);
@@ -2204,9 +2272,8 @@ const toolTable: readonly ToolRegistrar[] = [
         .boolean()
         .optional()
         .describe(
-          "launch: open the project although editor_path is another Unity version. Unity then " +
-            "converts the project, which cannot be undone: only after the user agreed and has " +
-            "a backup (default false)",
+          "launch: allow a different or unknown Unity version. Conversion cannot be undone. " +
+            "Use only with the user's agreement and a backup (default false)",
         ),
       wait_ready: z
         .boolean()
@@ -2223,7 +2290,7 @@ const toolTable: readonly ToolRegistrar[] = [
         .optional()
         .describe("quit: hard-kill when graceful close does not exit in time (default false)"),
     },
-    async (args) => {
+    async (args, _ctx, extra) => {
       if (args.project !== undefined && !isFullPath(args.project)) {
         return fail(
           makeError("INVALID_PARAMS", "unity_editor: 'project' must be the full path of the project folder", {
@@ -2300,6 +2367,17 @@ const toolTable: readonly ToolRegistrar[] = [
           );
         }
         const { projectVersion, editorVersion } = resolved;
+        if ((projectVersion === null || editorVersion === null) && args.allow_version_change !== true) {
+          const missing = [
+            ...(projectVersion === null ? ["ProjectSettings/ProjectVersion.txt"] : []),
+            ...(editorVersion === null ? ["the Unity editor"] : []),
+          ].join(" and ");
+          return fail(makeError("INVALID_PARAMS",
+            `Could not read the version from ${missing}. Check the paths. Opening may convert the project. ` +
+              "Use allow_version_change:true only with a backup and the user's approval.",
+            { detail: resolved },
+          ));
+        }
         if (
           projectVersion !== null &&
           editorVersion !== null &&
@@ -2441,12 +2519,19 @@ const toolTable: readonly ToolRegistrar[] = [
             });
           }
         }
-        const isUnity = pidSource === "registry" ? await isUnityPid(pid, args.project) : true;
-        if (isUnity === null) return ok({ closed: false, pid, note: NOT_LISTED });
+        // A POSIX process list can lose argument boundaries. It can prevent
+        // a second launch, but only a verified project path permits a signal.
+        const windows = process.platform === "win32";
+        const unverified = (result: false | null) => ok({
+          closed: false,
+          pid,
+          note: (result === null ? "Programs could not be listed." : "Could not verify the project.") +
+            ` Ask the user to check Unity process ${pid} and close it by hand.`,
+        });
+        const isUnity = windows && pidSource === "os-scan" ? true : await isUnityPid(pid, args.project);
         if (!isUnity) {
-          // M-3 (kimi audit): stale registry entry + OS pid reuse could point
-          // taskkill at an innocent process. os-scan pids are Unity-only by
-          // construction; registry pids get verified here.
+          if (!windows) return unverified(isUnity);
+          if (isUnity === null) return ok({ closed: false, pid, note: NOT_LISTED });
           return ok({
             closed: false,
             running: false,
@@ -2456,9 +2541,11 @@ const toolTable: readonly ToolRegistrar[] = [
               "Nothing was quit. The next editor that starts removes the entry.",
           });
         }
+        extra.signal.throwIfAborted();
         const graceful = await closeProcessGracefully(pid);
         const editorPid = pid;
         const { done: closed, dialogs } = await waitForEditor({
+          signal: extra.signal,
           done: () => !pidAlive(editorPid),
           // A request that was not passed on is not worth waiting for.
           deadline: Date.now() + (graceful.requested ? (args.timeout_ms ?? 15_000) : 0),
@@ -2480,6 +2567,10 @@ const toolTable: readonly ToolRegistrar[] = [
           });
         }
         if (args.force === true) {
+          // The editor may have exited and its PID been reused during the grace period.
+          const verified = await isUnityPid(pid, args.project);
+          if (!verified) return unverified(verified);
+          extra.signal.throwIfAborted();
           const killed = await killProcess(pid);
           const hardDeadline = Date.now() + 5_000;
           while (Date.now() < hardDeadline && pidAlive(pid)) {
@@ -2572,8 +2663,9 @@ const toolTable: readonly ToolRegistrar[] = [
         throw new UnityMcpError({
           ...e.obj,
           message:
-            `${e.obj.message}: the import had begun and goes on by itself, Unity is loading the new ` +
-            "scripts. Check the result before importing the package again",
+            "Unity reloaded its scripts. If the import had started, it goes on by itself. " +
+            "See what has arrived before you import the package again: the recipe " +
+            "booth_unitypackage_import compares the package with the project.",
           retryable: false,
         });
       } finally {

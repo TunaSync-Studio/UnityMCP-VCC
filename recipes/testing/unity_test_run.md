@@ -18,10 +18,23 @@ requires: [test-framework]
 qa: clean
 ---
 ```csharp
-// requires-using: System.Xml, UnityEditor.TestTools.TestRunner.Api
+// requires-using: System.Xml, UnityEditor.TestTools.TestRunner.Api, Newtonsoft.Json.Linq
 Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(full)).FirstOrDefault(t => t != null);
-const string file = "Temp/unity-mcp-test-results.xml", mark = "Unity MCP test results"; string action = (string)args["action"] ?? "run", mode = (string)args["mode"] ?? "edit";
-string[] List(string key) => (args[key] as Newtonsoft.Json.Linq.JArray)?.Select(x => (string)x).ToArray();
+const string file = "Temp/unity-mcp-test-results.xml", mark = "Unity MCP test results";
+string Option(string key, string fallback) => string.IsNullOrWhiteSpace((string)args[key]) ? fallback : (string)args[key];
+string action = Option("action", "run"), mode = Option("mode", "edit");
+// The Test Runner treats an absent or empty filter as "all".
+if (action == "run") foreach (string key in new[] { "testNames", "assemblyNames", "categoryNames", "groupNames" })
+{
+    var value = args[key];
+    if (value == null || value.Type == JTokenType.Null || (value.Type == JTokenType.String && string.IsNullOrWhiteSpace((string)value))) continue;
+    if (!(value is JArray values) || values.Any(v => v.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)v)))
+        return new { success = false, error = key + " must be a list of nonblank names. Omit it for no filter." };
+    if (key == "groupNames") foreach (string pattern in values)
+        try { new System.Text.RegularExpressions.Regex(pattern); }
+        catch (ArgumentException) { return new { success = false, error = "groupNames needs valid regular expressions." }; }
+}
+string[] List(string key) => args[key] is JArray values && values.Count > 0 ? values.Select(x => (string)x).ToArray() : null;
 var saverType = T("UnityEditor.TestTools.TestRunner.CommandLineTest.ResultsSavingCallbacks"); // the test framework's own, writes the result file
 if (saverType == null) return new { success = false, error = "this version of the Test Framework keeps its results in another way; use Window > General > Test Runner" };
 var saver = Resources.FindObjectsOfTypeAll(saverType).Cast<ScriptableObject>().FirstOrDefault(s => s.name == mark);

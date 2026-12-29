@@ -22,6 +22,7 @@ namespace TunaSync.UnityMCP.Editor
         private static long _lastTouchUtcTicks;
         private static bool _tickerAdded;
         private static bool _active;
+        private static bool _published;
 
         public static string RegistryDir
         {
@@ -66,10 +67,11 @@ namespace TunaSync.UnityMCP.Editor
             // The entry is small and must exist before a freshly-started
             // listener is advertised as ready.  Write it synchronously, then
             // sweep unrelated dead entries in the background.
-            try { WriteAtomic(); }
-            catch (Exception ex) { Debug.LogError("[UnityMCP] registry startup failed: " + ex); }
+            _published = false;
+            try { Refresh(_filePath, _cachedJson, ref _published); }
+            catch (Exception ex) { Debug.LogError("[UnityMCP] Could not register this editor. Retrying in 60 seconds. " + ex.Message); }
 
-            Thread t = new Thread(SweepDeadSiblings)
+            Thread t = new Thread(() => SweepDeadSiblings(RegistryDir, _filePath))
             {
                 IsBackground = true,
                 Name = "UnityMCP-RegistrySweep",
@@ -107,8 +109,7 @@ namespace TunaSync.UnityMCP.Editor
             _lastTouchUtcTicks = now;
             try
             {
-                if (File.Exists(_filePath)) File.SetLastWriteTimeUtc(_filePath, DateTime.UtcNow);
-                else WriteAtomic();
+                Refresh(_filePath, _cachedJson, ref _published);
             }
             catch (Exception ex)
             {
@@ -116,65 +117,76 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static void WriteAtomic()
+        internal static void Refresh(string file, string json, ref bool published)
         {
-            string dir = RegistryDir;
+            // Until this listener has published its port and token, an existing file
+            // may still describe the last editor that had this project open.
+            if (published && File.Exists(file)) File.SetLastWriteTimeUtc(file, DateTime.UtcNow);
+            else
+            {
+                published = false;
+                WriteAtomic(file, json);
+                published = true;
+            }
+        }
+
+        private static void WriteAtomic(string file, string json)
+        {
+            string dir = Path.GetDirectoryName(Path.GetFullPath(file));
             Directory.CreateDirectory(dir);
             // H-1: the entry embeds the connection token.
             SecretFiles.Harden(dir, isDirectory: true);
             SecretFiles.WarnIfRelocated(dir, "UNITY_MCP_REGISTRY_DIR");
-            string tmp = _filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, _cachedJson, new UTF8Encoding(false));
+            string tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                if (File.Exists(_filePath))
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                try
                 {
-                    File.Replace(tmp, _filePath, null);
+                    if (File.Exists(file)) File.Replace(tmp, file, null);
+                    else File.Move(tmp, file);
                 }
-                else
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
-                    File.Move(tmp, _filePath);
+                    // Replace/Move raced or is unsupported on this volume.
+                    File.Copy(tmp, file, true);
                 }
             }
-            catch (IOException)
-            {
-                // Replace/Move raced or is unsupported on this volume.
-                File.Copy(tmp, _filePath, true);
-                TryDelete(tmp);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                File.Copy(tmp, _filePath, true);
-                TryDelete(tmp);
-            }
-            SecretFiles.Harden(_filePath);
+            finally { TryDelete(tmp); }
+            SecretFiles.Harden(file);
         }
 
-        private static void SweepDeadSiblings()
+        internal static void SweepDeadSiblings(string directory, string ownPath)
         {
             string[] files;
             try
             {
-                files = Directory.GetFiles(RegistryDir, "*.json");
+                files = Directory.GetFiles(directory, "????????.json");
             }
             catch
             {
                 return;
             }
 
-            string own = Path.GetFileName(_filePath);
+            string own = Path.GetFileName(ownPath);
             for (int i = 0; i < files.Length; i++)
             {
                 string file = files[i];
                 try
                 {
-                    if (string.Equals(Path.GetFileName(file), own, StringComparison.OrdinalIgnoreCase)) continue;
-                    int pid = ReadPid(file);
-                    if (pid == PidUnreadable) continue; // locked right now: no evidence of death
-                    if (pid <= 0 || !IsProcessAlive(pid))
-                    {
-                        File.Delete(file);
-                    }
+                    string name = Path.GetFileName(file);
+                    if (string.Equals(name, own, StringComparison.OrdinalIgnoreCase)) continue;
+                    // The override may point at a directory shared with unrelated files.
+                    int pid = ReadPid(file, out JObject entry);
+                    if (pid <= 0 || entry["pid"].Type != JTokenType.Integer ||
+                        entry["schemaVersion"]?.Type != JTokenType.Integer ||
+                        (int)entry["schemaVersion"] != Protocol.RegistrySchemaVersion ||
+                        entry["port"]?.Type != JTokenType.Integer || (int)entry["port"] < 1 || (int)entry["port"] > 65535 ||
+                        entry["projectName"]?.Type != JTokenType.String ||
+                        entry["projectPath"]?.Type != JTokenType.String) continue;
+                    string project = (string)entry["projectPath"];
+                    if (!Path.IsPathRooted(project) || name != Protocol.RegistryFileName(project)) continue;
+                    if (!IsProcessAlive(pid)) File.Delete(file);
                 }
                 catch
                 {
@@ -189,8 +201,11 @@ namespace TunaSync.UnityMCP.Editor
         // (undiscoverable until its next 60 s touch).
         internal const int PidUnreadable = int.MinValue;
 
-        internal static int ReadPid(string file)
+        internal static int ReadPid(string file) => ReadPid(file, out _);
+
+        private static int ReadPid(string file, out JObject entry)
         {
+            entry = null;
             string json;
             try
             {
@@ -206,13 +221,13 @@ namespace TunaSync.UnityMCP.Editor
             }
             try
             {
-                JObject jo = JObject.Parse(json);
-                JToken pid = jo["pid"];
+                entry = JObject.Parse(json);
+                JToken pid = entry["pid"];
                 return pid != null ? pid.Value<int>() : -1;
             }
             catch
             {
-                return -1; // malformed entry: treat as dead
+                return -1; // malformed: leave it alone
             }
         }
 

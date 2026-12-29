@@ -32,7 +32,7 @@ function logged(id: number, second: number, level: string, message: string): Plu
 interface Harness {
   mock: MockPlugin;
   /** What the plugin has buffered; replace it like a domain reload does. */
-  buffer: { entries: PluginEntry[] };
+  buffer: { entries: PluginEntry[]; limit?: number };
   get: (args?: Record<string, unknown>) => Promise<{
     project?: string;
     lastId: number;
@@ -45,14 +45,20 @@ interface Harness {
 
 async function setup(entries: PluginEntry[], hasLogsGet = true): Promise<Harness> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-logs-"));
-  const buffer = { entries };
+  const buffer: Harness["buffer"] = { entries };
   const mock = new MockPlugin({
     registryDir: tmp,
     handlers: {
-      "logs.get": (params) =>
-        hasLogsGet
-          ? { entries: buffer.entries.slice(-((params as { count?: number }).count ?? 50)) }
-          : RESPOND_METHOD_NOT_FOUND,
+      "logs.get": (params) => {
+        if (!hasLogsGet) return RESPOND_METHOD_NOT_FOUND;
+        const { count = 50, level } = params as { count?: number; level?: string };
+        const hits = buffer.entries.filter((e) => !level || e.level === level);
+        return {
+          total: hits.length,
+          lastId: buffer.entries.at(-1)?.id ?? 0,
+          entries: hits.slice(-Math.min(count, buffer.limit ?? count)),
+        };
+      },
       "logs.clear": () => {
         buffer.entries = [];
         return { cleared: true };
@@ -117,6 +123,48 @@ describe("get_logs", () => {
     expect(wire.every((r) => (r.params as Record<string, unknown>).level === undefined)).toBe(true);
   });
 
+  it("warns when long messages push an older error out of the reply", async () => {
+    const line = "x".repeat(3000);
+    h = await setup([
+      logged(1, 1, "error", "before connection"),
+      ...Array.from({ length: 1500 }, (_, i) => logged(i + 2, 2, "info", line)),
+    ]);
+    h.buffer.limit = Math.floor((4 * 1024 * 1024) / line.length);
+    const body = await h.get({ level: "error" });
+    expect(messages(body)).toEqual([]);
+    expect(body.incomplete).toMatch(/older messages may be missing/i);
+    expect(body.incomplete).toContain("console_log_filter");
+    expect(body.incomplete).toContain("Editor.log");
+  });
+
+  it("asks only once per call, even for warnings and errors in a shortened reply", async () => {
+    h = await setup([
+      logged(1, 1, "error", "early error"),
+      logged(2, 2, "info", "too much output"),
+      logged(3, 3, "error", "newest"),
+    ]);
+    h.buffer.limit = 1;
+    for (const level of ["warning", "error"]) {
+      const body = await h.get({ level, count: 1 });
+      expect(messages(body)).toEqual(["newest"]);
+      expect(body.incomplete).toMatch(/older/i);
+    }
+    const wire = h.mock.received.reqs.filter((r) => r.method === "logs.get");
+    expect(wire).toHaveLength(2);
+    expect(wire.every((r) => (r.params as Record<string, unknown>).level === undefined)).toBe(true);
+    await h.call("get_logs", { clear: true });
+    expect((await h.get()).incomplete).toBeUndefined();
+  });
+
+  it("uses the reply counts even when the local ring already has every ID", async () => {
+    h = await setup([logged(1, 1, "info", "old"), logged(2, 2, "info", "last")]);
+    expect((await h.get({ count: 1 })).incomplete).toBeUndefined();
+    h.buffer.limit = 1;
+    expect((await h.get({ regex: "missing" })).incomplete).toMatch(/older/i);
+    h.buffer.limit = 2;
+    expect((await h.get({ level: "error" })).incomplete).toBeUndefined();
+  });
+
   it("lists what was logged before the connection, also after a live event came in", async () => {
     h = await setup([logged(1, 1, "error", "before the server connected")]);
     await h.call("get_editor_state", {}); // connects
@@ -140,6 +188,20 @@ describe("get_logs", () => {
     await settle();
     // Same plugin id in both domains, and one message known from both ways.
     expect(messages(await h.get())).toEqual(["old domain", "new domain, nobody connected", "live again"]);
+  });
+
+  it("entry cursors follow time order when a live event beats the snapshot", async () => {
+    const live = logged(2, 2, "info", "live");
+    h = await setup([]);
+    await h.get(); // establish the connection
+    h.buffer.entries = [logged(1, 1, "info", "old"), live];
+    h.mock.sendEvent("log", live); // on the same socket, ahead of the snapshot reply
+    const body = await h.get();
+    expect(messages(body)).toEqual(["old", "live"]);
+    const [first, last] = body.entries.map((e) => e.id);
+    expect(messages(await h.get({ since_id: last }))).toEqual([]);
+    expect(messages(await h.get({ since_id: first }))).toEqual(["live"]);
+    expect(last).toBe(body.lastId);
   });
 
   it("since_id returns only what is new to the caller", async () => {
@@ -202,6 +264,17 @@ describe("get_logs", () => {
 });
 
 describe("LogRing.merge", () => {
+  it("orders only unseen messages, including ties, without changing a published cursor", () => {
+    const ring = new LogRing();
+    ring.push(logged(9, 1, "info", "previous domain"));
+    const first = ring.query()[0]!;
+    ring.push(logged(2, 2, "info", "live"));
+    ring.merge({ entries: [logged(1, 2, "error", "buffered"), logged(2, 2, "info", "live")] });
+    expect(first.id).toBe(1);
+    expect(ring.query({ sinceId: 1 }).map((e) => [e.id, e.message])).toEqual([[2, "buffered"], [3, "live"]]);
+    expect(ring.query({ sinceId: 3 })).toEqual([]);
+  });
+
   it("keeps the newest messages when both together exceed the capacity", () => {
     const ring = new LogRing(3);
     ring.push(logged(4, 4, "info", "d"));
@@ -211,6 +284,20 @@ describe("LogRing.merge", () => {
     ring.clear();
     ring.merge({ entries: [logged(4, 4, "info", "d")] });
     expect(ring.query()).toHaveLength(1);
+  });
+
+  it("does not let late live messages push newer ones out of a full ring", () => {
+    // The plugin keeps as many as the ring and sends what waits piece by piece: 1 has fallen out of its buffer already.
+    const ring = new LogRing(4);
+    const all = [1, 2, 3, 4, 5].map((n) => logged(n, 1, n === 3 ? "error" : "info", String(n)));
+    ring.merge({ entries: all.slice(1) });
+    expect(ring.query()).toHaveLength(4);
+    for (const late of all) ring.push(late);
+    ring.merge({ entries: all.slice(1) });
+    expect(ring.query().map((e) => e.message)).toEqual(["2", "3", "4", "5"]);
+    expect(ring.query({ level: "error" })).toHaveLength(1);
+    ring.push(logged(6, 1, "info", "6"));
+    expect(ring.query().map((e) => e.message)).toEqual(["3", "4", "5", "6"]);
   });
 
   it("ignores an answer without entries", () => {

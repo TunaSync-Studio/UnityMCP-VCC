@@ -1,4 +1,5 @@
 // Editor menu: one-line status log and the UnityMCP.disabled kill-switch toggle.
+using System;
 using System.IO;
 using UnityEditor;
 using UnityEngine;
@@ -7,6 +8,9 @@ namespace TunaSync.UnityMCP.Editor
 {
     internal static class McpMenu
     {
+        private const string SessionStopKey = "TunaSync.UnityMCP.SessionStop";
+        internal static bool SessionStop => SessionState.GetBool(SessionStopKey, false);
+
         [MenuItem("Tools/TunaSync Unity MCP/Status")]
         private static void ShowStatus()
         {
@@ -14,7 +18,7 @@ namespace TunaSync.UnityMCP.Editor
             if (host == null)
             {
                 Debug.Log("[UnityMCP] not running (disabled marker present: " +
-                          File.Exists(MarkerPath()) + ")");
+                          McpEditorInfo.DisabledMarkerExists + ")");
                 return;
             }
             Debug.Log("[UnityMCP] port=" + host.Port +
@@ -28,6 +32,7 @@ namespace TunaSync.UnityMCP.Editor
         internal static void EnableForThisProject()
         {
             ConsentStore.Write(true);
+            SessionState.EraseBool(SessionStopKey);
             if (Bootstrap.IsStarted)
             {
                 Debug.Log("[UnityMCP] already running; consent re-recorded as enabled.");
@@ -39,41 +44,59 @@ namespace TunaSync.UnityMCP.Editor
         [MenuItem("Tools/TunaSync Unity MCP/Toggle Disabled Marker")]
         internal static void ToggleDisabledMarker()
         {
-            string path = MarkerPath();
-            SetDisabled(!File.Exists(path));
+            ToggleMarker(McpEditorInfo.DisabledMarkerPath, SessionStop, () => SetDisabled(true), EnableForThisProject);
+        }
+
+        // A failed write leaves no file. The next click tries to write it again.
+        internal static void ToggleMarker(string path, bool sessionStop, Action stop, Action enable)
+        {
+            if (!File.Exists(path))
+            {
+                stop();
+                return;
+            }
+            File.Delete(path);
+            if (!sessionStop) enable();
         }
 
         internal static int SetDisabled(bool disabled)
         {
-            string path = MarkerPath();
+            string path = McpEditorInfo.DisabledMarkerPath;
             if (!disabled)
             {
                 if (File.Exists(path)) File.Delete(path);
-                ConsentStore.Write(true);
-                Bootstrap.StartServices();
-                Debug.Log("[UnityMCP] enabled immediately; removed " + path + ".");
+                EnableForThisProject();
                 return 0;
             }
 
-            if (!File.Exists(path))
+            bool saved = StopAndMark(path, () => Bootstrap.StopServices("shutdown", true), out int cancelled);
+            if (!saved)
             {
-                File.WriteAllText(path,
-                    "Presence of this file disables TunaSync Unity MCP" +
-                    " (no listener, no registry). Delete it to re-enable.\n");
+                SessionState.SetBool(SessionStopKey, true);
+                Debug.LogWarning("[UnityMCP] " + McpLoc.Tr("status.sessionStop"));
+                return cancelled;
             }
-            // PROTOCOL.md bye reasons are domain_reload|quit|shutdown; anything
-            // else read as an unexpected close (30 s reconnect grace) server-side.
-            int cancelled = Bootstrap.StopServices("shutdown", true);
             Debug.Log("[UnityMCP] disabled immediately; listener and registry stopped" +
                       (cancelled > 0 ? ", jobs signalled=" + cancelled : "") + ".");
             return cancelled;
         }
 
-        internal static string MarkerPath()
+        internal static bool StopAndMark(string path, Func<int> stop, out int cancelled)
         {
-            // Computed locally so the menu works even if Bootstrap bailed early.
-            string projectRoot = Directory.GetParent(Application.dataPath).FullName;
-            return Path.Combine(projectRoot, "UnityMCP.disabled");
+            cancelled = stop();
+            try
+            {
+                if (File.Exists(path)) return true;
+                File.WriteAllText(path,
+                    "Presence of this file disables TunaSync Unity MCP" +
+                    " (no listener, no registry). To restart, click Enable in Tools > TunaSync Unity MCP > Creator Console.\n");
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                       ex is System.Security.SecurityException)
+            {
+                return false;
+            }
         }
     }
 }

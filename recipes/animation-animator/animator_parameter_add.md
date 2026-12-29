@@ -25,6 +25,6 @@ if (!Enum.TryParse<AnimatorControllerParameterType>(paramType, true, out var typ
 var old = ac.parameters.FirstOrDefault(p => p.name == paramName);
 if (old != null) return new { success = false, error = "there is a parameter with this name already, its type is " + old.type };
 ac.AddParameter(paramName, type);
-EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
 return new { success = true, paramName, paramType = type.ToString() };
 ```

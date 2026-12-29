@@ -129,6 +129,19 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
+        /// <summary>
+        /// A job of this session begins. It may have waited for longer than a short lease lasts. One that
+        /// was given back or has another holder by now stays as it is.
+        /// </summary>
+        internal static void Renew(string sessionId)
+        {
+            lock (_gate)
+            {
+                if (!string.IsNullOrEmpty(sessionId) && _holder == sessionId)
+                    _expiresUtcTicks = DateTime.UtcNow.Ticks + _holderTtlTicks;
+            }
+        }
+
         /// <summary>Release if held by this session. Main thread only.</summary>
         public static bool Release(string sessionId)
         {

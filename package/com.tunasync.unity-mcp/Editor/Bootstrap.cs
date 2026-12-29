@@ -26,7 +26,7 @@ namespace TunaSync.UnityMCP.Editor
     /// </summary>
     public static class McpEditorInfo
     {
-        public const string PluginVersion = "2.7.0";
+        public const string PluginVersion = "2.7.1";
 
         private const string SessionIdKey = "TunaSync.UnityMCP.SessionId.v1";
         private const string ReloadCountKey = "TunaSync.UnityMCP.ReloadCount.v1";
@@ -41,16 +41,37 @@ namespace TunaSync.UnityMCP.Editor
         /// <summary>Cached at bootstrap so transport threads may read it (no Unity API).</summary>
         public static bool IsBatchMode { get; private set; }
 
-        public static string DisabledMarkerPath =>
-            ProjectPath != null ? ProjectPath + "/UnityMCP.disabled" : null;
+        public static string DisabledMarkerPath { get; private set; }
+        public static bool DisabledMarkerExists => File.Exists(DisabledMarkerPath);
 
-        public static bool DisabledMarkerExists =>
-            DisabledMarkerPath != null && File.Exists(DisabledMarkerPath);
+        // Only the main thread looks at the file. Removing it does not restart the listener.
+        internal static volatile bool Stopped;
+        internal const string DisabledMessage = "Unity MCP is stopped. Check Tools > TunaSync Unity MCP > Creator Console.";
+
+        internal static bool CheckDisabledMarker()
+        {
+            if (DisabledMarkerExists) Stopped = true;
+            return Stopped;
+        }
+
+        internal static bool PollDisabledMarker(double now, ref double nextCheck)
+        {
+            if (Stopped || now < nextCheck) return Stopped;
+            nextCheck = now + 1.0;
+            return CheckDisabledMarker();
+        }
+
+        internal static void ThrowIfDisabled(bool checkMarker = true)
+        {
+            if (Stopped || (checkMarker && CheckDisabledMarker()))
+                throw new McpHandlerException(ErrorCodes.Cancelled, DisabledMessage);
+        }
 
         /// <summary>Main thread only (Bootstrap).</summary>
         internal static void Capture()
         {
             ProjectPath = Directory.GetParent(Application.dataPath).FullName.Replace('\\', '/');
+            DisabledMarkerPath = ProjectPath + "/UnityMCP.disabled";
             ProjectName = Path.GetFileName(ProjectPath);
             UnityVersion = Application.unityVersion;
             IsBatchMode = Application.isBatchMode;
@@ -87,6 +108,7 @@ namespace TunaSync.UnityMCP.Editor
         private static bool _initialized;
         private static bool _started;
         private static bool _jobsRestored;
+        private static double _nextMarkerCheck;
 
         internal static bool IsStarted => _started;
 
@@ -115,9 +137,14 @@ namespace TunaSync.UnityMCP.Editor
             // (Do NOT gate on Application.isBatchMode here: legitimate headless
             // editors with UNITY_MCP_AUTOCONSENT=1 must still start.)
             if (IsAssetImportWorker()) return; // silent: one log per worker is just noise
+            if (McpMenu.SessionStop)
+            {
+                McpEditorInfo.Stopped = true;
+                return;
+            }
 
             // 1. Kill switch marker: highest priority, overrides consent.
-            if (McpEditorInfo.DisabledMarkerExists)
+            if (McpEditorInfo.CheckDisabledMarker())
             {
                 if (SessionState.GetString(DisabledLoggedKey, "") != "1")
                 {
@@ -224,9 +251,11 @@ namespace TunaSync.UnityMCP.Editor
         /// </summary>
         internal static void StartServices()
         {
+            if (McpMenu.SessionStop) return;
             if (_started && TcpHost.Current != null) return;
             if (McpEditorInfo.DisabledMarkerExists)
             {
+                McpEditorInfo.Stopped = true;
                 Debug.LogWarning("[UnityMCP] UnityMCP.disabled marker present; not starting.");
                 return;
             }
@@ -236,6 +265,7 @@ namespace TunaSync.UnityMCP.Editor
             {
                 _initialized = true;
                 MainThreadPump.Init();
+                MainThreadPump.AddTicker(PollDisabledMarker);
                 LogCapture.Init();
                 CompileGate.Init();   // subscribes beforeAssemblyReload FIRST: reload.imminent precedes bye
                 LeaseManager.Init();
@@ -269,6 +299,7 @@ namespace TunaSync.UnityMCP.Editor
                 JobManager.RestoreAfterReload(); // once per domain
             }
             TcpHost host = TcpHost.Start();
+            McpEditorInfo.Stopped = false;
             PortRegistry.Start(host.Port, host.Token);
             _started = true;
 
@@ -278,6 +309,13 @@ namespace TunaSync.UnityMCP.Editor
                       "', reload #" + McpEditorInfo.DomainReloadCount + ")");
         }
 
+        // A marker created outside Unity must have the same effect as the menu.
+        private static void PollDisabledMarker()
+        {
+            if (_started && McpEditorInfo.PollDisabledMarker(EditorApplication.timeSinceStartup, ref _nextMarkerCheck))
+                StopServices("shutdown", true);
+        }
+
         /// <summary>
         /// Human kill switch. Main thread only. Stops discovery and transport
         /// immediately; subsystem/editor hooks stay initialized so Enable can
@@ -285,6 +323,8 @@ namespace TunaSync.UnityMCP.Editor
         /// </summary>
         internal static int StopServices(string reason, bool cancelJobs)
         {
+            // A connection may still be arriving while we cancel jobs and close the listener.
+            McpEditorInfo.Stopped = true;
             int cancelled = cancelJobs ? JobManager.CancelAll() : 0;
             Dispatcher.FailAllInFlight(ErrorCodes.Cancelled, false,
                 "Unity MCP stopped by the local operator");
@@ -304,6 +344,7 @@ namespace TunaSync.UnityMCP.Editor
         {
             try
             {
+                if (_started && McpEditorInfo.CheckDisabledMarker()) StopServices("shutdown", true);
                 // 1. persist state (port was stored at bind).
                 CompileGate.PersistNow();
                 JobManager.PersistNow();

@@ -232,7 +232,11 @@ namespace TunaSync.UnityMCP.Editor
                 {
                     client.NoDelay = true;
                     ClientSession session = new ClientSession(client, this);
-                    lock (_sessionsGate) _sessions.Add(session);
+                    if (!TryRegister(session))
+                    {
+                        client.Close();
+                        continue;
+                    }
                     session.Start();
                 }
                 catch (Exception ex)
@@ -240,6 +244,17 @@ namespace TunaSync.UnityMCP.Editor
                     Debug.LogError("[UnityMCP] session start failed: " + ex);
                     try { client.Close(); } catch { }
                 }
+            }
+        }
+
+        // Do not let a late accept outlive the last snapshot in StopWithBye, even after Enable.
+        internal bool TryRegister(ClientSession session)
+        {
+            lock (_sessionsGate)
+            {
+                if (_stopped || McpEditorInfo.Stopped) return false;
+                _sessions.Add(session);
+                return true;
             }
         }
 

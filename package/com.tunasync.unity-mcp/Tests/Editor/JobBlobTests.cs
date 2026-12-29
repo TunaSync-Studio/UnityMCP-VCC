@@ -40,6 +40,25 @@ namespace TunaSync.UnityMCP.Editor.Tests
         }
 
         [Test]
+        public void HugeExceptionKeepsOtherResultsAndTheEndOfTheError()
+        {
+            JobManager.PersistedJob failed = Job(2, 0, JobState.Failed);
+            failed.Record.Result = null;
+            string message = "Problem " + new string('x', 300000) + " Check before retrying.";
+            failed.Record.Error = ErrorObj.Make(ErrorCodes.EvalRuntimeError, message, true);
+            JobRecord live = failed.Record;
+            JObject blob = Packed(Job(0, 42), Job(1, 42), failed);
+            CollectionAssert.AreEqual(new[] { "job-0", "job-1" }, WithResult(blob));
+            JToken error = blob["jobs"][2]["record"]["error"];
+            Assert.AreEqual(ErrorCodes.EvalRuntimeError, (string)error["code"]);
+            Assert.IsTrue((bool)error["retryable"]);
+            StringAssert.StartsWith("Problem ", (string)error["message"]);
+            StringAssert.Contains("truncated", (string)error["message"]);
+            StringAssert.EndsWith("Check before retrying.", (string)error["message"]);
+            Assert.AreEqual(message, live.Error.Message);
+        }
+
+        [Test]
         public void TheNewestResultsStay()
         {
             JObject blob = Packed(Enumerable.Range(0, 10).Select(n => Job(n, n == 1 ? 50 : 60000)).ToArray());
@@ -68,6 +87,43 @@ namespace TunaSync.UnityMCP.Editor.Tests
         public void OnlyASnippetThatHasNotBegunGoesOnAfterAReload(string phase, bool goesOn)
         {
             Assert.AreEqual(goesOn, new EvalJobExecutor().CanResume(new JobRecord { Phase = phase }));
+        }
+
+        [TestCase(null)]
+        [TestCase("gate")]
+        [TestCase("compile")]
+        public void CancelClosesEveryResumableEvalBeforeTheNextMainThreadTurn(string phase)
+        {
+            JobRecord record = Job(0, 0, JobState.Running).Record;
+            record.Phase = phase;
+            Assert.IsTrue(new EvalJobExecutor().CanResume(record));
+            Assert.IsTrue(JobManager.CanCancelBeforeStart(record));
+            Assert.AreEqual(ErrorCodes.Cancelled, JobManager.CancelNow(record).Code);
+            Assert.IsNull(record.Message);
+            record.Phase = EvalService.Running;
+            Assert.IsFalse(JobManager.CanCancelBeforeStart(record));
+            record.Method = "vrc.upload";
+            record.Phase = "compile";
+            Assert.IsFalse(JobManager.CanCancelBeforeStart(record));
+            Assert.IsNull(JobManager.CancelNow(record));
+        }
+
+        [Test]
+        public void CancellingAnExecutingEvalKeepsTheWarningInItsRecord()
+        {
+            const string warning =
+                "Cancelled while its code was running. Code that waits goes on by itself and can still change the project. " +
+                "Look at the project before you run it again.";
+            JobManager.PersistedJob job = Job(0, 0, JobState.Running);
+            JobRecord record = job.Record;
+            record.Phase = EvalService.Running;
+            record.Message = "executing";
+            ErrorObj error = JobManager.CancelNow(record);
+            Assert.AreEqual(ErrorCodes.Cancelled, error.Code);
+            Assert.IsFalse(record.CancelledDuringEval);
+            record.State = JobState.Cancelled;
+            Assert.IsTrue(record.CancelledDuringEval);
+            Assert.AreEqual(warning, (string)Packed(job)["jobs"][0]["record"]["message"]);
         }
 
         [Test]

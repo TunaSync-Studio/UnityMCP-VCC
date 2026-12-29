@@ -77,9 +77,11 @@ describe("server/plugin feature contract", () => {
       "WorldAiUsage.ExistingWorldRefusal(",
       "NewPrivateWorldData(dataType, objectName, thumbnailPath, aiUsage)",
       "File.Exists(thumbnailPath)",
+      "?? OtherThanPermitted(subject, Subject(ctx.Params, target, content));",
       "string notReady = ScriptsRefusal();",
       "WorldRefusals(descriptor) : AvatarBuildErrors.Of(content)",
       "WorldBuilderRefusal(builder) ?? SdkListRefusal(builder, descriptor)",
+      "McpEditorInfo.ThrowIfDisabled();",
     ]) {
       const at = src.indexOf(check, realUpload);
       expect(at, check).toBeGreaterThan(realUpload);

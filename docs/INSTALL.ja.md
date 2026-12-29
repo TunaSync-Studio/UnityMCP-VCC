@@ -2,113 +2,164 @@
 
 [English version](INSTALL.md)
 
-2 つの部品で動きます: Unity **パッケージ** (プロジェクト側) と小さな
-**MCP サーバー** (AI クライアント側)。それぞれ 1 コマンド / 1 リポジトリ登録
-+ エディタでの初回同意クリック 1 回です。
+先にバックアップを取り、Unity でプロジェクトを閉じて、入れ方を 1 つ選びます。
 
-> **要件 / 状態**: Windows・Unity **2022.3** (2022.3.22f1 で検証)・Node.js 20.19+。
-> このツールは AI にエディタ内で任意の C# を実行させます — 必ずバージョン管理
-> 下のプロジェクトで使ってください。実アップロード (`vrc_upload`) は二重ゲート
-> (`confirm:true` **+** 人の許可) です。画面共有中は
-> `UNITY_MCP_STREAM_MODE=1` で破壊系・公開系をロックできます
-> (`docs/STREAMING.md`)。README の「インストール前に」も読んでください。
+> Windows・Unity **2022.3** (2022.3.22f1 で検証)・Node.js 20.19 以上が必要です。
+> AI は任意の C# を実行できます。変更履歴を残してください。実アップロード (`vrc_upload`) は二重ゲート
+> (`confirm:true` **+** 人の許可) です。
+> [画面共有の前に](STREAMING.md) · [安全のために](../README.ja.md)
 
 ## 1. Unity パッケージ
 
-### VCC / ALCOM (VRChat クリエイター — 推奨)
-
-リポジトリを 1 回追加:
+VCC または ALCOM で次の URL を使います。
 
 ```
 https://tunasync-studio.github.io/UnityMCP-VCC/vpm/index.json
 ```
 
-VCC: Settings > Packages > Add Repository → URL を貼り付け。
-その後、任意のプロジェクトの Manage Project で **TunaSync Unity MCP** を
-インストール。
+**VCC**
 
-### 素の Unity (UPM git URL — VCC 不要)
+1. リポジトリ一覧で **TunaSync VPM** が有効か確認します。なければパッケージ設定に
+   URL を追加するか、[VCC に追加するボタン](https://tunasync-studio.github.io/UnityMCP-VCC/) を押して登録します。
+2. プロジェクトごとにパッケージ一覧を開き、**TunaSync Unity MCP** を追加します。
+   導入済みの版を確認します。
 
-Package Manager → `+` → *Add package from git URL*:
+**[ALCOM](https://vrc-get.anatawa12.com/alcom/)**
+
+1. ALCOM のリポジトリ一覧で **TunaSync VPM** を探し、なければ URL を追加します。
+   有効になっているか確認します。
+2. 対象のプロジェクトを選び、**TunaSync Unity MCP** を追加します。
+   保留中の変更を適用し、導入済みの版を確認します。
+
+<details><summary>VCC を使わず Unity に入れる場合 (Git URL)</summary>
+
+コマンドプロンプトで `git --version` を確認します。Unity から [Git 2.14.0 以上](https://docs.unity3d.com/2022.3/Documentation/Manual/upm-ui-giturl.html)
+を使えるように、Git の導入や PATH の変更後は Unity Hub と Unity を起動し直します。
+プロジェクトを開き、Package Manager で Git URL からパッケージを追加します。
 
 ```
 https://github.com/TunaSync-Studio/UnityMCP-VCC.git?path=/package/com.tunasync.unity-mcp
 ```
 
+更新は Package Manager で行います。更新の項目がなければ同じ URL をもう一度追加します。
+
+</details>
+
 ### 初回起動
 
-パッケージが最初に読み込まれると、1 回だけダイアログが出ます:
-「このプロジェクトで MCP ブリッジを有効にしますか?」→ **有効にする** (英語表示
-では **Enable**) をクリック。そのプロジェクトではこれが唯一のクリックです
-(同意はユーザー × プロジェクト単位)。以後はエディタと一緒に静かに起動します。
+Unity でプロジェクトを開き、確認画面を読んで、同意する場合は **有効にする** (Enable)
+を押します。選択はユーザーとプロジェクトごとに記録され、有効なら次回から自動で接続を受け付けます。
 
-- 後から変更: `Tools > TunaSync Unity MCP > Creator Console` (即時有効/停止ボタン・
-  日本語表示切替もここ) またはプロジェクト直下に `UnityMCP.disabled` を置く。
-- CI / ヘッドレス: 環境変数 `UNITY_MCP_AUTOCONSENT=1`。
+**有効にする** と **停止** は Unity との接続を切り替えます。接続前や停止中も AI は
+レシピの検索、VCC の確認、`vrc-get` でのパッケージ変更、Unity の起動や終了ができます。
+**強制終了すると未保存の作業が失われることがあります。**
+
+- `Tools > TunaSync Unity MCP > Creator Console` の **停止** で接続を切れます。
+  プロジェクト直下に `UnityMCP.disabled` を置いても停止します。Unity が応答できる間は
+  1 秒ごとに、また書き込みの直前にも確認します。実行中のコードは変更を続けることがあります。
+  ファイルを自分で削除した場合も、再開には **有効にする** を押してください。表示言語もここで切り替えられます。
+
+<details><summary>自動テストの場合</summary>
+
+画面なしで起動する時は、先に画面ありで有効にし、一度閉じます。
+自動テスト用の複製では、その Unity だけに `UNITY_MCP_AUTOCONSENT=1` を設定できます。
+画面の有無にかかわらず、初回に「有効」を**記録します**。以前の拒否や停止用ファイルは
+優先されます。普段使うアカウント全体には設定しないでください。
+
+</details>
 
 ## 2. MCP サーバー (AI クライアント側)
 
-Node.js 20.19 以上が必要です。
+Unity と同じ PC の**コマンドプロンプト**で、1 行ずつ実行します。
 
-**Claude Code**
-
-```bash
-claude mcp add unity-mcp -- npx -y tunasync-unity-mcp
+```text
+node --version
+npx --version
 ```
 
-**OpenAI Codex CLI**
+Node.js 20.19 以上と npx の版を確認します。古い時や見つからない時は
+[Node.js LTS](https://nodejs.org/ja/download) を npm と一緒に入れ、端末と AI を開き直して
+再確認します。初回は `npx` がサーバーを取得することがあります。PowerShell で
+`npx.ps1` が使えない時は `npx.cmd` を使います。
 
-```bash
+**アプリを 1 つ**選びます。Creator Console からもコピーできます。既存のファイルは
+控えを取り、ほかの設定を残して保存し、アプリや拡張を起動し直します。
+
+<details><summary>Claude Code</summary>
+
+コマンドプロンプトで次の 1 行を 1 回だけ実行し、Claude Code を起動し直します。
+`--scope user` を付けると、どのフォルダーで起動しても使えます。
+別の Unity プロジェクトも編集できます。
+
+```text
+claude mcp add --scope user unity-mcp -- npx -y tunasync-unity-mcp
+```
+
+</details>
+
+<details><summary>Codex (CLI・デスクトップ・IDE)</summary>
+
+**Unity と同じ Windows PC、同じユーザー**で、コマンドかファイルの一方を使います。
+**CLI** の新規登録はコマンドプロンプトで行います。
+
+```text
 codex mcp add unity-mcp -- npx -y tunasync-unity-mcp
 ```
 
-ChatGPT デスクトップアプリ・Codex CLI・Codex IDE 拡張は同じ MCP 設定を
-共有します。デスクトップ / IDE では **Settings > MCP servers > Add server**
-から **STDIO** を選び、command=`npx`、arguments=`-y`,
-`tunasync-unity-mcp` として保存後に再起動してください。NDMF / アップロードの
-長い待機を行う場合は、`~/.codex/config.toml` に生成された
-`[mcp_servers.unity-mcp]` テーブルへ `tool_timeout_sec = 1300` を追加できます。
-待機がタイムアウトしてもジョブは継続し、`job_status` で確認できます。
+**デスクトップ**ではこの PC の Codex を使い、**IDE 拡張**でもこの PC を選びます。
+ファイルで設定する場合は `%USERPROFILE%\.codex\config.toml` に次の設定を追加します。
+同じ見出しがあればその中を直します。
 
-**Claude Desktop** — `claude_desktop_config.json`:
+```toml
+[mcp_servers.unity-mcp]
+command = "npx"
+args = ["-y", "tunasync-unity-mcp"]
+```
+
+長い処理には `tool_timeout_sec = 1300` を追加できます。
+時間切れの時は再実行前に `job_status` を確認します。
+
+</details>
+
+<details><summary>Claude Desktop</summary>
+
+`%APPDATA%\Claude\claude_desktop_config.json` を開きます。例を丸ごと使うのは新規作成時だけです。
+`mcpServers` 内の `unity-mcp` だけを追加または更新し、項目はカンマで区切ります。
+アプリは完全に終了してから開き直します。
 
 ```json
 { "mcpServers": { "unity-mcp": {
     "command": "npx", "args": ["-y", "tunasync-unity-mcp"] } } }
 ```
 
-**Cursor / その他の MCP クライアント**: 同じコマンド
-(`npx -y tunasync-unity-mcp`、stdio トランスポート)。
+</details>
 
-Creator Console のクライアント別設定ボタンで Codex / Claude / Cursor 用の設定を
-クリップボードに取れます。
+<details><summary>Cursor</summary>
 
-MCPセッションを起動せずに、読み取り専用のローカル事前診断もできます:
+作業フォルダーの `.cursor/mcp.json` と全体用の `%USERPROFILE%\.cursor\mcp.json` の
+**どちらか一方**を使います。なければ作成します。`mcpServers` 内の `unity-mcp` だけを追加または更新します。
 
-```bash
-npx -y tunasync-unity-mcp doctor
+```json
+{ "mcpServers": { "unity-mcp": {
+    "type": "stdio", "command": "npx", "args": ["-y", "tunasync-unity-mcp"] } } }
 ```
 
-自動化用JSONは`--json`、ローカルのプロジェクト名/pathまで確認する場合だけ
-`--verbose`を付けます。既定出力はそれらを省き、registry tokenは常に出しません。
+</details>
+
+ほかのアプリは方式を stdio、コマンドを `npx` とし、引数に `-y` と `tunasync-unity-mcp` を別々に入れます。
 
 ## 3. 使う
 
-1. Unity プロジェクトを開く (ブリッジは自動起動 — 気になるなら
-   `Tools > TunaSync Unity MCP > Creator Console`)。
-2. AI に話しかけるだけ。`unity_health_check` で接続確認。以降:
-   `execute_editor_command` (エディタ内で C# 実行)、`get_editor_state`、
-   `scene_query`、`camera_capture`、`find_recipe` (412 本のレシピ。名前で
-   実行できる C# と説明)、VRChat プロジェクトなら `vrc_avatar_audit`、`ndmf_bake_run`、
-   `vrc_upload {dry_run:true}`。
-3. **エディタを起動していなくても** `vcc_project` (プロジェクト一覧・
-   パッケージ確認) と `vpm_manage` (パッケージの追加/更新・プロジェクト作成) は
-   動きます。`vpm_manage` には [vrc-get](https://github.com/vrc-get/vrc-get) が
-   必要です。VRChat の Unity 6 ベータ SDK を使うプロジェクトでは、1.10.0-beta.1
-   以降を使ってください。
+編集前に `unity_health_check` でパスを確認します。複数開いている場合は
+`project` にプロジェクトのフォルダーのフルパスを指定します。
 
-エディタの起動順は問いません — サーバーが起動中のエディタを自動発見します
-(複数プロジェクト同時も可。`project` パラメータで選択)。
+- Unity では `execute_editor_command` (C#)、`get_editor_state`、`scene_query`、
+  `camera_capture`、VRChat では `vrc_avatar_audit`、`ndmf_bake_run`、
+  `vrc_upload {dry_run:true}` が使えます。
+- Unity を閉じても `find_recipe` でコードと説明を検索できます。
+  Unity で名前を指定して実行できるのは C# 付きのレシピだけです。
+- `vcc_project` で VCC の情報を確認できます。`vpm_manage` でのパッケージ変更には [vrc-get](https://github.com/vrc-get/vrc-get)
+  (Unity 6 ベータ SDK では 1.10.0-beta.1 以上) が必要です。
 
 ## つながらない時
 
@@ -117,28 +168,39 @@ AI に `unity_health_check` を頼むか、`npx -y tunasync-unity-mcp doctor` �
 
 - **まだ有効にしていない**: Unity に出ている画面で **有効にする** を押すか、
   `Tools > TunaSync Unity MCP > Enable For This Project` を選びます。
-- **メニューに `Tools > TunaSync Unity MCP` が無い**: このプロジェクトにパッケージが
-  入っていない (VCC > Manage Project で追加)、またはスクリプトにコンパイルエラーが
-  あります。エラーがあると、Unity は新しいプラグインを読み込みません。Console の
-  赤いエラーを先に直してください。
+- **停止中** の場合は `Tools > TunaSync Unity MCP > Creator Console` で **有効にする** を押します。
+- **`Tools > TunaSync Unity MCP` がない時**は読み込みを待ち、Console のスクリプトの
+  エラーを直し、下の手順でこのプロジェクトのパッケージを確認します。
+- **`PLUGIN_UPDATE_REQUIRED`** はプラグインに必要な機能がないという意味です。
 - **Unity が確認の画面を出している / まだ読み込み中**: 答えるか、終わるのを待ちます。
 - **AI がツールを知らない**: サーバーを登録したあと、AI クライアントを再起動します。
 
+### 手元での点検結果
+
+`doctor` の `unity` 行を見ます。`[WARN]` は要確認です。コマンドが成功しても
+Unity に接続できていない場合があります。`[FAIL]` は表示された問題を直します。
+指定したプロジェクトが見つからない時は、開いているものを確認します。
+AI からの接続は `unity_health_check` で確かめます。
+
+端末での点検にはその端末の設定が使われます。JSON は `--json` で出せます。
+`--verbose` は名前やパスが出るので、画面共有中は使わないでください。認証用の鍵は表示されません。
+
 ## 更新のしかた
 
-両方を更新して、同じリリースにそろえます。
+1. プロジェクトごとに、入れた時と同じ方法で**パッケージを新しくします**。
+   - VCC または ALCOM: プロジェクトのパッケージ一覧で TunaSync Unity MCP を更新し、変更を適用します。
+   - Git URL: Package Manager で更新するか、同じ URL を再度追加します。
+   - 手元の `file:`: 保存してプロジェクトを閉じ、新しいパッケージのフォルダーを `-PackagePath` に
+     指定して [導入スクリプト](../README.ja.md#インストール) を再実行します。
+2. Unity に戻って読み込みを待ち、AI アプリを起動し直します。`npx` は、ふつうは新しい
+   サーバーを自動で取得します。
+3. AI に `unity_health_check` を頼み、`server.version` と `project.pluginVersion` が同じか
+   確かめます。Unity が更新前の版なら、保存して開き直し、再確認します。
 
-1. **Unity パッケージ**: VCC → Manage Project → **TunaSync Unity MCP** を更新。
-   Unity を開いたまま更新した時は、Unity の画面を 1 度クリックします。そこで新しい版に
-   入れ替わります。
-2. **サーバー**: MCP クライアントのセッションを再起動または再接続 (Claude Code は
-   `/mcp` reconnect)。このとき `npx` が最新版を取ってきます。
-
-MCP クライアントはツール一覧を**クライアントセッションの接続時に 1 回だけ**
-取得します。再起動しないと古いツール説明を使い続け、新しいパラメータが
-「Input validation error」で弾かれることがあります。`unity_health_check` は
-`server:{version, build, pid, startedAt}` とプラグインの版を返すので、どのビルドが
-応答したかは常に確認できます。
+**`npx` のサーバーが古いままの時だけ**、登録済みの設定で `-y` の次の引数を
+`tunasync-unity-mcp@X.Y.Z` に変えます。`X.Y.Z` はプラグインと同じ版です。
+指定した版は更新のたびに直します。通常は指定しません。サーバーをソースから作った場合は、
+同じ版のソースで作り直します。どちらも AI アプリを起動し直して再確認します。
 
 ## セキュリティモデル
 
@@ -153,8 +215,7 @@ MCP クライアントはツール一覧を**クライアントセッション�
   接続できません (あなた自身のユーザーや管理者として動くプロセスはその
   ファイルを読めます。トークン不要の HTTP ヘルスピークは意図的に読み取り専用の
   状態 JSON をローカルの任意プロセスへ返します)。
-- AI がエディタで C# を実行できるのは、**あなたがそのプロジェクトでブリッジを
-  有効化し、自分で MCP クライアントを設定した後**だけです。
+- この接続を通して C# を実行するには、接続を有効にする必要があります。
 
 ## 実 VRChat アップロードの許可
 

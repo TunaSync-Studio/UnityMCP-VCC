@@ -74,6 +74,8 @@ export class LogRing {
   /** Plugin entries in the ring. The time is needed: ids restart with every domain reload. */
   private readonly known = new Set<string>();
   private seq = 0;
+  /** IDs through this one have already been available to callers as cursors. */
+  private published = 0;
   private total = 0;
 
   constructor(private readonly capacity: number = LOG_RING_CAPACITY) {}
@@ -84,6 +86,7 @@ export class LogRing {
   }
 
   get lastId(): number {
+    this.published = this.seq;
     return this.seq;
   }
 
@@ -91,9 +94,14 @@ export class LogRing {
     return this.entries.length;
   }
 
-  /** One live event; null when the plugin's buffer already brought it. */
+  /** One live event; null when the plugin's buffer already brought it, or when it comes too late. */
   push(data: unknown): LogEntry | null {
     const entry = this.add(data);
+    if (entry !== null && this.entries.length > this.capacity && inTime(entry, this.entries[0]!) < 0) {
+      // Older than everything in a full ring: a newer one must not make room for it.
+      this.forget(this.entries.pop()!);
+      return null;
+    }
     this.trim();
     return entry;
   }
@@ -106,10 +114,18 @@ export class LogRing {
   merge(answer: unknown): void {
     const list = (answer as { entries?: unknown } | null | undefined)?.entries;
     if (!Array.isArray(list)) return;
-    const before = this.entries.length;
     for (const data of list) this.add(data);
-    if (this.entries.length === before) return;
-    this.entries.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+    // Live events can beat their snapshot. Give the combined, deduplicated
+    // batch its IDs in display order, leaving earlier callers' cursors alone.
+    const start = this.entries.findIndex((e) => e.id > this.published);
+    if (start === -1) return;
+    const batch = this.entries.splice(start);
+    batch.sort(inTime);
+    let id = this.seq - batch.length;
+    for (const entry of batch) {
+      entry.id = ++id;
+      this.entries.push(entry);
+    }
     this.trim();
   }
 
@@ -145,9 +161,11 @@ export class LogRing {
 
   private trim(): void {
     if (this.entries.length <= this.capacity) return;
-    for (const old of this.entries.splice(0, this.entries.length - this.capacity)) {
-      if (old.pluginId !== undefined) this.known.delete(keyOf(old.pluginId, old.ts));
-    }
+    this.entries.splice(0, this.entries.length - this.capacity).forEach((old) => this.forget(old));
+  }
+
+  private forget(old: LogEntry): void {
+    if (old.pluginId !== undefined) this.known.delete(keyOf(old.pluginId, old.ts));
   }
 
   query(q: LogQuery = {}): LogEntry[] {
@@ -162,6 +180,7 @@ export class LogRing {
       filtered = filtered.filter((_, i) => hits[i]);
     }
     const count = q.count !== undefined && q.count > 0 ? q.count : 100;
+    this.published = this.seq;
     return filtered.slice(-count);
   }
 
@@ -169,6 +188,10 @@ export class LogRing {
     this.entries.length = 0;
     this.known.clear();
   }
+}
+
+function inTime(a: LogEntry, b: LogEntry): number {
+  return a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : (a.pluginId ?? 0) - (b.pluginId ?? 0);
 }
 
 function keyOf(pluginId: number, ts: string): string {

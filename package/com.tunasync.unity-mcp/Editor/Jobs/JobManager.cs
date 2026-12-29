@@ -50,6 +50,9 @@ namespace TunaSync.UnityMCP.Editor
         [JsonProperty("result", NullValueHandling = NullValueHandling.Ignore)] public JToken Result;
         [JsonProperty("error", NullValueHandling = NullValueHandling.Ignore)] public ErrorObj Error;
         [JsonProperty("reloadCount")] public int ReloadCount;
+
+        internal bool CancelledDuringEval =>
+            State == JobState.Cancelled && Method == "eval.run" && Phase == EvalService.Running;
     }
 
     /// <summary>Handed to executors. Report() is safe from any thread.</summary>
@@ -91,6 +94,9 @@ namespace TunaSync.UnityMCP.Editor
         private const string BlobKey = "TunaSync.UnityMCP.Jobs.v1";
         private const int MaxTerminalKept = 20;
         internal const int MaxBlobChars = 256 * 1024;
+        internal const string EvalCancelled =
+            "Cancelled while its code was running. Code that waits goes on by itself and can still change the project. " +
+            "Look at the project before you run it again.";
         private static readonly long ThrottleTicks = TimeSpan.TicksPerSecond; // 1/s
 
         private sealed class JobEntry
@@ -182,6 +188,23 @@ namespace TunaSync.UnityMCP.Editor
             return jobId;
         }
 
+        // A reload may happen before the compiler observes the token. Close and
+        // persist the job now, while we know that no user code has run.
+        internal static bool CanCancelBeforeStart(JobRecord record) =>
+            record.State == JobState.Pending ||
+            (record.Method == "eval.run" && record.Phase != EvalService.Running);
+
+        // A snippet has no cancellation token of its own. Stop waiting for it now.
+        // Other running executors report their outcome at their next checkpoint.
+        internal static ErrorObj CancelNow(JobRecord record)
+        {
+            if (CanCancelBeforeStart(record))
+                return ErrorObj.Make(ErrorCodes.Cancelled, "job cancelled before start");
+            if (record.Method != "eval.run") return null;
+            record.Message = EvalCancelled;
+            return ErrorObj.Make(ErrorCodes.Cancelled, EvalCancelled);
+        }
+
         /// <summary>MAIN thread (handler). True when a non-terminal job was signalled.</summary>
         public static bool Cancel(string jobId)
         {
@@ -189,23 +212,15 @@ namespace TunaSync.UnityMCP.Editor
             if (string.IsNullOrEmpty(jobId) || !_jobs.TryGetValue(jobId, out entry)) return false;
             if (JobState.IsTerminal(entry.Record.State)) return false;
 
-            if (entry.Record.State == JobState.Pending)
-            {
-                // Not started yet: terminal now; the queued RunJobAsync will no-op.
-                try { entry.Cts.Cancel(); } catch { }
-                SetTerminal(entry, JobState.Cancelled, null,
-                    ErrorObj.Make(ErrorCodes.Cancelled, "job cancelled before start"));
-                return true;
-            }
-
-            // Running: signal; state flips to cancelled when Run observes the token.
+            ErrorObj error = CancelNow(entry.Record);
             try { entry.Cts.Cancel(); } catch { }
+            if (error != null) SetTerminal(entry, JobState.Cancelled, null, error);
             return true;
         }
 
         /// <summary>
         /// MAIN thread. Signals every non-terminal job and immediately closes
-        /// pending jobs. Used by the human kill switch before transport stop.
+        /// pending jobs and evals. Used by the human kill switch before transport stop.
         /// </summary>
         public static int CancelAll()
         {
@@ -390,6 +405,12 @@ namespace TunaSync.UnityMCP.Editor
         {
             JobRecord record = entry.Record;
             if (JobState.IsTerminal(record.State)) return; // cancelled while queued
+            if (McpEditorInfo.CheckDisabledMarker())
+            {
+                SetTerminal(entry, JobState.Cancelled, null,
+                    ErrorObj.Make(ErrorCodes.Cancelled, McpEditorInfo.DisabledMessage));
+                return;
+            }
 
             if (!resume)
             {
@@ -413,8 +434,9 @@ namespace TunaSync.UnityMCP.Editor
             {
                 if (entry.Cts.IsCancellationRequested)
                 {
+                    // Cancel() gets here before it closes the job itself.
                     SetTerminal(entry, JobState.Cancelled, null,
-                        ErrorObj.Make(ErrorCodes.Cancelled, "job cancelled."));
+                        CancelNow(record) ?? ErrorObj.Make(ErrorCodes.Cancelled, "job cancelled."));
                 }
                 else
                 {
@@ -525,30 +547,30 @@ namespace TunaSync.UnityMCP.Editor
         private static void DropOldResults(PersistedBlob blob, int length)
         {
             const int small = 1024;
-            const int note = 128; // more than the text in its place
             List<PersistedJob> jobs = new List<PersistedJob>(blob.Jobs);
             jobs.Sort((a, b) => string.CompareOrdinal(b.Record.UpdatedAt, a.Record.UpdatedAt));
-            int[] lengths = new int[jobs.Count];
+            JobRecord[] reduced = new JobRecord[jobs.Count];
+            int[] savings = new int[jobs.Count];
             int room = MaxBlobChars - length;
-            for (int i = 0; i < lengths.Length; i++)
+            for (int i = 0; i < jobs.Count; i++)
             {
-                lengths[i] = Protocol.Serialize(new object[] { jobs[i].Record.Result, jobs[i].Record.Error }).Length;
-                if (lengths[i] > small) room += lengths[i] - note;
-            }
-            for (int i = 0; i < lengths.Length; i++)
-            {
-                if (lengths[i] <= small) continue;
-                if (lengths[i] - note <= room)
-                {
-                    room -= lengths[i] - note;
-                    continue;
-                }
-                JobRecord record = StrippedClone(jobs[i].Record);
+                JobRecord original = jobs[i].Record;
+                int size = Protocol.Serialize(new { original.Result, original.Error }).Length;
+                if (size <= small) continue;
+                JobRecord record = StrippedClone(original);
                 record.Result = new JObject
                 {
-                    ["dropped"] = lengths[i] + " characters were too long to keep over a script reload",
+                    ["dropped"] = size + " characters were too long to keep over a script reload",
                 };
-                jobs[i].Record = record;
+                reduced[i] = record;
+                savings[i] = Math.Max(0, size - Protocol.Serialize(new { record.Result, record.Error }).Length);
+                room += savings[i];
+            }
+            for (int i = 0; i < jobs.Count; i++)
+            {
+                if (savings[i] == 0) continue;
+                if (savings[i] <= room) room -= savings[i];
+                else jobs[i].Record = reduced[i];
             }
         }
 
@@ -571,6 +593,10 @@ namespace TunaSync.UnityMCP.Editor
 
         private static JobRecord StrippedClone(JobRecord r)
         {
+            // Upload safety advice is appended to the end of an error.
+            string message = r.Error?.Message;
+            if (message != null && message.Length > 1024)
+                message = message.Substring(0, 512) + " [truncated] " + message.Substring(message.Length - 384);
             return new JobRecord
             {
                 JobId = r.JobId,
@@ -583,7 +609,7 @@ namespace TunaSync.UnityMCP.Editor
                 StartedAt = r.StartedAt,
                 UpdatedAt = r.UpdatedAt,
                 Result = null, // stripped to fit the blob cap
-                Error = r.Error == null ? null : ErrorObj.Make(r.Error.Code, r.Error.Message, r.Error.Retryable),
+                Error = r.Error == null ? null : ErrorObj.Make(r.Error.Code, message, r.Error.Retryable),
                 ReloadCount = r.ReloadCount,
             };
         }

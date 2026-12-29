@@ -2,19 +2,130 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 
 namespace TunaSync.UnityMCP.Editor.Tests
 {
     public sealed class McpUiModelTests
     {
+        private static string CopiedText(string text, string project = "", string home = "")
+        {
+            var diagnostic = new Diagnostic { Text = text };
+            JObject copy = JObject.Parse(McpUiModel.DiagnosticsJson(new[] { diagnostic }, project, home));
+            Assert.AreEqual(text, diagnostic.Text, "only the copy changes");
+            return (string)copy["diagnostics"][0]["text"];
+        }
+
+        [TestCase(@"C:\A.dll and D:\Users\山田 太郎\B.dll", @"C:\A.dll and D:\Users\****\B.dll")]
+        [TestCase(@"\\?\C:\Users\Example Name\Tools.dll and d:/Users/別の 人/A.cs",
+                  @"\\?\C:\Users\****\Tools.dll and d:/Users/****/A.cs")]
+        [TestCase(@"/Users/山田 太郎/A.cs and /home/Example Name\B.cs", @"/Users/****/A.cs and /home/****\B.cs")]
+        [TestCase(@"//?/D:/users\山田 太郎/B.cs", @"//?/D:/users\****/B.cs")]
+        [TestCase(@"'/home/Example Name'", @"'/home/****'")]
+        [TestCase(@"C:\Users\O'Brien\Library", @"C:\Users\****\Library")]
+        public void CopiedMessagesHideOnlyTheUserName(string paths, string expected)
+        {
+            Assert.AreEqual("error CS0006: " + expected + "\nnot found",
+                CopiedText("error CS0006: " + paths + "\nnot found"));
+        }
+
         [Test]
-        public void CodexPresetContainsCliAndLongJobToml()
+        public void TheProjectComesBeforeItsParentHomeFolder()
+        {
+            const string project = "C:/Users/Example/My Avatar (PC)";
+            const string home = @"C:\Users\Example";
+            const string message = @"c:\Users\Example/My Avatar (PC)\Assets\A.cs(1,2): error in C:/Users/Example/Lib
+\\?\C:\Users\Example\My Avatar (PC)\Users\Scripts\D.cs
+Also C:\Users\Example Name\B.cs and C:\Users\Example\My Avatar (PC)2\C.cs";
+            Assert.AreEqual(@"[project]\Assets\A.cs(1,2): error in [home]/Lib
+\\?\[project]\Users\Scripts\D.cs
+Also C:\Users\****\B.cs and [home]\My Avatar (PC)2\C.cs", CopiedText(message, project, home));
+        }
+
+        [Test]
+        public void OtherPathsOptionsAndErrorReasonsStayInCopiedMessages()
+        {
+            const string message = @"Assets/服 (PC)/A.cs(1,2): error CS0227: use /unsafe. See https://example.org/home/help
+Metadata file '\\Example\support files\Tools.dll' or 'd:/Example/Tools.dll' could not be found";
+            Assert.AreEqual(message, CopiedText(message));
+            Assert.IsNull(CopiedText(null));
+        }
+
+        [Test]
+        public void AFailedMarkerWriteIsRetriedWithoutEnabling()
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName())).FullName;
+            try
+            {
+                string marker = Path.Combine(dir, "UnityMCP.disabled");
+                int calls = 0, enabled = 0;
+                bool saved = false;
+                int Stop() { calls++; return 3; }
+                void Disable()
+                {
+                    saved = McpMenu.StopAndMark(marker, Stop, out int signalled);
+                    Assert.AreEqual(3, signalled);
+                }
+                void Toggle(bool sessionStop) => McpMenu.ToggleMarker(marker, sessionStop, Disable, () => enabled++);
+
+                // Writing over a directory fails even as administrator.
+                Directory.CreateDirectory(marker);
+                Toggle(false);
+                Assert.IsFalse(saved);
+                Assert.AreEqual(1, calls);
+                Directory.Delete(marker);
+                Toggle(true);
+                Assert.IsTrue(saved);
+                Assert.IsTrue(File.Exists(marker));
+                Assert.AreEqual(2, calls);
+                Toggle(true);
+                Assert.IsFalse(File.Exists(marker));
+                Assert.AreEqual(0, enabled, "removing the file cannot lift a session stop");
+                Toggle(false);
+                Toggle(false);
+                Assert.AreEqual(1, enabled, "the ordinary toggle still works");
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+
+        [Test]
+        public void CodexPresetPastesOneCommandIntoTheTerminal()
         {
             string text = McpUiModel.ConfigText(McpClientPreset.Codex);
-            StringAssert.Contains("codex mcp add unity-mcp -- npx -y tunasync-unity-mcp", text);
-            StringAssert.Contains("[mcp_servers.unity-mcp]", text);
-            StringAssert.Contains("tool_timeout_sec = 1300", text);
+            Assert.AreEqual("codex mcp add unity-mcp -- npx -y tunasync-unity-mcp", text);
+        }
+
+        [Test]
+        public void ClaudeSetupDistinguishesTheCommandFromDesktopJson()
+        {
+            Assert.AreEqual("Claude Code", McpUiModel.PresetLabel(McpClientPreset.Claude));
+            Assert.AreEqual("claude mcp add --scope user unity-mcp -- npx -y tunasync-unity-mcp",
+                McpUiModel.ConfigText(McpClientPreset.Claude));
+            Assert.AreEqual("Claude Desktop", McpUiModel.PresetLabel(McpClientPreset.GenericJson));
+            StringAssert.DoesNotContain("UNITY_MCP_PROJECT", McpUiModel.ConfigText(McpClientPreset.GenericJson));
+        }
+
+        [Test]
+        public void EverySetupSaysWhereItGoes()
+        {
+            McpLang saved = McpLoc.Preference;
+            try
+            {
+                foreach (McpLang lang in new[] { McpLang.English, McpLang.Japanese })
+                {
+                    McpLoc.Preference = lang;
+                    string terminal = lang == McpLang.English ? "Command Prompt" : "コマンドプロンプト";
+                    StringAssert.Contains(terminal, McpUiModel.ConfigHint(McpClientPreset.Codex));
+                    StringAssert.Contains(terminal, McpUiModel.ConfigHint(McpClientPreset.Claude));
+                    StringAssert.Contains(@".cursor\mcp.json", McpUiModel.ConfigHint(McpClientPreset.Cursor));
+                    StringAssert.Contains("claude_desktop_config.json", McpUiModel.ConfigHint(McpClientPreset.GenericJson));
+                }
+            }
+            finally
+            {
+                McpLoc.Preference = saved;
+            }
         }
 
         [TestCase(2)]
@@ -22,10 +133,10 @@ namespace TunaSync.UnityMCP.Editor.Tests
         public void JsonPresetsContainStdioServer(int presetValue)
         {
             McpClientPreset preset = (McpClientPreset)presetValue;
-            string text = McpUiModel.ConfigText(preset);
-            StringAssert.Contains("\"mcpServers\"", text);
-            StringAssert.Contains("\"command\": \"npx\"", text);
-            StringAssert.Contains("tunasync-unity-mcp", text);
+            var config = JObject.Parse(McpUiModel.ConfigText(preset))["mcpServers"]["unity-mcp"];
+            Assert.AreEqual("npx", (string)config["command"]);
+            CollectionAssert.AreEqual(new[] { "-y", "tunasync-unity-mcp" }, config["args"].ToObject<string[]>());
+            Assert.AreEqual(preset == McpClientPreset.Cursor ? "stdio" : null, (string)config["type"]);
         }
 
         [Test]

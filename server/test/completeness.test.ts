@@ -2,7 +2,7 @@
 // P1-1 vpm upgrade mapping, P1-2 derived-cache clean + editor liveness gate.
 // The P0 items live plugin-side; their wire additions are exercised by the
 // existing eval/tool tests plus Unity EditMode coverage.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -109,6 +109,46 @@ describe("editor liveness gate (P1-2)", () => {
   afterEach(() => {
     if (saved === undefined) delete process.env.UNITY_MCP_REGISTRY_DIR;
     else process.env.UNITY_MCP_REGISTRY_DIR = saved;
+  });
+
+  it("stops cleanup when Unity starts between folder removals", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-clean-start-"));
+    try {
+      process.env.UNITY_MCP_REGISTRY_DIR = tmp;
+      const bee = path.join(tmp, "Library", "Bee");
+      const scripts = path.join(tmp, "Library", "ScriptAssemblies");
+      fs.mkdirSync(bee, { recursive: true });
+      fs.mkdirSync(scripts);
+      fs.writeFileSync(path.join(scripts, "keep.dll"), "live");
+      const remove = fs.promises.rm;
+      const removals = vi.spyOn(fs.promises, "rm").mockImplementationOnce(async (target, options) => {
+        await remove(target, options);
+        fs.writeFileSync(path.join(tmp, "live.json"), JSON.stringify({ projectPath: tmp, pid: process.pid }));
+      });
+      expect(await cleanDerivedLibrary(tmp)).toMatchObject({ cleaned: ["Library/Bee"], skipped: true });
+      expect(removals).toHaveBeenCalledTimes(1);
+      expect(removals).toHaveBeenCalledWith(bee, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+      expect(fs.readFileSync(path.join(scripts, "keep.dll"), "utf8")).toBe("live");
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a locked cache at its original path so the next cleanup can find it", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "unitymcp-clean-lock-"));
+    try {
+      process.env.UNITY_MCP_REGISTRY_DIR = tmp;
+      const bee = path.join(tmp, "Library", "Bee");
+      fs.mkdirSync(bee, { recursive: true });
+      vi.spyOn(fs.promises, "rm").mockRejectedValueOnce(new Error("locked"));
+      await expect(cleanDerivedLibrary(tmp)).rejects.toThrow("locked");
+      expect(fs.readdirSync(path.dirname(bee))).toEqual(["Bee"]);
+      expect((await cleanDerivedLibrary(tmp)).cleaned).toEqual(["Library/Bee"]);
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("flags a live pid, ignores dead pids and corrupt entries, matches paths loosely", () => {

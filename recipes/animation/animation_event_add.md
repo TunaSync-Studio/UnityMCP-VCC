@@ -25,6 +25,6 @@ if (!AssetDatabase.IsNativeAsset(clip)) return new { success = false, error = "t
 var events = AnimationUtility.GetAnimationEvents(clip).ToList();
 events.Add(new AnimationEvent { time = time, functionName = functionName });
 AnimationUtility.SetAnimationEvents(clip, events.OrderBy(e => e.time).ToArray());
-EditorUtility.SetDirty(clip); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(clip); AssetDatabase.SaveAssetIfDirty(clip);
 return new { success = true, clipPath, functionName, time, totalEvents = events.Count };
 ```

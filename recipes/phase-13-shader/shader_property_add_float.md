@@ -22,6 +22,6 @@ if (string.IsNullOrEmpty(name) || !(m.HasFloat(name) || m.HasInteger(name))) ret
 if (args["value"] == null) return new { success = false, error = "value required: a number" };
 float value = (float)args["value"];
 Undo.RecordObject(m, "MCP " + name); if (m.HasInteger(name)) m.SetInteger(name, Mathf.RoundToInt(value)); else m.SetFloat(name, value);
-EditorUtility.SetDirty(m); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m);
 return new { success = true, materialPath, name, value = m.HasInteger(name) ? m.GetInteger(name) : m.GetFloat(name) };
 ```

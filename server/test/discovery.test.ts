@@ -205,6 +205,17 @@ describe("discovery", () => {
     expect(code).toBe("PROJECT_AMBIGUOUS");
   });
 
+  it("a blank selector is none: it never leads past the configured project", () => {
+    cfg.projectSelector = "C:/P/Avatar";
+    writeEntry(tmp, "other.json", { projectPath: "C:/P/Other Project" });
+    expect(() => resolveProject(cfg)).toThrow(/PROJECT_NOT_FOUND/);
+    for (const blank of ["", " ", "\t"]) {
+      expect(() => resolveProject(cfg, blank)).toThrow(/PROJECT_NOT_FOUND/);
+    }
+    cfg.projectSelector = undefined;
+    expect(resolveProject(cfg, " ").projectPath).toBe("C:/P/Other Project");
+  });
+
   it("throws PROJECT_NOT_FOUND for an unmatched selector and an empty registry", () => {
     writeEntry(tmp, "a.json", { projectPath: "C:/Proj/A", projectName: "ProjA" });
     let code = "";

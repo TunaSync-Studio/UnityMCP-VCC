@@ -25,9 +25,8 @@ foreach (var path in AssetDatabase.FindAssets("", new[] { folder }).Select(Asset
 {
     var name = AssetDatabase.IsValidFolder(path) ? Path.GetFileName(path) : Path.GetFileNameWithoutExtension(path);
     if (!name.Contains(find)) continue;
-    var problem = AssetDatabase.RenameAsset(path, name.Replace(find, replace));
-    if (string.IsNullOrEmpty(problem)) renamed++; else failed.Add(path + ": " + problem);
+    var guid = AssetDatabase.GUIDFromAssetPath(path); var problem = AssetDatabase.RenameAsset(path, name.Replace(find, replace));
+    if (string.IsNullOrEmpty(problem)) { renamed++; AssetDatabase.SaveAssetIfDirty(guid); } else failed.Add(path + ": " + problem);
 }
-AssetDatabase.SaveAssets();
 return new { success = failed.Count == 0, folder, find, replace, renamed, failed };
 ```

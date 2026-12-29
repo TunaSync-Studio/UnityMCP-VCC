@@ -19,7 +19,8 @@ string clipPath = (string)args["clipPath"], outputPath = (string)args["outputPat
 var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(clipPath);
 if (clip == null) return new { success = false, error = "clipPath: no animation clip at '" + clipPath + "'" };
 if (string.IsNullOrEmpty(outputPath)) return new { success = false, error = "outputPath required" };
-if (File.Exists(outputPath) && !((bool?)args["overwrite"] ?? false)) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
+bool overwrite = args["overwrite"]?.Type == Newtonsoft.Json.Linq.JTokenType.Boolean && (bool)args["overwrite"];
+if (File.Exists(outputPath) && !overwrite) return new { success = false, error = outputPath + " exists already; give another name or overwrite: true" };
 var bindings = AnimationUtility.GetCurveBindings(clip).Concat(AnimationUtility.GetObjectReferenceCurveBindings(clip))
     .Select(b => new { b.path, type = b.type?.Name, property = b.propertyName, objects = b.isPPtrCurve }).ToList();
 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath)));

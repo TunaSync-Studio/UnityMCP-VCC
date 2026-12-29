@@ -7,7 +7,7 @@ category: ui-tmp
 tags: [unity, textmeshpro, ui, text, label, sign, font, japanese]
 params:
   - {name: action, type: string, required: false, desc: "enum: report|set|create - default report; create = put text at position"}
-  - {name: rootName, type: string, required: false, desc: "Name or path of an active object to stay below; empty = all open scenes, needed for set"}
+  - {name: rootName, type: string, required: false, desc: "Name or path of an active parent. Blank creates text at the scene root or reports all open scenes. Required for set."}
   - {name: fontPath, type: string, required: false, desc: "The TMP Font Asset, e.g. Assets/Fonts/MyFont SDF.asset; needed for set, else empty = TextMeshPro's default font"}
   - {name: text, type: string, required: false, desc: "For create: the text, also of several lines"}
   - {name: position, type: array, required: false, desc: "For create: [x, y, z] of the middle of the text, e.g. 1 cm in front of a wall"}
@@ -29,7 +29,7 @@ Vector3? Point(string key)
 double[] Say(Vector3 v) => new[] { Math.Round(v.x, 2), Math.Round(v.y, 2), Math.Round(v.z, 2) };
 GameObject Named(string n)
 {
-    if (string.IsNullOrEmpty(n)) return null;
+    if (string.IsNullOrWhiteSpace(n)) return null;
     var same = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None).Where(t => n.EndsWith(t.name, StringComparison.Ordinal)).Select(t => (t, p: "/" + AnimationUtility.CalculateTransformPath(t, null))).Where(x => x.p == n || x.p.EndsWith("/" + n, StringComparison.Ordinal)).ToArray();
     if (same.Length == 0) throw new ArgumentException("no active GameObject named '" + n + "' in the open scenes");
     if (same.Length > 1) throw new ArgumentException(same.Length + " active objects match '" + n + "', give the path of one: " + string.Join(", ", same.Take(5).Select(x => x.p)));
@@ -40,6 +40,7 @@ string At(Transform t) { var s = t.name; while ((t = t.parent) != null) s = t.na
 var type = T("TMPro.TMP_Text"); var fontType = T("TMPro.TMP_FontAsset"); string action = (string)args["action"] ?? "report", rootName = (string)args["rootName"], fontPath = (string)args["fontPath"];
 if (type == null || fontType == null) return new { success = false, error = "TextMeshPro is not in this project" };
 if (!new[] { "report", "set", "create" }.Contains(action)) return new { success = false, error = "action: report, set or create" };
+var root = Named(rootName);
 UnityEngine.Object Font() => string.IsNullOrEmpty(fontPath) ? null : AssetDatabase.LoadAssetAtPath(fontPath, fontType) ?? throw new ArgumentException("no TMP Font Asset at '" + fontPath + "'");
 if (action == "create")
 {
@@ -57,13 +58,15 @@ if (action == "create")
     var go = new GameObject(new string(text.Where(c => !char.IsControl(c) && c != '/').Take(20).ToArray())); Undo.RegisterCreatedObjectUndo(go, "MCP text"); var label = Undo.AddComponent(go, T("TMPro.TextMeshPro"));
     void Set(string n, object v) => type.GetProperty(n).SetValue(label, v); object Get(string n) => type.GetProperty(n).GetValue(label);
     if (given != null) Set("font", given); Set("text", text); Set("fontSize", ((float?)args["height"] ?? 0.1f) * 10); Set("color", stored); Set("alignment", Enum.Parse(type.GetProperty("alignment").PropertyType, "Center"));
-    var box = (RectTransform)go.transform; box.sizeDelta = (Vector2)type.GetMethod("GetPreferredValues", Type.EmptyTypes).Invoke(label, null) * 1.02f; box.SetPositionAndRotation(at.Value, Quaternion.Euler(0, (float?)args["rotationY"] ?? 0, 0));
+    var box = (RectTransform)go.transform;
+    if (root != null) Undo.SetTransformParent(box, root.transform, "MCP text");
+    box.sizeDelta = (Vector2)type.GetMethod("GetPreferredValues", Type.EmptyTypes).Invoke(label, null) * 1.02f; box.SetPositionAndRotation(at.Value, Quaternion.Euler(0, (float?)args["rotationY"] ?? 0, 0));
     var has = fontType.GetMethods().First(m => m.Name == "HasCharacters" && m.GetParameters().Length == 4); var call = new object[] { new string(text.Where(c => !char.IsControl(c)).ToArray()), null, true, true }; has.Invoke(Get("font"), call);
     var missing = new string(((uint[])call[1] ?? new uint[0]).Select(c => (char)c).Distinct().ToArray());
     return new { success = true, created = At(go.transform), position = Say(box.position), readFrom = Say(-box.forward), width = Math.Round(box.sizeDelta.x, 2), height = Math.Round(box.sizeDelta.y, 2), font = ((UnityEngine.Object)Get("font")).name, notInTheFont = missing == "" ? null : missing, imported = imported ? own : null, colorInTheInspector = (Color32)stored is Color32 s && (Color32)color is Color32 w && (s.r != w.r || s.g != w.g || s.b != w.b) ? "#" + ColorUtility.ToHtmlStringRGB(stored) + ", so that it looks like " + html : null,
         note = missing == "" ? null : "These characters are boxes here. font_asset_create makes a font that has them. VRChat draws them in worlds with a font of its own, if the TMP Settings of the project list no Fallback Font Assets." };
 }
-var root = Named(rootName); if (root == null && action == "set") return new { success = false, error = "rootName required for set" };
+if (root == null && action == "set") return new { success = false, error = "rootName required for set" };
 var texts = (root != null ? root.GetComponentsInChildren(type, true) : UnityEngine.Object.FindObjectsByType(type, FindObjectsInactive.Include, FindObjectsSortMode.None).Cast<Component>()).ToList(); var prop = type.GetProperty("font"); int changed = 0;
 if (action == "set")
 {

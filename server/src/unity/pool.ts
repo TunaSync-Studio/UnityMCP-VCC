@@ -20,8 +20,8 @@ const LOG_FETCH_TIMEOUT_MS = 10_000;
 interface PooledClient {
   client: UnityClient;
   logs: LogRing;
-  /** Adds what the plugin has buffered to `logs`. Connects if need be. */
-  syncLogs: () => Promise<void>;
+  /** Adds the plugin's buffer to `logs`. Returns true if Unity shortened the reply. */
+  syncLogs: () => Promise<boolean>;
 }
 
 export interface PooledProject extends PooledClient {
@@ -30,8 +30,8 @@ export interface PooledProject extends PooledClient {
 }
 
 /** Callers that come while a run is still going share it. */
-function shared(run: () => Promise<void>): () => Promise<void> {
-  let current: Promise<void> | null = null;
+function shared<T>(run: () => Promise<T>): () => Promise<T> {
+  let current: Promise<T> | null = null;
   return () =>
     (current ??= run().finally(() => {
       current = null;
@@ -103,16 +103,18 @@ export class ProjectPool {
       });
       const syncLogs = shared(async () => {
         try {
-          logs.merge(
-            await client.call(
-              "logs.get",
-              { count: LOG_RING_CAPACITY },
-              { timeoutMs: LOG_FETCH_TIMEOUT_MS },
-            ),
+          const answer = await client.call(
+            "logs.get",
+            { count: LOG_RING_CAPACITY },
+            { timeoutMs: LOG_FETCH_TIMEOUT_MS },
           );
+          logs.merge(answer);
+          const { total, entries } = (answer ?? {}) as Record<string, unknown>;
+          return typeof total === "number" && Array.isArray(entries) && total > entries.length;
         } catch (err) {
           // A plugin without logs.get still sends live events.
           if (toUnityMcpError(err).code !== "METHOD_NOT_FOUND") throw err;
+          return false;
         }
       });
       pooled = { client, logs, syncLogs };
@@ -124,7 +126,7 @@ export class ProjectPool {
   }
 
   private resolveEntry(selector?: string): RegistryEntry {
-    const sel = selector ?? this.cfg.projectSelector;
+    const sel = selector?.trim() ? selector : this.cfg.projectSelector;
     if (sel === undefined) return resolveProject(this.cfg, undefined);
     const memoKey = normalizeProjectPath(sel);
     const meant = this.selectorMeaning.get(memoKey);
@@ -170,7 +172,7 @@ export class ProjectPool {
    * a crash are what one looks for. null when this session has none of it.
    */
   logsLeftBy(selector?: string): { project: string; logs: LogRing } | null {
-    const sel = selector ?? this.cfg.projectSelector;
+    const sel = selector?.trim() ? selector : this.cfg.projectSelector;
     const meant = sel === undefined ? undefined : this.selectorMeaning.get(normalizeProjectPath(sel));
     const name = meant?.path ?? sel;
     const hits = [...this.rings.values()].filter(

@@ -25,6 +25,6 @@ string maskPath = (string)args["maskPath"];
 var mask = string.IsNullOrEmpty(maskPath) ? null : AssetDatabase.LoadAssetAtPath<AvatarMask>(maskPath);
 if (mask == null && !string.IsNullOrEmpty(maskPath)) return new { success = false, error = "maskPath: no Avatar Mask at '" + maskPath + "', nothing was changed" };
 var layers = ac.layers; var before = layers[layerIndex].avatarMask; layers[layerIndex].avatarMask = mask; ac.layers = layers; // layers is a copy
-EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
 return new { success = true, layer = layers[layerIndex].name, mask = mask != null ? mask.name : null, before = before != null ? AssetDatabase.GetAssetPath(before) : null };
 ```

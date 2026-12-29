@@ -25,8 +25,7 @@ foreach (var g in AssetDatabase.FindAssets("t:Material", new[] { folder.TrimEnd(
     if (!AssetDatabase.IsNativeAsset(m)) { inModels++; continue; } // material inside an .fbx: a change would be lost at the next import
     if (!m.shader.keywordSpace.FindKeyword(keyword).isValid) { withoutKeyword++; continue; }
     Undo.RecordObject(m, "MCP " + keyword); m.EnableKeyword(keyword);
-    EditorUtility.SetDirty(m); affected++;
+    EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m); affected++;
 }
-AssetDatabase.SaveAssets();
 return new { success = affected > 0, error = affected > 0 ? null : "no shader of these materials has the keyword " + keyword, keyword, affected, withoutKeyword, inModels };
 ```

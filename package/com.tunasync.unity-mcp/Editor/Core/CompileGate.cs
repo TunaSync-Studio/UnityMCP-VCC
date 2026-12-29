@@ -33,8 +33,9 @@ namespace TunaSync.UnityMCP.Editor
         private static readonly Regex CsCodeRx = new Regex(@"\bCS\d{3,5}\b", RegexOptions.Compiled);
 
         private static volatile int _state;
-        private static List<Diagnostic> _collecting;
+        private static DiagnosticBatch _collecting;
         private static volatile Diagnostic[] _lastDiagnostics = new Diagnostic[0];
+        private static bool _oldSampleAtLimit;
         private static volatile string _finishedAtIso;
         private static long _startedUtcTicks;
         private static bool _initialized;
@@ -47,6 +48,9 @@ namespace TunaSync.UnityMCP.Editor
 
         /// <summary>Diagnostics of the last finished compile (persisted across domain reload).</summary>
         public static Diagnostic[] LastDiagnostics => _lastDiagnostics;
+        internal static int Errors { get; private set; }
+        internal static int Warnings { get; private set; }
+        internal static bool Truncated => _oldSampleAtLimit || Errors + Warnings > _lastDiagnostics.Length;
 
         public static string FinishedAtIso => _finishedAtIso;
 
@@ -55,7 +59,7 @@ namespace TunaSync.UnityMCP.Editor
         {
             if (_initialized) return;
             _initialized = true;
-            Restore();
+            Restore(SessionState.GetString(DiagsKey, ""));
             CompilationPipeline.compilationStarted += OnCompilationStarted;
             CompilationPipeline.assemblyCompilationFinished += OnAssemblyCompilationFinished;
             CompilationPipeline.compilationFinished += OnCompilationFinished;
@@ -81,7 +85,7 @@ namespace TunaSync.UnityMCP.Editor
             return tcs.Task;
         }
 
-        /// <summary>{compiling, finishedAt?, diagnostics[]} for sys.compile.status (main thread).</summary>
+        /// <summary>Last compile, including totals before sampling (main thread).</summary>
         public static object StatusObject()
         {
             return new
@@ -89,18 +93,26 @@ namespace TunaSync.UnityMCP.Editor
                 compiling = EditorApplication.isCompiling || _state != (int)GateState.Idle,
                 finishedAt = _finishedAtIso,
                 diagnostics = _lastDiagnostics,
+                errors = Errors,
+                warnings = Warnings,
+                truncated = Truncated,
             };
         }
 
         /// <summary>Persist last diagnostics to SessionState. Main thread only.</summary>
-        public static void PersistNow()
+        public static void PersistNow() => SessionState.SetString(DiagsKey, Snapshot());
+
+        internal static string Snapshot()
         {
             PersistedDiags dto = new PersistedDiags
             {
                 FinishedAt = _finishedAtIso,
                 Diagnostics = _lastDiagnostics,
+                // Do not turn counts from an old sample into totals on the next reload.
+                Errors = _oldSampleAtLimit ? (int?)null : Errors,
+                Warnings = _oldSampleAtLimit ? (int?)null : Warnings,
             };
-            SessionState.SetString(DiagsKey, Protocol.Serialize(dto));
+            return Protocol.Serialize(dto);
         }
 
         // ---- pipeline callbacks (all main thread) ---------------------------
@@ -110,7 +122,7 @@ namespace TunaSync.UnityMCP.Editor
             _state = (int)GateState.Compiling;
             _runCount++;
             _startedUtcTicks = DateTime.UtcNow.Ticks;
-            lock (_gate) _collecting = new List<Diagnostic>();
+            lock (_gate) _collecting = new DiagnosticBatch();
             Broadcast(EventKind.CompileStarted, new { });
         }
 
@@ -119,47 +131,61 @@ namespace TunaSync.UnityMCP.Editor
             if (messages == null || messages.Length == 0) return;
             lock (_gate)
             {
-                if (_collecting == null) _collecting = new List<Diagnostic>();
-                for (int i = 0; i < messages.Length; i++)
+                if (_collecting == null) _collecting = new DiagnosticBatch();
+                _collecting.Add(messages);
+            }
+        }
+
+        internal sealed class DiagnosticBatch
+        {
+            internal readonly List<Diagnostic> Kept = new List<Diagnostic>();
+            internal int Errors, Warnings;
+            internal void Add(CompilerMessage[] messages)
+            {
+                foreach (CompilerMessage message in messages)
                 {
-                    if (_collecting.Count >= MaxDiagnostics) return;
-                    _collecting.Add(ToDiagnostic(messages[i]));
+                    bool error = message.type == CompilerMessageType.Error;
+                    if (error) Errors++;
+                    else Warnings++;
+                    if (Kept.Count == MaxDiagnostics)
+                    {
+                        if (!error || Errors > MaxDiagnostics) continue;
+                        // Keep the first errors in compiler order, dropping the last warning.
+                        Kept.RemoveAt(Kept.FindLastIndex(d => d.Severity == "warning"));
+                    }
+                    Kept.Add(ToDiagnostic(message));
                 }
             }
+
+            internal object Finished(long durationMs) => new
+            {
+                ok = Errors == 0, errors = Errors, warnings = Warnings, durationMs,
+                truncated = Errors + Warnings > Kept.Count,
+            };
         }
 
         private static void OnCompilationFinished(object context)
         {
-            Diagnostic[] diags;
+            DiagnosticBatch batch;
             lock (_gate)
             {
-                diags = _collecting != null ? _collecting.ToArray() : new Diagnostic[0];
+                batch = _collecting ?? new DiagnosticBatch();
                 _collecting = null;
             }
-            _lastDiagnostics = diags;
+            _lastDiagnostics = batch.Kept.ToArray();
+            _oldSampleAtLimit = false;
+            Errors = batch.Errors;
+            Warnings = batch.Warnings;
             _finishedAtIso = DateTime.UtcNow.ToString("o");
             _state = (int)GateState.Idle;
 
             PersistNow();
 
-            int errors = 0;
-            int warnings = 0;
-            for (int i = 0; i < diags.Length; i++)
-            {
-                if (diags[i].Severity == "error") errors++;
-                else warnings++;
-            }
             long durationMs = _startedUtcTicks > 0
                 ? (DateTime.UtcNow.Ticks - _startedUtcTicks) / TimeSpan.TicksPerMillisecond
                 : 0;
 
-            Broadcast(EventKind.CompileFinished, new
-            {
-                ok = errors == 0,
-                errors,
-                warnings,
-                durationMs,
-            });
+            Broadcast(EventKind.CompileFinished, batch.Finished(durationMs));
 
             CompleteWaiters();
         }
@@ -211,9 +237,8 @@ namespace TunaSync.UnityMCP.Editor
             return match.Success ? match.Value : null;
         }
 
-        private static void Restore()
+        internal static void Restore(string json)
         {
-            string json = SessionState.GetString(DiagsKey, "");
             if (string.IsNullOrEmpty(json)) return;
             try
             {
@@ -222,6 +247,11 @@ namespace TunaSync.UnityMCP.Editor
                 {
                     _finishedAtIso = dto.FinishedAt;
                     _lastDiagnostics = dto.Diagnostics ?? new Diagnostic[0];
+                    // Older snapshots stored only the sample.
+                    _oldSampleAtLimit = !dto.Errors.HasValue && !dto.Warnings.HasValue &&
+                        _lastDiagnostics.Length == MaxDiagnostics;
+                    Errors = dto.Errors ?? Array.FindAll(_lastDiagnostics, d => d?.Severity == "error").Length;
+                    Warnings = dto.Warnings ?? (_lastDiagnostics.Length - Errors);
                 }
             }
             catch
@@ -236,6 +266,8 @@ namespace TunaSync.UnityMCP.Editor
         {
             [JsonProperty("finishedAt")] public string FinishedAt;
             [JsonProperty("diagnostics")] public Diagnostic[] Diagnostics;
+            [JsonProperty("errors")] public int? Errors;
+            [JsonProperty("warnings")] public int? Warnings;
         }
     }
 }

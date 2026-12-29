@@ -29,6 +29,6 @@ float number = isBool ? ((bool)value ? 1f : 0f) : (float)value;
 if (p.type == AnimatorControllerParameterType.Float) p.defaultFloat = number;
 else if (p.type == AnimatorControllerParameterType.Int) p.defaultInt = Mathf.RoundToInt(number);
 else p.defaultBool = number != 0f;
-ac.parameters = ps; EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets(); // parameters is a copy
+ac.parameters = ps; EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac); // parameters is a copy
 return new { success = true, name, type = p.type.ToString(), value = p.type == AnimatorControllerParameterType.Float ? p.defaultFloat : p.type == AnimatorControllerParameterType.Int ? (object)p.defaultInt : p.defaultBool };
 ```

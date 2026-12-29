@@ -43,6 +43,6 @@ foreach (var l in layers)
     else foreach (var s in States(layers[l.syncedLayerIndex].stateMachine)) { var m = l.GetOverrideMotion(s); if (m == null) continue; var n = Swap(m); if (n != m) l.SetOverrideMotion(s, n); }
 }
 if (replaced == 0) return new { success = false, error = "no clip named " + oldClipName + " in this controller", clips = seen.OrderBy(n => n).Take(100).ToArray() };
-ac.layers = layers; EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+ac.layers = layers; EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
 return new { success = true, replaced, newClip = clip.name };
 ```

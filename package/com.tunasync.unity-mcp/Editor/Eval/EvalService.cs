@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -369,11 +370,7 @@ namespace TunaSync.UnityMCP.Editor
                         "eval assembly type scan failed: " + ex.Message);
                 }
 
-                if (typeof(IEnumerator).IsAssignableFrom(mi.ReturnType))
-                {
-                    throw new McpHandlerException(ErrorCodes.EvalRuntimeError,
-                        "Execute() returns an IEnumerator, a coroutine that nobody would run: nothing of it ran. " + UseAwait);
-                }
+                CheckReturnType(mi);
                 bool takesArgs = mi.GetParameters().Length > 0;
                 if (args != null && args.Count > 0 && !takesArgs)
                 {
@@ -387,7 +384,7 @@ namespace TunaSync.UnityMCP.Editor
                 // waits for the main thread: never start user code for a
                 // request that has already been answered.
                 ct.ThrowIfCancellationRequested();
-                if (beforeRun != null) beforeRun();
+                McpEditorInfo.ThrowIfDisabled(checkMarker: false);
 
                 LogCapture.LogScope scope = captureLogs ? LogCapture.BeginScope() : null;
                 EvalResult result;
@@ -400,12 +397,18 @@ namespace TunaSync.UnityMCP.Editor
                 Stopwatch sw = Stopwatch.StartNew();
                 try
                 {
+                    // Taking stock of a large scene can take time. Check again just before the call.
+                    McpEditorInfo.ThrowIfDisabled();
+                    ct.ThrowIfCancellationRequested();
+                    if (beforeRun != null) beforeRun();
                     if (report != null) report(null, "executing", Running);
                     Task<EvalResult> run = InvokeAsync(mi, takesArgs ? new object[] { args ?? new JObject() } : null, ct,
                         task => unfinished = task);
-                    if (changes != null && !run.IsCompleted) changes.Wait();
+                    // Cancellation can finish the call synchronously while the snippet still runs.
+                    if (changes != null && (!run.IsCompleted || unfinished != null)) changes.Wait();
                     result = await run;
                 }
+                catch (McpHandlerException) { throw; }
                 catch (TargetInvocationException tie)
                 {
                     // The user code ran and threw: genuine runtime error, never self-heal.
@@ -482,22 +485,49 @@ namespace TunaSync.UnityMCP.Editor
         private const string UseAwait =
             "To wait for something, use await, in a class with 'static async Task<object> Execute()'";
 
+        internal static void CheckReturnType(MethodInfo mi)
+        {
+            if (mi.ReturnType == typeof(void) && mi.IsDefined(typeof(AsyncStateMachineAttribute), false))
+            {
+                throw new McpHandlerException(ErrorCodes.EvalRuntimeError,
+                    "Nothing ran. Change async void Execute() to async Task or async Task<object> so Unity can wait for it.");
+            }
+            if (typeof(IEnumerator).IsAssignableFrom(mi.ReturnType))
+            {
+                throw new McpHandlerException(ErrorCodes.EvalRuntimeError,
+                    "Execute() returns an IEnumerator, a coroutine that nobody would run: nothing of it ran. " + UseAwait);
+            }
+        }
+
+        // Results can include subclasses with their own equality rules. Only identity proves a cycle.
+        private sealed class TaskIdentity : IEqualityComparer<Task>
+        {
+            public bool Equals(Task x, Task y) => ReferenceEquals(x, y);
+            public int GetHashCode(Task task) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(task);
+        }
+
         /// <summary>
         /// MAIN THREAD. Runs Execute(), waits for the task it may return, and writes
         /// the result down. What the snippet throws, at whatever point, arrives as a
         /// TargetInvocationException, so that it is never taken for a stale dll.
         /// </summary>
-        private static async Task<EvalResult> InvokeAsync(MethodInfo execute, object[] args, CancellationToken ct,
+        internal static async Task<EvalResult> InvokeAsync(MethodInfo execute, object[] args, CancellationToken ct,
             Action<Task> goesOn)
         {
             object value = execute.Invoke(null, args);
             try
             {
+                HashSet<Task> seen = null;
                 for (Task task = EvalResult.AsTask(value); task != null; task = EvalResult.AsTask(value))
                 {
+                    if (seen == null) seen = new HashSet<Task>(new TaskIdentity());
+                    if (!seen.Add(task))
+                        throw new InvalidOperationException("The returned tasks form a cycle. Return the final value instead.");
                     await EndOf(task, ct, goesOn);
                     value = EvalResult.ResultOf(task);
                 }
+                // Let EndOf see any unfinished inner task first. Writing the result can run user code.
+                ct.ThrowIfCancellationRequested();
                 // Written down it would be {}: a success of something that never ran.
                 if (value is IEnumerator && !(value is IEnumerable))
                 {

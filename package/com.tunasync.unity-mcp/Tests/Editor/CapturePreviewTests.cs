@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEngine;
@@ -6,6 +7,68 @@ using Object = UnityEngine.Object;
 
 namespace TunaSync.UnityMCP.Editor.Tests
 {
+    public sealed class CaptureFileTests
+    {
+        private static readonly byte[] Png = { 137, 80, 78, 71, 13, 10, 26, 10, 1 };
+        private string dir;
+
+        [SetUp]
+        public void SetUp() => dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())).FullName;
+
+        [TearDown]
+        public void TearDown() => Directory.Delete(dir, true);
+
+        [Test]
+        public void CanTakeAnotherPictureInTheSamePlace()
+        {
+            string file = CaptureHandlers.ResolveOutputPath(Path.Combine(dir, "Assets-old", "Test.PNG"));
+            CaptureHandlers.SavePng(file, Png, false, dir);
+            byte[] next = (byte[])Png.Clone();
+            next[8] = 2;
+            CaptureHandlers.SavePng(file, next, false, dir);
+            CollectionAssert.AreEqual(next, File.ReadAllBytes(file));
+        }
+
+        [Test]
+        public void RefusesOtherFilesEvenWithOverwrite()
+        {
+            string scene = Path.Combine(dir, "Room.unity");
+            Assert.Throws<McpHandlerException>(() => CaptureHandlers.ResolveOutputPath(scene));
+            string file = Path.Combine(dir, "Room.png");
+            File.WriteAllText(file, "original");
+            var request = new JObject { ["outputPath"] = file, ["overwrite"] = true };
+            var task = CaptureHandlers.CameraCapture(request, new RequestContext("test", "capture", default, null));
+            Assert.IsTrue(task.IsFaulted, "Refuse before waiting for the preview.");
+            StringAssert.Contains("another file name", task.Exception.InnerException.Message);
+            Assert.Throws<McpHandlerException>(() => CaptureHandlers.SavePng(file, Png, true, dir));
+            Assert.AreEqual("original", File.ReadAllText(file));
+        }
+
+        /// <summary>A full disk, for example. What is left behind would not count as a PNG the next time.</summary>
+        [Test]
+        public void ASaveThatFailsLeavesNoFile()
+        {
+            string file = Path.Combine(dir, "Test.png");
+            Assert.That(() => CaptureHandlers.SavePng(file, null, false, dir), Throws.Exception);
+            CollectionAssert.IsEmpty(Directory.GetFileSystemEntries(dir));
+            CaptureHandlers.SavePng(file, Png, false, dir);
+            CollectionAssert.AreEqual(new[] { file }, Directory.GetFileSystemEntries(dir));
+        }
+
+        [TestCase("Assets")]
+        [TestCase("Packages")]
+        public void OnlyReplacementNeedsPermissionInProjectFolders(string folder)
+        {
+            string file = CaptureHandlers.ResolveOutputPath(Path.Combine(dir, folder, "Art", "Test.png"));
+            CaptureHandlers.SavePng(file, Png, false, dir);
+            var error = Assert.Throws<McpHandlerException>(() => CaptureHandlers.SavePng(file, Png, false, dir));
+            StringAssert.Contains("another file name", error.Message);
+            StringAssert.Contains("overwrite:true", error.Message);
+            CaptureHandlers.SavePng(file, Png, true, dir);
+            CollectionAssert.AreEqual(Png, File.ReadAllBytes(file));
+        }
+    }
+
     // The picture inside the answer of camera.capture. Clients refuse an answer
     // that is too large, so no picture may exceed the limit.
     public sealed class CapturePreviewTests

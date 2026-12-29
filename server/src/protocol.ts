@@ -104,6 +104,16 @@ export interface Diagnostic {
   text: string;
 }
 
+export interface CompileStatus {
+  compiling: boolean;
+  finishedAt?: string;
+  diagnostics: Diagnostic[];
+  /** Totals before the cap. Older editors return only diagnostics. */
+  errors?: number;
+  warnings?: number;
+  truncated?: boolean;
+}
+
 export interface ErrorObj {
   code: ErrorCode;
   message: string;

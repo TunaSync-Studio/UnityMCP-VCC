@@ -98,7 +98,8 @@ export function streamLockedResult(reason: string): CallToolResult {
 // "John Smith" (and "太郎" of "田中　太郎"). It does not reach into the next path
 // of the text, whose own name would stay readable.
 const NOT_NEXT_PATH = String.raw`(?![A-Za-z]?:[\\/])`;
-const NAME = String.raw`[^\\/"[\]:;|=,+*?<>\r\n]+${NOT_NEXT_PATH}`;
+const NAME_CHAR = String.raw`[^\\/"[\]:;|=,+*?<>\r\n]`;
+const NAME = String.raw`${NAME_CHAR}+${NOT_NEXT_PATH}`;
 // Also as WSL names the drives.
 const USER_DIR_RE = new RegExp(String.raw`((?:[A-Za-z]:|/mnt/[A-Za-z])[\\/]+Users[\\/]+)${NAME}`, "gi");
 // The same below other folders (a backup), on another PC (\\host\Users\<name>,
@@ -113,30 +114,49 @@ const WINDOWS_PATH_RE = new RegExp(
 const USER_IN_PATH_RE = new RegExp(String.raw`([\\/](?:Users|homes)[\\/]+)${NAME}`, "gi");
 // macOS /Users/<name> and Linux /home/<name>, also of another disk or a NAS that is
 // mounted there. Not inside URLs or words, but after a line break, which is "\n" in JSON.
-const MOUNTED = String.raw`(?:Volumes|mnt|media)/[^\\/\s"':]+|System/Volumes/Data|mnt|var(?:/services)?`;
+const MOUNTED = String.raw`(?:Volumes|mnt|media)/[^\\/\r\n"':]+|System/Volumes/Data|mnt|var(?:/services)?`;
 const POSIX_HOME_RE = new RegExp(
   String.raw`(?:(?<![\w.~-])|(?<=\\[nrt]))(/(?:Users|home|Volumes/homes(?:-\d+)?|(?:${MOUNTED})/(?:Users|homes?))/)` +
-    String.raw`[^\\/\s"'<>|:;,=+*?[\]]+`,
+    // A space can introduce another path. Otherwise stop at log punctuation.
+    String.raw`(?:${NAME_CHAR}+?(?=\s(?:(?:and|or)\s)?(?:[a-z]:)?[\\/])|${NAME_CHAR}+)`,
   "gi",
 );
 
-function jsonEscaped(term: string): string {
-  return term.split("\\").join("\\\\");
-}
-
 export function maskText(text: string, state: StreamModeState): string {
   if (!state.enabled) return text;
-  let out = text
-    .replace(USER_DIR_RE, (_m, prefix: string) => `${prefix}****`)
-    .replace(WINDOWS_PATH_RE, (p) => p.replace(USER_IN_PATH_RE, (_m, prefix: string) => `${prefix}****`))
-    .replace(POSIX_HOME_RE, (_m, prefix: string) => `${prefix}****`);
-  for (const term of state.masks) {
-    if (term.length === 0) continue;
-    out = out.split(term).join("****");
-    const esc = jsonEscaped(term);
-    if (esc !== term) out = out.split(esc).join("****");
+  // Match on the original text. A custom path can include a user name,
+  // and a custom term can also cover just part of a user name.
+  const spans: [number, number][] = [];
+  function names(input: string, pattern: RegExp, offset = 0): void {
+    for (const m of input.matchAll(pattern)) {
+      const start = offset + m.index;
+      spans.push([start + m[1]!.length, start + m[0].length]);
+    }
   }
-  return out;
+  names(text, USER_DIR_RE);
+  for (const path of text.matchAll(WINDOWS_PATH_RE)) names(path[0], USER_IN_PATH_RE, path.index);
+  names(text, POSIX_HOME_RE);
+  const masked = maskTerms(text, state.masks, spans);
+  // A path copied from the screen may already have "****" in it.
+  return maskTerms(masked, state.masks);
+}
+
+function maskTerms(text: string, masks: string[], spans: [number, number][] = []): string {
+  for (const term of masks) {
+    if (term.length === 0) continue;
+    for (const literal of new Set([term, JSON.stringify(term).slice(1, -1)])) {
+      for (let i = text.indexOf(literal); i >= 0; i = text.indexOf(literal, i + 1)) {
+        spans.push([i, i + literal.length]);
+      }
+    }
+  }
+  let out = "";
+  let end = 0;
+  for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
+    if (from >= end) out += text.slice(end, from) + "****";
+    end = Math.max(end, to);
+  }
+  return out + text.slice(end);
 }
 
 /** Mask every text content entry of a tool result (errors included). */

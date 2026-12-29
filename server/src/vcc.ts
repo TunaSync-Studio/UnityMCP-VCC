@@ -10,9 +10,11 @@
 //
 // Everything here is plain filesystem/process work: no TCP, no plugin.
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { z } from "zod";
 import { editorAlive, pidAlive } from "./discovery.js";
 import { MAX_TIMEOUT_MS, localDataDir, windowsProgram } from "./config.js";
 
@@ -26,6 +28,7 @@ export interface VccProjectEntry {
 
 export interface VccProjectInfo extends VccProjectEntry {
   packages: Array<{ name: string; locked: string | null; dependencies?: Record<string, string> }>;
+  packagesWarning?: string;
   legacyAssetsFolders: string[];
 }
 
@@ -67,14 +70,17 @@ export function listProjects(settingsFile: string = vccSettingsPath()): {
   let raw: string;
   try {
     raw = fs.readFileSync(settingsFile, "utf8");
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      return unknown("could not read settings.json. Check the file and its permissions");
+    }
     return unknown(
       "VCC's settings.json was not found there. VCC keeps it in that place on Windows; " +
         "set UNITY_MCP_VCC_SETTINGS if yours is elsewhere (a VCC beta keeps it next to the program)",
     );
   }
   try {
-    const { userProjects } = JSON.parse(raw) as { userProjects?: string[] };
+    const { userProjects } = JSON.parse(raw.replace(/^\uFEFF/, "")) as { userProjects?: string[] };
     if (!Array.isArray(userProjects)) return unknown("settings.json has no userProjects");
     return { settingsPath: settingsFile, projects: userProjects.map(entryFor) };
   } catch {
@@ -84,26 +90,43 @@ export function listProjects(settingsFile: string = vccSettingsPath()): {
   }
 }
 
+// A new template may declare dependencies without locking anything yet.
+const nonblank = z.string().regex(/\S/);
+const vpmManifest = z.object({
+  locked: z.record(nonblank, z.object({
+    version: nonblank.optional(),
+    dependencies: z.record(nonblank, nonblank).optional(),
+  })).optional(),
+});
+
 /** Detailed info for one project - direct file reads, no vrc-get needed. */
 export function projectInfo(projectPath: string): VccProjectInfo {
   const entry = entryFor(projectPath);
-  const packages: VccProjectInfo["packages"] = [];
+  let packages: VccProjectInfo["packages"] = [];
+  let packagesWarning: string | undefined;
   try {
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(projectPath, "Packages", "vpm-manifest.json"), "utf8"),
-    ) as { locked?: Record<string, { version?: string; dependencies?: Record<string, string> }> };
-    for (const [name, v] of Object.entries(manifest.locked ?? {})) {
-      packages.push({ name, locked: v.version ?? null, dependencies: v.dependencies });
+    const raw = fs.readFileSync(path.join(projectPath, "Packages", "vpm-manifest.json"), "utf8");
+    entry.hasVpmManifest = true;
+    const manifest = vpmManifest.parse(JSON.parse(raw.replace(/^\uFEFF/, "")));
+    packages = Object.entries(manifest.locked ?? {})
+      .map(([name, v]) => ({ name, locked: v.version ?? null, dependencies: v.dependencies }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (entry.hasVpmManifest || code !== "ENOENT") {
+      const why = err instanceof SyntaxError ? "invalid JSON"
+        : err instanceof z.ZodError ? "invalid package data"
+        : code === "EISDIR" ? "expected a file, found a folder"
+        : code === "EACCES" || code === "EPERM" ? "access denied"
+        : code ?? "file error";
+      packagesWarning = `Could not read the package list (${why}). Check Packages/vpm-manifest.json and try again.`;
     }
-    packages.sort((a, b) => a.name.localeCompare(b.name));
-  } catch {
-    // no manifest / unreadable: packages stays empty (entry.hasVpmManifest says why)
   }
   const legacyAssetsFolders: string[] = [];
   for (const probe of ["UnityMCPPlugin", "VRCSDK", "UdonSharp"]) {
     if (fs.existsSync(path.join(projectPath, "Assets", probe))) legacyAssetsFolders.push(probe);
   }
-  return { ...entry, packages, legacyAssetsFolders };
+  return { ...entry, packages, packagesWarning, legacyAssetsFolders };
 }
 
 // ---- project creation (VCC templates) ---------------------------------------
@@ -166,10 +189,34 @@ export interface CreateProjectResult {
  * one - creation never overwrites.
  */
 export function createProject(template: VccTemplate, projectPath: string): CreateProjectResult {
-  if (fs.existsSync(projectPath)) {
+  const source = path.join(templatesDir(), template.name);
+  // The destination need not exist yet. Its nearest existing parent may be a junction.
+  let ancestor = path.resolve(projectPath);
+  while (path.dirname(ancestor) !== ancestor && !fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+    ancestor = path.dirname(ancestor);
+  }
+  const relative = path.relative(fs.realpathSync.native(source), fs.realpathSync.native(ancestor));
+  if (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep)) {
+    throw new Error("Choose a new project folder outside the template.");
+  }
+  const entries = fs.readdirSync(source);
+  fs.mkdirSync(path.dirname(projectPath), { recursive: true });
+  try {
+    fs.mkdirSync(projectPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     throw new Error(`destination already exists: ${projectPath} (creation never overwrites)`);
   }
-  fs.cpSync(path.join(templatesDir(), template.name), projectPath, { recursive: true });
+  try {
+    // Node 26 applies errorOnExist even to the directory we just reserved.
+    for (const name of entries) {
+      fs.cpSync(path.join(source, name), path.join(projectPath, name), {
+        recursive: true, force: false, errorOnExist: true,
+      });
+    }
+  } catch (err) {
+    throw new Error(`Copy failed: ${(err as Error).message}. Check the partial project at ${projectPath}.`);
+  }
   let copied = 0;
   const walk = (p: string): void => {
     for (const e of fs.readdirSync(p, { withFileTypes: true })) {
@@ -200,36 +247,43 @@ export function registerInVcc(
   projectPath: string,
   settingsFile: string = vccSettingsPath(),
 ): RegisterResult {
-  let raw: string;
+  const tmp = settingsFile + ".tmp-unity-mcp-" + randomUUID();
+  const winPath = projectPath.replaceAll("/", "\\");
+  const failed = (why: string): RegisterResult => ({
+    registered: false, reason: why + " Add this project in VCC (Add Existing Project).",
+  });
+  let staged = false;
   try {
-    raw = fs.readFileSync(settingsFile, "utf8");
-  } catch {
-    return { registered: false, reason: "VCC settings.json not found (VCC not installed?)" };
-  }
-  try {
-    const parsed = JSON.parse(raw) as { userProjects?: string[] } & Record<string, unknown>;
-    const winPath = projectPath.replaceAll("/", "\\");
-    const list = parsed.userProjects;
-    // Writing a new list would leave VCC with this one project.
-    if (!Array.isArray(list)) {
-      return {
-        registered: false,
-        reason: "VCC's settings.json has no project list (userProjects); add the project in VCC",
-      };
+    let raw = fs.readFileSync(settingsFile, "utf8");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // Keep the original text, BOM included, for the comparison below.
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as { userProjects?: string[] } & Record<string, unknown>;
+      const list = parsed.userProjects;
+      // Writing a new list would leave VCC with this one project.
+      if (!Array.isArray(list)) return failed("VCC's settings.json has no project list (userProjects).");
+      if (list.some((p) => p.toLowerCase() === winPath.toLowerCase())) {
+        return { registered: true, reason: "already registered" };
+      }
+      list.unshift(winPath);
+      fs.copyFileSync(settingsFile, settingsFile + ".bak-unity-mcp");
+      // L-10: stage the full file next to settings.json. VCC may have edited it meanwhile.
+      staged = true;
+      fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2));
+      const latest = fs.readFileSync(settingsFile, "utf8");
+      if (latest === raw) {
+        fs.renameSync(tmp, settingsFile);
+        staged = false;
+        return { registered: true };
+      }
+      raw = latest;
     }
-    if (list.some((p) => p.toLowerCase() === winPath.toLowerCase())) {
-      return { registered: true, reason: "already registered" };
-    }
-    list.unshift(winPath);
-    fs.copyFileSync(settingsFile, settingsFile + ".bak-unity-mcp");
-    // L-10 (audit): a direct overwrite could destroy VCC's settings on a
-    // mid-write crash. Temp + rename is atomic on one volume.
-    const tmp = `${settingsFile}.tmp-unity-mcp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2));
-    fs.renameSync(tmp, settingsFile);
-    return { registered: true };
+    return failed("VCC settings kept changing.");
   } catch (err) {
-    return { registered: false, reason: `settings.json update failed: ${(err as Error).message}` };
+    return failed("Could not update settings.json. " + (err as Error).message);
+  } finally {
+    if (staged) {
+      try { fs.unlinkSync(tmp); } catch { /* A leftover file is private to this call. */ }
+    }
   }
 }
 
@@ -244,9 +298,10 @@ export interface VrcGetResult {
 export type VrcGetRunner = (args: string[], timeoutMs: number) => Promise<VrcGetResult>;
 
 export const VRC_GET_INSTALL_HINT =
-  "vrc-get not found on PATH. Install it: winget install anatawa12.vrc-get " +
-  "(or scoop install vrc-get / cargo install vrc-get), then retry; if it is still " +
-  "not found, restart the AI client (a running program keeps its old PATH). " +
+  "vrc-get not found on PATH. On Windows, run winget install anatawa12.vrc-get in a terminal. " +
+  "For Scoop (requires the xrtools bucket) and other options see " +
+  "https://github.com/vrc-get/vrc-get#installation\n" +
+  "Retry. If still not found, restart the AI client to reload PATH. " +
   "Read-only project inspection (vcc_project) works without it.";
 
 let cachedVrcGet: string | undefined;
@@ -505,6 +560,25 @@ export function unityLockHeld(projectPath: string): boolean {
 export interface OsProcessLine {
   pid: number;
   cmd: string;
+  /** ps drops argument boundaries. Only use an independently verified path for POSIX signals. */
+  posixProject?: string | null;
+}
+
+function samePosixProject(opened: string | null, wanted: string): boolean {
+  return opened !== null && opened.replace(/\/+$/, "") === wanted.replace(/\/+$/, "");
+}
+
+/** Linux /proc/<pid>/cmdline, with the original argument boundaries. */
+export function linuxEditorProject(cmdline: string): string | null {
+  if (!cmdline.endsWith("\0") || cmdline.includes("\uFFFD")) return null;
+  const argv = cmdline.split("\0");
+  if (path.posix.basename(argv[0] ?? "") !== "Unity") return null;
+  const flags = argv.map((s) => s.toLowerCase());
+  const i = flags.indexOf("-projectpath");
+  if (i < 1 || i !== flags.lastIndexOf("-projectpath") ||
+      flags.some((s) => s === "-batchmode" || s.startsWith("assetimportworker"))) return null;
+  const project = argv[i + 1];
+  return project?.startsWith("/") ? project : null;
 }
 
 /**
@@ -690,7 +764,7 @@ if (-not $refuseTitle -or -not $refuseText) { $refusal = 'human-only dialog: ref
 elseif (@($d.allButtons).Count -ne 1) { $refusal = 'human-only dialog: it offers more than one choice' }
 elseif ($expectedTitle -match $refuseTitle) { $refusal = 'human-only dialog: title looks like an agreement, consent or account prompt' }
 elseif ([string]::IsNullOrWhiteSpace($d.text)) { $refusal = 'human-only dialog: its text cannot be read, so it cannot be ruled out as an agreement' }
-elseif ($d.text -match $refuseText) { $refusal = 'human-only dialog: text looks like an agreement or certification' }
+elseif ($d.text -match $refuseText) { $refusal = 'human-only dialog: text looks like an agreement, certification or account prompt' }
 if ($refusal) {
   [pscustomobject]@{ clicked=$false; dialogMatches=$dialogCount; buttonMatches=$buttonCount; reason=$refusal } | ConvertTo-Json -Compress
   exit 0
@@ -712,12 +786,15 @@ export function isAllowedNativeDialogButton(button: string): boolean {
 // both here and inside DIALOG_CLICK_PS (.NET regex, case-insensitive there too).
 // Japanese terms too: many editor tools in this ecosystem show Japanese
 // prompts. Keep in sync with ModalProbe.HumanOnlyTitle (C#).
+const ACCOUNT_PROMPT =
+  "(?<![a-z])(?:account|(?:log|sign)[\\s‐‑-]*(?:in|out))(?![a-z])" +
+  "|アカウント|ログイン|ログアウト|サインイン|サインアウト";
 export const NATIVE_DIALOG_REFUSE_TITLE =
-  "copyright|agree|terms|consent|certif|ownership|licen[cs]e|eula|privacy|account|log ?in|log ?out|sign ?in|sign ?out|rights" +
-  "|同意|規約|著作権|権利|ライセンス|使用許諾|利用許諾|アカウント|ログイン|ログアウト|サインイン|サインアウト|プライバシー|承諾|宣誓";
+  "copyright|agree|terms|consent|certif|ownership|licen[cs]e|eula|privacy|rights" +
+  "|同意|規約|著作権|権利|ライセンス|使用許諾|利用許諾|プライバシー|承諾|宣誓|" + ACCOUNT_PROMPT;
 export const NATIVE_DIALOG_REFUSE_TEXT =
   "certify|by clicking|agree|terms of|copyright|necessary rights|consent|ownership" +
-  "|同意|規約|著作権|権利|ライセンス|使用許諾|利用許諾|承諾|宣誓|保証します";
+  "|同意|規約|著作権|権利|ライセンス|使用許諾|利用許諾|承諾|宣誓|保証します|" + ACCOUNT_PROMPT;
 
 /**
  * Why native_dialog must not click this dialog, or undefined when it may.
@@ -741,7 +818,7 @@ export function nativeDialogClickRefusal(d: {
     return "human-only dialog: its text cannot be read, so it cannot be ruled out as an agreement";
   }
   if (new RegExp(NATIVE_DIALOG_REFUSE_TEXT, "i").test(d.text)) {
-    return "human-only dialog: text looks like an agreement or certification";
+    return "human-only dialog: text looks like an agreement, certification or account prompt";
   }
   return undefined;
 }
@@ -803,14 +880,14 @@ export async function clickNativeDialogButton(
 
 /** What a script printed; null when it failed. The server goes on meanwhile. */
 function runPowerShell(script: string, env: Record<string, string> = {}): Promise<string | null> {
-  return new Promise((resolve) => {
+  return new Promise<string | null>((resolve) => {
     execFile(
       windowsProgram("powershell"),
       ["-NoProfile", "-NonInteractive", "-Command", script],
       { encoding: "utf8", timeout: 20_000, windowsHide: true, env: { ...process.env, ...env } },
       (err, stdout) => resolve(err ? null : stdout),
     );
-  });
+  }).catch(() => null); // Windows can also refuse the spawn before there is a callback.
 }
 
 /**
@@ -863,6 +940,7 @@ export function parseNativeDialogs(stdout: string): NativeDialog[] | null {
  * which closes by itself does not end the wait.
  */
 export async function waitForEditor(o: {
+  signal?: AbortSignal;
   done: () => boolean;
   /** The editor has ended. Believed after 10 s: Unity also ends to start itself again. */
   gone?: () => Promise<boolean>;
@@ -876,6 +954,7 @@ export async function waitForEditor(o: {
   let before: string[] = [];
   let goneAt: number | undefined;
   while (!o.done()) {
+    o.signal?.throwIfAborted();
     const now = Date.now();
     if ((await o.gone?.()) !== true) goneAt = undefined;
     else if (now - (goneAt ??= now) >= 10_000) return { done: false, gone: true, dialogs: [] };
@@ -919,18 +998,40 @@ export function parseProcessList(stdout: string, platform: NodeJS.Platform = pro
     const m = /^\s*(\d+)[ \t]+(.*)$/.exec(line);
     if (m?.[1] === undefined || m[2] === undefined) continue;
     if (platform !== "win32" && !m[2].toLowerCase().includes("unity")) continue;
-    out.push({ pid: Number.parseInt(m[1], 10), cmd: m[2] });
+    out.push({ pid: Number.parseInt(m[1], 10), cmd: m[2], ...(platform === "win32" ? {} : { posixProject: null }) });
   }
   return out;
 }
 
 /** null when the list could not be read. */
-export function unityProcesses(): Promise<OsProcessLine[] | null> {
-  return new Promise((resolve) => {
+export async function unityProcesses(projectPath?: string): Promise<OsProcessLine[] | null> {
+  const lines = await new Promise<OsProcessLine[] | null>((resolve) => {
     execFile(...processList(), PROCESS_LIST_OPTIONS, (err, stdout) =>
       resolve(err ? null : parseProcessList(stdout)),
     );
-  });
+  }).catch(() => null); // The OS can also refuse to start the listing command synchronously.
+  // Only a request to signal the editor needs proof. It may be starting up without a lock yet.
+  if (lines === null || process.platform === "win32" || !projectPath) return lines;
+  if (process.platform === "linux") {
+    await Promise.all(lines.map(async (line) => {
+      try {
+        line.posixProject = linuxEditorProject(await fs.promises.readFile(`/proc/${line.pid}/cmdline`, "utf8"));
+      } catch {
+        // The process ended or its arguments are private. Never fall back to ps.
+      }
+    }));
+  } else if (process.platform === "darwin" && unityLockHeld(projectPath)) {
+    // macOS has no /proc. Ask which Unity actually holds this project's lock.
+    const lock = path.join(projectPath, "Temp", "UnityLockfile");
+    const owners = await new Promise<string[]>((resolve) => {
+      execFile("/usr/sbin/lsof", ["-nP", "-a", "-c", "/^Unity$/", "-t", "--", lock],
+        PROCESS_LIST_OPTIONS, (err, stdout) => resolve(err ? [] : stdout.trim().split(/\s+/)));
+    }).catch((): string[] => []);
+    for (const line of lines) {
+      if (owners.includes(String(line.pid)) && editorProjectOf(line.cmd) !== undefined) line.posixProject = projectPath;
+    }
+  }
+  return lines;
 }
 
 /**
@@ -1125,7 +1226,8 @@ export function resolveUnityExe(projectPath: string, explicit?: string): Resolve
 /** Every Unity.exe path in VCC's settings; newer versions fill preferredUnityEditors only. */
 function vccEditors(): string[] {
   try {
-    const settings = JSON.parse(fs.readFileSync(vccSettingsPath(), "utf8")) as Record<string, unknown>;
+    const raw = fs.readFileSync(vccSettingsPath(), "utf8");
+    const settings = JSON.parse(raw.replace(/^\uFEFF/, "")) as Record<string, unknown>;
     const listed = Array.isArray(settings.unityEditors) ? settings.unityEditors : [];
     return [
       ...listed.map((e) => (e as { path?: unknown } | null)?.path ?? e),
@@ -1138,6 +1240,31 @@ function vccEditors(): string[] {
 }
 
 /**
+ * The variables for a Unity that this server starts. Many AI apps give an MCP
+ * server only a short list of them, without ProgramData - and without that one
+ * Unity's package manager ends at once, so Unity stops at "Unity Package
+ * Manager Error" before the project is open. Windows sets these for every
+ * program; what is missing is put back, what is set stays as it is.
+ */
+export function unityEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform !== "win32") return env;
+  const value = (name: string): string | undefined =>
+    Object.entries(env).find(([key, v]) => v && key.toLowerCase() === name.toLowerCase())?.[1];
+  const drive = value("SystemDrive") ?? "C:";
+  const windows = value("SystemRoot") ?? `${drive}\\Windows`;
+  const usual = {
+    ProgramData: `${drive}\\ProgramData`,
+    ALLUSERSPROFILE: `${drive}\\ProgramData`,
+    windir: windows,
+    ComSpec: `${windows}\\System32\\cmd.exe`,
+  };
+  return { ...env, ...Object.fromEntries(Object.entries(usual).filter(([name]) => !value(name))) };
+}
+
+/**
  * Spawn a detached editor with -projectPath (argv array keeps spaced paths
  * intact). Deliberately NEVER -openfile: it left Unity at 0 s CPU and
  * unresponsive for 18 minutes in the 2026-08-09 field session - open scenes
@@ -1147,6 +1274,7 @@ export function launchUnity(projectPath: string, exe: string): { pid: number } {
   const child = spawn(exe, ["-projectPath", projectPath], {
     detached: true,
     stdio: "ignore",
+    env: unityEnvironment(),
   });
   // M-4 (kimi audit): an async spawn failure (exe deleted/EACCES after the
   // resolve) emits 'error' with no listener and takes the whole MCP server
@@ -1224,7 +1352,7 @@ export { pidAlive };
  * with this project before ending it. null: that could not be found out.
  */
 export async function isUnityPid(pid: number, projectPath: string): Promise<boolean | null> {
-  const lines = await unityProcesses();
+  const lines = await unityProcesses(projectPath);
   return lines === null ? null : hasProjectOpen(lines, pid, projectPath);
 }
 
@@ -1232,6 +1360,7 @@ export async function isUnityPid(pid: number, projectPath: string): Promise<bool
 export function hasProjectOpen(lines: readonly OsProcessLine[], pid: number, projectPath: string): boolean {
   const line = lines.find((p) => p.pid === pid);
   if (line === undefined) return false;
+  if (line.posixProject !== undefined) return samePosixProject(line.posixProject, projectPath);
   const opened = projectArgument(line.cmd);
   return opened === null || !path.isAbsolute(opened) || samePath(opened, projectPath);
 }
@@ -1245,12 +1374,16 @@ export function hasProjectOpen(lines: readonly OsProcessLine[], pid: number, pro
  */
 export async function cleanDerivedLibrary(
   projectPath: string,
-): Promise<{ cleaned: string[]; absent: string[] }> {
+): Promise<{ cleaned: string[]; absent: string[]; skipped?: boolean; reason?: string }> {
   const cleaned: string[] = [];
   const absent: string[] = [];
   for (const name of ["Bee", "ScriptAssemblies"]) {
     const target = path.join(projectPath, "Library", name);
     if (fs.existsSync(target)) {
+      // Unity can start while we wait for the preceding folder to be removed.
+      if (editorOpenOn(projectPath).open) {
+        return { cleaned, absent, skipped: true, reason: "Unity opened the project. Close it before cleaning the remaining caches." };
+      }
       await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
       cleaned.push(`Library/${name}`);
     } else {

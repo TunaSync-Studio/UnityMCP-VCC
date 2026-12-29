@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -839,20 +840,29 @@ namespace TunaSync.UnityMCP.Editor
             Component pipeline = avatar != null ? null : FindSceneComponent("PipelineManager");
             if (avatar != null) AvatarIdentityRefusal(avatar, out pipeline);
             GameObject root = avatar != null ? avatar : pipeline != null ? pipeline.gameObject : null;
+            string id = pipeline != null ? HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string : null;
             return new JObject
             {
                 ["target"] = target,
                 ["scene"] = root != null ? root.scene.path : null,
                 ["avatar"] = avatar != null ? HandlerUtil.GetHierarchyPath(avatar.transform) : null,
-                ["id"] = pipeline != null ? HandlerUtil.GetFieldOrProp(pipeline, "blueprintId") as string : null,
+                ["id"] = string.IsNullOrEmpty(id) ? null : id,
                 ["platform"] = EditorUserBuildSettings.activeBuildTarget.ToString(),
                 // For an avatar it only says which one is meant, for a new world it is the name.
                 ["object_name"] = avatar != null ? null : p["objectName"],
                 ["blueprint_id"] = p["blueprintId"],
                 ["thumbnail_path"] = p["thumbnailPath"],
+                ["thumbnail"] = PictureMark(VrcHandlers.ReadString(p, "thumbnailPath")),
                 ["ai_usage"] = p["aiUsage"],
                 ["ai_usage_details"] = p["aiUsageDetails"],
             };
+        }
+
+        /// <summary>Tells two pictures at the same path apart: the next capture may have replaced the first.</summary>
+        internal static string PictureMark(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            using (SHA256 sha = SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(File.ReadAllBytes(path)));
         }
 
         private const string PlayModeRefusal =
@@ -1491,7 +1501,8 @@ namespace TunaSync.UnityMCP.Editor
                 // 6. Re-verify after every awaited preparation step, before the
                 // permission is spent: the SDK builds what is open now, for whoever is
                 // signed in now.
-                string changed = ChangedMeanwhile(target, content, pipeline, storedId, sdkUser, (string)subject["platform"]);
+                string changed = ChangedMeanwhile(target, content, pipeline, storedId, sdkUser, (string)subject["platform"])
+                    ?? OtherThanPermitted(subject, Subject(ctx.Params, target, content));
                 if (changed != null) throw Refused(changed);
                 if (EditorApplication.isPlayingOrWillChangePlaymode) throw Refused(PlayModeRefusal);
                 string notReady = ScriptsRefusal();
@@ -1502,6 +1513,8 @@ namespace TunaSync.UnityMCP.Editor
                 if (target == "world") notReady = WorldBuilderRefusal(builder) ?? SdkListRefusal(builder, descriptor);
                 if (notReady != null) throw Refused(notReady);
                 ctx.Token.ThrowIfCancellationRequested();
+                // The stop file may have been placed while the steps above waited.
+                McpEditorInfo.ThrowIfDisabled();
 
                 // 7. The permission of a person (M-1, 2026-08-12 audit) is used up
                 // here and nowhere else, so a client that skips the npm server
@@ -1556,7 +1569,8 @@ namespace TunaSync.UnityMCP.Editor
                 // 2026-10-25). The panel's own Upload button disables the UI for
                 // the duration; do the same and restore it afterwards.
                 bool? uiWas = SetBuilderUiEnabled(builder, false);
-                HashSet<string> filesBefore = ContentFiles(data);
+                string platform = RecordPlatform(EditorUserBuildSettings.activeBuildTarget);
+                HashSet<string> filesBefore = ContentFiles(data, platform);
                 Task task;
                 try
                 {
@@ -1598,14 +1612,24 @@ namespace TunaSync.UnityMCP.Editor
                     // New content: BuildAndUpload returns a plain Task, and the
                     // fresh ID is only on the PipelineManager the SDK assigned
                     // (2026-11-09: the result reported "" for a new avatar/world).
-                    Component idSource = pipeline != null || target != "world"
-                        ? pipeline
-                        : FindSceneComponent("PipelineManager"); // the build has opened the scene again
+                    Component idSource = pipeline;
+                    if (pipeline == null && target == "world")
+                    {
+                        // The build has opened the scene again. Another scene has another world's ID.
+                        idSource = FindSceneComponent("PipelineManager");
+                        string scene = (string)subject["scene"];
+                        if (idSource == null || (!string.IsNullOrEmpty(scene) && idSource.gameObject.scene.path != scene))
+                        {
+                            throw new McpHandlerException(ErrorCodes.HandlerException,
+                                "vrc.upload: another scene was opened while the upload ran, so the ID of the new world " +
+                                "is not known here. See on the VRChat website whether it has arrived before anything else");
+                        }
+                    }
                     finalId = HandlerUtil.GetFieldOrProp(idSource, "blueprintId") as string;
                 }
 
                 ctx.Report(95, "checking that VRChat has the new version", "verify");
-                object uploaded = await ConfirmUpload(dataType, target, finalId, filesBefore);
+                object uploaded = await ConfirmUpload(dataType, target, finalId, filesBefore, platform);
 
                 ctx.Report(100, "upload complete", "upload");
                 JObject done = new JObject
@@ -1678,6 +1702,18 @@ namespace TunaSync.UnityMCP.Editor
         }
 
         /// <summary>
+        /// Null when the permission is for what is open now, else why it is not. It was looked up
+        /// before the wait for the SDK's builder; ChangedMeanwhile knows only what came after that.
+        /// </summary>
+        internal static string OtherThanPermitted(JObject permitted, JObject now)
+        {
+            List<string> different = UploadTickets.Differences(permitted, now);
+            return different.Count == 0
+                ? null
+                : string.Join(" and ", different) + " changed during preparation; the permission is not for what is open now";
+        }
+
+        /// <summary>
         /// The content's record as VRChat has it after the upload. Throws unless
         /// it lists a content file it did not list before. That BuildAndUpload
         /// returned is no proof: the SDK (3.10.7) swallows network timeouts and
@@ -1685,7 +1721,7 @@ namespace TunaSync.UnityMCP.Editor
         /// A job.cancel does not stop this check: the upload is over by now.
         /// </summary>
         private static async Task<object> ConfirmUpload(Type dataType, string target, string id,
-            HashSet<string> filesBefore)
+            HashSet<string> filesBefore, string platform)
         {
             string found = null;
             for (int attempt = 0; attempt < 3; attempt++)
@@ -1694,7 +1730,7 @@ namespace TunaSync.UnityMCP.Editor
                 try
                 {
                     object record = await LoadExistingContentData(dataType, target, id, CancellationToken.None);
-                    if (!ContentFiles(record).IsSubsetOf(filesBefore)) return record;
+                    if (!ContentFiles(record, platform).IsSubsetOf(filesBefore)) return record;
                     found = "no new content file in the record";
                 }
                 catch (Exception ex)
@@ -1708,14 +1744,23 @@ namespace TunaSync.UnityMCP.Editor
                 "arrive.");
         }
 
-        /// <summary>URLs of the files (one per platform and Unity version) in a VRCWorld / VRCAvatar record.</summary>
-        internal static HashSet<string> ContentFiles(object record)
+        /// <summary>The build target as VRChat's records name it.</summary>
+        internal static string RecordPlatform(BuildTarget target)
+            => target == BuildTarget.Android ? "android" : target == BuildTarget.iOS ? "ios" : "standalonewindows";
+
+        /// <summary>
+        /// URLs of the files (one per platform and Unity version) in a VRCWorld / VRCAvatar record.
+        /// With a platform, those of another one are left out: another editor may be uploading them.
+        /// </summary>
+        internal static HashSet<string> ContentFiles(object record, string platform = null)
         {
             HashSet<string> urls = new HashSet<string>();
             IEnumerable packages = HandlerUtil.GetFieldOrProp(record, "UnityPackages") as IEnumerable;
             if (packages == null) return urls;
             foreach (object package in packages)
             {
+                string of = HandlerUtil.GetFieldOrProp(package, "Platform") as string;
+                if (platform != null && !string.IsNullOrEmpty(of) && of != platform) continue;
                 string url = HandlerUtil.GetFieldOrProp(package, "AssetUrl") as string;
                 if (!string.IsNullOrEmpty(url)) urls.Add(url);
             }

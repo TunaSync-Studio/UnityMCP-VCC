@@ -59,6 +59,15 @@ describe("MCP metadata", () => {
       const actual = Object.fromEntries(listed.tools.map((t) => [t.name, t.annotations]));
       expect(listed.tools).toHaveLength(19);
       expect(actual).toEqual(EXPECTED_ANNOTATIONS);
+      const help = listed.tools.find((t) => t.name === "execute_editor_command")?.description;
+      expect(help).not.toContain("Each call is one step of Undo");
+      expect(help).toContain("Undo.DestroyObjectImmediate");
+      const find = listed.tools.find((t) => t.name === "find_recipe")?.description;
+      expect(find).toMatch(/notes.*only entries containing C#.*execute_editor_command/i);
+      expect(help).toMatch(/C# recipe.*notes cannot run/i);
+      // The client receives these descriptions on every connection.
+      expect(find?.length).toBeLessThanOrEqual(379);
+      expect(help?.length).toBeLessThanOrEqual(1025);
 
       // The protocol makes `arguments` optional.
       const health = await client.request(

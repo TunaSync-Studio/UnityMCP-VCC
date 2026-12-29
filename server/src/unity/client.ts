@@ -165,6 +165,14 @@ function notReadyYet(err: unknown): boolean {
 /** For errors of requests that were never sent, or refused before anything of them ran. */
 const NOTHING_RAN = { started: false };
 
+/** Protocol.Deserialize counts every object and array, including the envelope. */
+function tooDeep(value: unknown, remaining = 64): boolean {
+  if (value === null || typeof value !== "object") return false;
+  if (remaining === 0) return true;
+  const children = Array.isArray(value) ? value : Object.values(value);
+  return children.some((child) => tooDeep(child, remaining - 1));
+}
+
 function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
@@ -370,6 +378,15 @@ export class UnityClient {
     deadlineAt: number,
     opts?: CallOptions,
   ): Promise<unknown> {
+    // A parse error has no request ID to correlate. Reject before registering
+    // a timeout, after the welcome check has selected the actual wire format.
+    if (tooDeep(env)) {
+      return Promise.reject(makeError(
+        "INVALID_PARAMS",
+        "Nothing ran. Reduce the nesting in the arguments. Unity accepts up to 64 levels per request.",
+        { detail: NOTHING_RAN },
+      ));
+    }
     const promise = this.pending.register(env.id, {
       deadlineAt: deadlineAt + this.answerSlackMs,
       ...(opts?.onProgress ? { onProgress: opts.onProgress } : {}),

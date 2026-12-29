@@ -20,7 +20,19 @@ var all = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsInactive.In
 var targets = new List<Transform>(); var notFound = new List<string>(); var ambiguous = new List<object>();
 foreach (var n in names)
 {
-    var hits = all.Where(t => n.Contains("/") ? At(t) == n.Trim('/') : t.name == n).ToList();
+    var hits = new List<Transform>();
+    if (!n.Contains("/")) hits.AddRange(all.Where(t => t.name == n));
+    else
+    {
+        string trimmed = n.Trim('/'); var fallback = new List<Transform>();
+        foreach (var t in all)
+        {
+            string path = At(t);
+            if (path == n) hits.Add(t);
+            else if (trimmed.Length > 0 && path == trimmed) fallback.Add(t);
+        }
+        if (hits.Count == 0) hits = fallback;
+    }
     if (hits.Count == 1) targets.Add(hits[0]); else if (hits.Count == 0) notFound.Add(n); else ambiguous.Add(new { name = n, paths = hits.Select(At).Take(20).ToArray() });
 }
 if (notFound.Count + ambiguous.Count > 0) return new { success = false, error = "nothing was deleted: every name must fit exactly one object. Give paths for the ambiguous ones", notFound, ambiguous };

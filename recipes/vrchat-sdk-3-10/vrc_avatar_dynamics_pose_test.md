@@ -33,17 +33,35 @@ GameObject Avatar(string n)
 var avatar = Avatar((string)args["avatarName"]);
 string action = (string)args["action"] ?? "start"; const string key = "UnityMcp.PhysBoneRest", key2 = "UnityMcp.PhysBoneInside"; var type = T("VRC.Dynamics.VRCPhysBoneBase");
 object Field(object o, string n) => o.GetType().GetField(n)?.GetValue(o); Transform Root(Component c) { var set = Field(c, "rootTransform") as Transform; return set != null ? set : c.transform; } float Size(Transform t) { var s = t.lossyScale; return Mathf.Max(Mathf.Abs(s.x), Mathf.Abs(s.y), Mathf.Abs(s.z)); }
-// every bone below the root of a PhysBone, in the space of the avatar; by path, because tools that work on play move things
-Dictionary<string, (string chain, Vector3 at)> Bones() { var found = new Dictionary<string, (string, Vector3)>(); foreach (var pb in avatar.GetComponentsInChildren(type, true)) { var root = Root(pb); foreach (var t in root.GetComponentsInChildren<Transform>(true)) found[At(t)] = (At(root), avatar.transform.InverseTransformPoint(t.position)); } return found; }
+// Read the SDK exclusions without reinitializing a running simulation. An ignored transform excludes its whole branch.
+Transform[] Affected(Component pb, Transform root)
+{
+    var bones = root.GetComponentsInChildren<Transform>(true);
+    var ignored = (Field(pb, "ignoreTransforms") as IEnumerable<Transform>)?.Where(t => t != null && t.IsChildOf(root)).ToArray();
+    return ignored == null || ignored.Length == 0 ? bones : bones.Where(t => !ignored.Any(t.IsChildOf)).ToArray();
+}
+// By path, because tools that work on play move things.
+Dictionary<string, (string chain, Vector3 at)> Bones(List<(string chain, string where)> inside = null)
+{
+    var found = new Dictionary<string, (string, Vector3)>();
+    foreach (var pb in avatar.GetComponentsInChildren(type, true))
+    {
+        var root = Root(pb); var chain = At(root); var bones = Affected(pb, root);
+        foreach (var t in bones) found[At(t)] = (chain, avatar.transform.InverseTransformPoint(t.position));
+        if (inside != null && Inside(pb, root, bones) is string hit) inside.Add((chain, hit));
+    }
+    return found;
+}
 // a bone that starts in a collider is pushed out of it, whatever the settings are
-string Inside(Component pb)
+string Inside(Component pb, Transform root, Transform[] bones)
 {
     float deepest = 0.005f, thick = (float)Field(pb, "radius"); string where = null; if (thick <= 0) return null; // without a radius it collides with nothing
     foreach (var c in ((System.Collections.IEnumerable)Field(pb, "colliders") ?? new object[0]).OfType<Component>().Where(c => c != null && !(bool)Field(c, "insideBounds")))
     {
         var on = Root(c); float radius = (float)Field(c, "radius") * Size(on), half = Mathf.Max(0, (float)Field(c, "height") * Size(on) / 2 - radius); string shape = Field(c, "shapeType").ToString(); var center = on.TransformPoint((Vector3)Field(c, "position")); var axis = on.rotation * (Quaternion)Field(c, "rotation") * Vector3.up;
-        foreach (var t in Root(pb).GetComponentsInChildren<Transform>(true).Where(t => t != Root(pb)))
+        foreach (var t in bones)
         {
+            if (t == root) continue;
             var off = t.position - center; float along = Vector3.Dot(off, axis), deep = thick * Size(t) + (shape == "Plane" ? -along : radius - (off - axis * (shape == "Capsule" ? Mathf.Clamp(along, -half, half) : 0)).magnitude);
             if (deep > deepest) { deepest = deep; where = At(c.transform) + ": " + t.name + " is " + Math.Round(deep * 100, 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + " cm inside"; }
         }
@@ -53,11 +71,12 @@ string Inside(Component pb)
 if (action == "start")
 {
     if (EditorApplication.isPlayingOrWillChangePlaymode) return new { success = false, error = "leave play mode first" };
-    var rest = Bones(); if (rest.Count == 0) return new { success = false, error = avatar.name + " has no PhysBones" };
+    var inside = new List<(string chain, string where)>();
+    var rest = Bones(inside); if (rest.Count == 0) return new { success = false, error = avatar.name + " has no PhysBones" };
     SessionState.SetString(key, string.Join("\n", rest.Select(b => b.Key + "|" + b.Value.at.x.ToString("R") + "|" + b.Value.at.y.ToString("R") + "|" + b.Value.at.z.ToString("R"))));
-    var inside = avatar.GetComponentsInChildren(type, true).Select(pb => (chain: At(Root(pb)), where: Inside(pb))).Where(x => x.where != null).ToArray(); SessionState.SetString(key2, string.Join("\n", inside.Select(x => x.chain + "|" + x.where)));
+    SessionState.SetString(key2, string.Join("\n", inside.Select(x => x.chain + "|" + x.where)));
     EditorApplication.EnterPlaymode();
-    return new { success = true, avatar = avatar.name, bones = rest.Count, startsInCollider = inside.Length > 0 ? inside.Take(50).Select(x => new { root = x.chain, x.where }).ToArray() : null, next = "call this again with action: result and allow_play_mode: true" };
+    return new { success = true, avatar = avatar.name, bones = rest.Count, startsInCollider = inside.Count > 0 ? inside.Take(50).Select(x => new { root = x.chain, x.where }).ToArray() : null, next = "call this again with action: result and allow_play_mode: true" };
 }
 if (action != "result") return new { success = false, error = "action: start or result" };
 if (!EditorApplication.isPlaying || SessionState.GetString(key, "") == "") return new { success = false, error = "call it with action: start first" };

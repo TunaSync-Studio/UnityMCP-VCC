@@ -23,6 +23,8 @@ export const EDITORS_UNKNOWN =
 
 const PACKAGE = "com.tunasync.unity-mcp";
 const MENU = "Tools > TunaSync Unity MCP";
+const NO_MENU =
+  "If the menu is missing, check the Console for script errors and the package location (including any file: link)";
 
 /** The OS side; replaced in tests. */
 export const editorScan = { processes: unityProcesses, dialogs: describeNativeDialogs };
@@ -66,10 +68,14 @@ async function describe(pid: number, project: string | null): Promise<OpenEditor
     return because("it is not known which project it has open");
   }
   if (!hasPackage(project)) {
-    return because("TunaSync Unity MCP is not installed in this project: the user adds it in VCC or ALCOM (Manage Project)");
+    return because(
+      "TunaSync Unity MCP is not installed in this project. Add it in VCC (Manage Project) or ALCOM. " +
+        "For plain Unity, use Package Manager > + > Add package from git URL. " +
+        "For a local file: link, choose Add package from disk and select the package's package.json",
+    );
   }
   if (fs.existsSync(path.join(project, "UnityMCP.disabled"))) {
-    return because(`turned off by the file UnityMCP.disabled in the project folder: ${MENU} > Toggle Disabled Marker in Unity turns it on again`);
+    return because(`turned off by UnityMCP.disabled. Open ${MENU} > Creator Console and click Enable. ${NO_MENU}`);
   }
   const allowed = consent(project);
   if (allowed !== true && asked.some((d) => d.title === CONSENT_TITLE)) {
@@ -78,19 +84,20 @@ async function describe(pid: number, project: string | null): Promise<OpenEditor
   if (allowed !== true) {
     return because(
       allowed === false
-        ? `not enabled for this project, the user chose so: ${MENU} > Enable For This Project in Unity turns it on`
+        ? `not enabled for this project, the user chose so: ${MENU} > Enable For This Project in Unity turns it on. ${NO_MENU}`
         : `not enabled for this project yet: Unity asks once, when it has finished starting (before 2.7.0 only after a ` +
             `click on its window), and the user presses "Enable" (有効にする). ${MENU} > Enable For This Project does the ` +
-            "same. If neither appears, a script has a compile error",
+            "same. " + NO_MENU,
     );
   }
-  if (other) return because("it connects by itself");
+  const stopped = `Unity MCP may be stopped in its window. Open ${MENU} > Creator Console and click Enable to restart.`;
+  if (other) return because(`it usually connects by itself. ${stopped}`);
   return because(
     dialogs.length > 0
-      ? "Unity is still starting or importing: try again when that is done"
-      : `Unity is still starting or compiling, ${seen === null ? "shows a dialog, " : ""}or a script has a ` +
-          "compile error (Unity then loads no new plugin): the user looks at the " +
-          (seen === null ? "editor" : "Console"),
+      ? `Unity is still starting or importing: try again when that is done. ${stopped}`
+      : `${stopped} If Unity is still starting or compiling, wait. ` +
+          (seen === null ? "Check the editor for a dialog. " : "") +
+          NO_MENU,
   );
 }
 

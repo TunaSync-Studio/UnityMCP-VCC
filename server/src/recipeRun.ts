@@ -8,6 +8,7 @@ export type RecipeArgs = Record<string, unknown>;
 
 export interface RecipeParam {
   name: string;
+  type: string;
   required: boolean;
   /** "avatarName (string, required): the avatar's name or path" */
   text: string;
@@ -28,6 +29,7 @@ export function parseRecipe(markdown: string): RecipeFile {
   return {
     params: params.map(([, name = "", type = "", required, desc = ""]) => ({
       name,
+      type,
       required: required === "true",
       text: `${name} (${type}${required === "true" ? ", required" : ""}): ${desc}`,
     })),
@@ -67,6 +69,12 @@ export function recipeToRun(
   // A recipe of the user's own that declares nothing is left to the plugin.
   const undeclared = params.length === 0 && /\bargs\b/.test(code);
   const unknown = undeclared ? [] : Object.keys(args).filter((n) => !params.some((p) => p.name === n));
+  // Omission intentionally clears labels. Reject an explicit null before removing null arguments.
+  if (entry.name === "asset_label_set" && Object.hasOwn(args, "labels")) {
+    if (!Array.isArray(args.labels) || args.labels.some((label) => typeof label !== "string")) {
+      throw refusal("'labels' must be an array of strings, for example [\"summer\"]");
+    }
+  }
   const given = Object.fromEntries(Object.entries(args).filter(([, value]) => (value ?? null) !== null));
   const missing = params.filter((p) => p.required && !(p.name in given)).map((p) => p.name);
   if (unknown.length > 0 || missing.length > 0) {
@@ -77,6 +85,15 @@ export function recipeToRun(
       ].join(", and ") +
         (params.length > 0 ? `. Its args:\n${params.map((p) => p.text).join("\n")}` : ". It takes no args"),
     );
+  }
+  // Json.NET casts non-zero numbers to true, including on destructive switches.
+  for (const p of params) {
+    if ((p.type !== "boolean" && p.type !== "bool") || !Object.hasOwn(given, p.name)) continue;
+    const value = given[p.name];
+    if (value === "true" || value === "false") given[p.name] = value === "true";
+    else if (typeof value !== "boolean") {
+      throw refusal(`'${entry.name}' needs '${p.name}' to be true or false`);
+    }
   }
   return { entry, code, args: given };
 }

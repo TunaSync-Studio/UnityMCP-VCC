@@ -22,6 +22,6 @@ if (m == null) return new { success = false, error = "materialPath: no material 
 if (enable && !m.shader.keywordSpace.FindKeyword(keyword).isValid) return new { success = false, error = "the shader " + m.shader.name + " has no keyword " + keyword };
 Undo.RecordObject(m, "MCP " + keyword);
 if (enable) m.EnableKeyword(keyword); else m.DisableKeyword(keyword);
-EditorUtility.SetDirty(m); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m);
 return new { success = true, materialPath, keyword, enabled = m.IsKeywordEnabled(keyword) };
 ```

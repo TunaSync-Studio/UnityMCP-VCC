@@ -118,7 +118,7 @@ namespace TunaSync.UnityMCP.Editor
             SessionState.SetString(Key, Protocol.Serialize(all));
         }
 
-        private static List<string> Differences(JObject then, JObject now)
+        internal static List<string> Differences(JObject then, JObject now)
         {
             List<string> different = new List<string>();
             foreach (JProperty p in now.Properties())

@@ -28,8 +28,7 @@ foreach (var g in AssetDatabase.FindAssets("t:Material", new[] { folder.TrimEnd(
     if (m.HasInteger(name)) { Undo.RecordObject(m, "MCP " + name); m.SetInteger(name, value); }
     else if (m.HasFloat(name)) { Undo.RecordObject(m, "MCP " + name); m.SetFloat(name, value); }
     else { withoutProperty++; continue; }
-    EditorUtility.SetDirty(m); affected++;
+    EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m); affected++;
 }
-AssetDatabase.SaveAssets();
 return new { success = affected > 0, error = affected > 0 ? null : "no material in this folder has the number property " + name, affected, withoutProperty, inModels };
 ```

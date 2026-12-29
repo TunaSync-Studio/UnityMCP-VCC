@@ -52,8 +52,28 @@ try
     }
     void Behaviours(StateMachineBehaviour[] bs)
     {
-        // VRCAvatarParameterDriver: parameters[].name / .source; VRCAnimatorPlayAudio: ParameterName
-        foreach (var b in bs) { if (b == null) continue; var so = new SerializedObject(b); var it = so.GetIterator(); while (it.Next(true)) if (it.propertyType == SerializedPropertyType.String && (it.propertyPath == "ParameterName" || it.propertyPath.StartsWith("parameters.") && (it.name == "name" || it.name == "source"))) it.stringValue = Swap(it.stringValue); so.ApplyModifiedProperties(); }
+        void Rename(SerializedProperty p) { if (p != null && p.propertyType == SerializedPropertyType.String && p.stringValue == oldN) p.stringValue = Swap(p.stringValue); }
+        foreach (var b in bs)
+        {
+            if (b == null) continue;
+            string type = b.GetType().FullName;
+            bool driver = type == "VRC.SDK3.Avatars.Components.VRCAvatarParameterDriver";
+            if (!driver && type != "VRC.SDK3.Avatars.Components.VRCAnimatorPlayAudio") continue;
+            var so = new SerializedObject(b);
+            if (!driver) Rename(so.FindProperty("ParameterName"));
+            else
+            {
+                var list = so.FindProperty("parameters");
+                if (list == null || !list.isArray) continue;
+                for (int i = 0; i < list.arraySize; i++)
+                {
+                    var item = list.GetArrayElementAtIndex(i);
+                    Rename(item.FindPropertyRelative("name"));
+                    Rename(item.FindPropertyRelative("source"));
+                }
+            }
+            so.ApplyModifiedProperties();
+        }
     }
     void Machine(AnimatorStateMachine sm)
     {
@@ -75,7 +95,7 @@ try
     foreach (var l in layers)
         if (l.syncedLayerIndex < 0) Machine(l.stateMachine);
         else foreach (var s in States(layers[l.syncedLayerIndex].stateMachine)) { Tree(l.GetOverrideMotion(s)); Behaviours(l.GetOverrideBehaviours(s) ?? new StateMachineBehaviour[0]); }
-    EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+    EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
     return new { success = true, oldName = oldN, newName = newN, usesRenamed = uses, blendTreesInOtherAssets = otherAssets };
 }
 catch (Exception e) { return new { success = false, error = e.Message }; }

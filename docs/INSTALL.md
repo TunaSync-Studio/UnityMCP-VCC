@@ -2,111 +2,162 @@
 
 [日本語版はこちら / Japanese version](INSTALL.ja.md)
 
-Two pieces: a Unity **package** (in your project) and a tiny **MCP server**
-(registered in your AI client). Each piece is a single command / a single
-repository entry, plus a one-time consent click in the editor.
+Back up the project, close it in Unity and choose one installation method.
 
-> **Requirements / status**: Windows, Unity **2022.3** (verified on
-> 2022.3.22f1), Node.js 20.19+. This tool lets an AI run arbitrary C# in your
-> editor — use it on projects under version control. A real `vrc_upload` is
-> double-gated: `confirm:true` **plus** the permission of a person. For
-> screen-shared sessions, `UNITY_MCP_STREAM_MODE=1` locks
-> destructive/publishing tools and masks paths (`docs/STREAMING.md`). See the
-> README's "Before you install" section.
+> Windows, Unity **2022.3** (tested on 2022.3.22f1), Node.js 20.19+.
+> AI can run any C# in Unity. Use version control. A real `vrc_upload` is
+> double-gated: `confirm:true` **plus** the permission of a person.
+> [Before sharing your screen](STREAMING.md) · [Safety](../README.md)
 
 ## 1. Unity package
 
-### VCC / ALCOM (VRChat creators — recommended)
-
-Add the repository once:
+Use this repository URL with VCC or ALCOM.
 
 ```
 https://tunasync-studio.github.io/UnityMCP-VCC/vpm/index.json
 ```
 
-VCC: Settings > Packages > Add Repository → paste the URL.
-Then in any project: Manage Project → install **TunaSync Unity MCP**.
+**VCC**
 
-### Plain Unity (UPM git URL — no VCC needed)
+1. Check that **TunaSync VPM** is enabled in the repository list. If missing,
+   add the URL in package settings or use the [VCC button](https://tunasync-studio.github.io/UnityMCP-VCC/) and confirm.
+2. For each project, open its package list, add **TunaSync Unity MCP** and
+   check the installed version.
 
-Package Manager → `+` → *Add package from git URL*:
+**[ALCOM](https://vrc-get.anatawa12.com/alcom/)**
+
+1. Check **TunaSync VPM** in ALCOM's repositories. Add the URL if missing
+   and make sure it is enabled.
+2. Select your project, add **TunaSync Unity MCP**, apply pending changes
+   and check the installed version.
+
+<details><summary>Plain Unity without VCC (Git URL)</summary>
+
+Check `git --version` in Command Prompt. Unity needs [Git 2.14.0 or newer on PATH](https://docs.unity3d.com/2022.3/Documentation/Manual/upm-ui-giturl.html).
+After installing Git or changing PATH, restart Unity Hub and Unity.
+Open the project in Unity. In Package Manager, add a package by Git URL.
 
 ```
 https://github.com/TunaSync-Studio/UnityMCP-VCC.git?path=/package/com.tunasync.unity-mcp
 ```
 
+To update, use Package Manager's update option if available, or add the same URL again.
+
+</details>
+
 ### First launch
 
-The first time the package loads in a project, Unity asks once: *"Enable the
-MCP bridge for this project?"* — click **Enable**. That's the only click for
-that project (consent is per user × per project). After that the bridge starts
-silently with the editor.
+Open the project in Unity. Read the prompt and choose **Enable** if you agree.
+Unity saves your choice per user and project. If enabled, it listens at startup.
 
-- Change your mind later: `Tools > TunaSync Unity MCP > Creator Console`
-  (enable/disable buttons) or drop a `UnityMCP.disabled` file at the
-  project root.
-- CI / headless: set the environment variable `UNITY_MCP_AUTOCONSENT=1`.
+**Enable and Stop control the Unity connection.** Even when disconnected,
+the AI can search recipes, inspect VCC projects, change packages on disk
+with `vrc-get` and start or close Unity. **Forcing Unity to quit can lose unsaved work.**
+
+- Click **Stop** in `Tools > TunaSync Unity MCP > Creator Console` to disconnect.
+  You can also create `UnityMCP.disabled` in the project folder. Unity checks once
+  a second while it can respond and again before a write. Code already running
+  can still make changes. Click **Enable** to restart, even if you removed the file.
+
+<details><summary>Unattended tests</summary>
+
+Headless Unity cannot ask. First enable the bridge in the editor and close it.
+For unattended tests on a disposable copy, `UNITY_MCP_AUTOCONSENT=1` in the
+Unity process **saves** an initial Yes, even in the GUI. It cannot override
+a previous No or a disabled marker. Avoid setting it for your whole account.
+
+</details>
 
 ## 2. MCP server (your AI client)
 
-Requires Node.js 20.19 or newer.
+In **Command Prompt** on Unity's Windows PC, run each line.
 
-**Claude Code**
-
-```bash
-claude mcp add unity-mcp -- npx -y tunasync-unity-mcp
+```text
+node --version
+npx --version
 ```
 
-**OpenAI Codex CLI**
+Expect Node.js 20.19+ and an npx version. If missing or old, install [Node.js LTS](https://nodejs.org/en/download)
+with npm, reopen Command Prompt and your AI app, then recheck. `npx` may download
+the server. If PowerShell blocks `npx.ps1`, use `npx.cmd`.
 
-```bash
+Choose **one** app. Creator Console can copy these settings. Back up existing
+files, keep other entries, save and restart the app or extension.
+
+<details><summary>Claude Code</summary>
+
+Run this line once in Command Prompt, then restart Claude Code. With
+`--scope user` it works in every folder where you start Claude Code. The
+tools can edit any of your Unity projects.
+
+```text
+claude mcp add --scope user unity-mcp -- npx -y tunasync-unity-mcp
+```
+
+</details>
+
+<details><summary>Codex (CLI, desktop or IDE)</summary>
+
+Use **the Windows PC and user running Unity**. Choose the command or the file.
+For a new **CLI** entry, run this in Command Prompt.
+
+```text
 codex mcp add unity-mcp -- npx -y tunasync-unity-mcp
 ```
 
-The ChatGPT desktop app, Codex CLI and Codex IDE extension share the same
-MCP configuration. In the desktop app / IDE, open **Settings > MCP servers >
-Add server**, choose **STDIO**, set command `npx` and arguments
-`-y`, `tunasync-unity-mcp`, then save and restart. For long NDMF/upload waits,
-you may add `tool_timeout_sec = 1300` to the generated
-`[mcp_servers.unity-mcp]` table in `~/.codex/config.toml`; timed-out jobs keep
-running and can be inspected with `job_status`.
+**Desktop** — Use local Codex. **IDE extension** — Select this local PC.
+For file setup, add or edit this section in `%USERPROFILE%\.codex\config.toml`.
 
-**Claude Desktop** — `claude_desktop_config.json`:
+```toml
+[mcp_servers.unity-mcp]
+command = "npx"
+args = ["-y", "tunasync-unity-mcp"]
+```
+
+For long jobs you can add `tool_timeout_sec = 1300` here. Check `job_status` after a timeout.
+
+</details>
+
+<details><summary>Claude Desktop</summary>
+
+Edit `%APPDATA%\Claude\claude_desktop_config.json`. Use the full example
+only for a new file. In `mcpServers`, add or update only `unity-mcp`.
+Separate entries with commas. Quit the app fully before reopening.
 
 ```json
 { "mcpServers": { "unity-mcp": {
     "command": "npx", "args": ["-y", "tunasync-unity-mcp"] } } }
 ```
 
-**Cursor / other MCP clients**: same command (`npx -y tunasync-unity-mcp`,
-stdio transport).
+</details>
 
-The Creator Console has copy-ready Codex / Claude / Cursor tabs. A read-only
-local preflight is also available without starting an MCP session:
+<details><summary>Cursor</summary>
 
-```bash
-npx -y tunasync-unity-mcp doctor
+Choose **one** file, `.cursor/mcp.json` in the workspace or
+`%USERPROFILE%\.cursor\mcp.json` for all workspaces. Create it if missing.
+In `mcpServers`, add or update only `unity-mcp`.
+
+```json
+{ "mcpServers": { "unity-mcp": {
+    "type": "stdio", "command": "npx", "args": ["-y", "tunasync-unity-mcp"] } } }
 ```
 
-Add `--json` for automation or `--verbose` to include local project names and
-paths. The default output omits those details and never prints registry tokens.
+</details>
+
+Other apps use stdio, command `npx` and separate arguments `-y` and `tunasync-unity-mcp`.
 
 ## 3. Use it
 
-1. Open your Unity project (the bridge auto-starts — check
-   `Tools > TunaSync Unity MCP > Creator Console` if curious).
-2. Talk to your AI. `unity_health_check` confirms the link; from there:
-   `execute_editor_command` (run C# in the editor), `get_editor_state`,
-   `scene_query`, `camera_capture`, `find_recipe` (412 recipes: C# to
-   run by name, and notes), and for VRChat projects `vrc_avatar_audit`,
-   `ndmf_bake_run`, `vrc_upload {dry_run:true}`.
-3. **Without a running editor**, `vcc_project` (project list, installed
-   packages) and `vpm_manage` (add / update packages, create projects) work
-   too. `vpm_manage` needs [vrc-get](https://github.com/vrc-get/vrc-get); for
-   projects with VRChat's Unity 6 beta SDK that is 1.10.0-beta.1 or newer.
+Ask for `unity_health_check` and check the project path before editing.
+With several editors open, give the full folder path as `project`.
 
-Editor start order doesn't matter — the server discovers running editors
-automatically (multiple projects at once are fine; pass `project` to pick).
+- In Unity, try `execute_editor_command` (C#), `get_editor_state`, `scene_query`,
+  `camera_capture` or, for VRChat, `vrc_avatar_audit`, `ndmf_bake_run`,
+  `vrc_upload {dry_run:true}`.
+- `find_recipe` searches code and notes, even with Unity closed. Only entries
+  containing C# can run by name in Unity.
+- `vcc_project` reads VCC projects. `vpm_manage` changes packages with [vrc-get](https://github.com/vrc-get/vrc-get)
+  (1.10.0-beta.1 or newer for the Unity 6 beta SDK).
 
 ## If it does not connect
 
@@ -115,28 +166,41 @@ For every Unity editor that is open, they say what is missing. The usual reasons
 
 - **Not enabled yet**: press **Enable** in the window that Unity shows, or choose
   `Tools > TunaSync Unity MCP > Enable For This Project`.
-- **There is no menu `Tools > TunaSync Unity MCP`**: the package is not in this
-  project (VCC > Manage Project), or a script has a compile error. Unity then loads
-  no new plugin; fix the red errors in the Console first.
+- **Stopped**: click **Enable** in `Tools > TunaSync Unity MCP > Creator Console`.
+- **Missing `Tools > TunaSync Unity MCP`** — Wait for Unity to load, fix script
+  errors in Console and check the package in this project as described below.
+- **`PLUGIN_UPDATE_REQUIRED`** means the plugin lacks a required feature.
 - **Unity shows a dialog, or is still importing**: answer it, or wait.
-- **The AI does not know the tools**: restart the AI client after you registered the
-  server.
+- If tools are missing, restart the AI app after registration.
+
+### Reading the local check
+
+Read the `unity` line from `doctor`. A warning (`[WARN]`) needs attention
+even if the command succeeded. Unity may still be disconnected. For `[FAIL]`,
+fix the reported problem. If the selected project is missing, check which
+project is open. Confirm the connection in your AI app with `unity_health_check`.
+
+The terminal uses its own settings. Add `--json` for JSON. `--verbose` can
+show names and paths, so keep it off screen. Registry tokens are omitted.
 
 ## Updating
 
-Update both sides, so that they are on the same release:
+1. **Update the package** in each project, the way you installed it.
+   - VCC or ALCOM: update TunaSync Unity MCP in the project's package list and
+     apply the changes.
+   - Git URL: update in Package Manager or add the same URL again.
+   - Local `file:`: save and close the project. Rerun the [installer](../README.md#install)
+     with `-PackagePath` pointing to the new package folder.
+2. Return to Unity, wait for loading and restart the AI app. `npx` normally
+   gets the new server by itself.
+3. Ask for `unity_health_check` and compare `server.version` with `project.pluginVersion`.
+   If Unity still shows the previous version, save, reopen it and check again.
 
-1. **Unity package**: VCC → Manage Project → update **TunaSync Unity MCP**.
-   If Unity was open meanwhile, click on its window once: that is when it takes the new
-   version in.
-2. **Server**: restart or reconnect your MCP client session (`/mcp` reconnect
-   in Claude Code). `npx` then fetches the newest version.
-
-MCP clients fetch the tool list **once, when the client session connects**:
-without the restart, the client keeps the old tool descriptions and may reject
-newer parameters with "Input validation error". `unity_health_check` prints
-`server:{version, build, pid, startedAt}` and the plugin's version, so you can
-always see which build answered.
+**Only if the `npx` server stays older**, edit the existing entry. Keep `-y`
+and change the next argument to `tunasync-unity-mcp@X.Y.Z`, with the plugin's
+release number for `X.Y.Z`. Change it again with each update. Normally leave
+the version off. If you built the server from source, rebuild it from the
+matching release. Then restart the AI app and check again.
 
 ## Security model
 
@@ -151,8 +215,7 @@ always see which build answered.
   shared machine can't attach. (Anything running as *your* user or as
   admin can read that file; the tokenless HTTP health peek intentionally
   serves read-only status JSON to any local process.)
-- The AI can execute C# in your editor **only after** you enabled the
-  bridge for that project and configured an MCP client yourself.
+- Running C# through this connection requires the bridge to be enabled.
 
 ## Permitting a real VRChat upload
 

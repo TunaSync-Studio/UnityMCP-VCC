@@ -23,6 +23,6 @@ void Ensure(string f) { if (AssetDatabase.IsValidFolder(f)) return; string up = 
 Ensure(Path.GetDirectoryName(toPath).Replace('\\', '/'));
 var problem = AssetDatabase.MoveAsset(fromPath, toPath);
 if (!string.IsNullOrEmpty(problem)) return new { success = false, error = problem };
-AssetDatabase.SaveAssets();
+AssetDatabase.SaveAssetIfDirty(AssetDatabase.GUIDFromAssetPath(toPath)); // the name inside the file has changed as well
 return new { success = true, fromPath, toPath };
 ```

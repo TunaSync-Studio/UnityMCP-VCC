@@ -192,21 +192,11 @@ namespace TunaSync.UnityMCP.Editor
                     body.Add(new string(' ', end) + line.Substring(end));
                     continue;
                 }
-                Match req = RequiresUsing.Match(line);
-                if (req.Success)
+                foreach (string directive in RequiredUsings(line))
                 {
-                    string[] names = req.Groups[1].Value.Split(',');
-                    for (int n = 0; n < names.Length; n++)
-                    {
-                        string ns = names[n].Trim().TrimEnd(';');
-                        if (ns.Length == 0) continue;
-                        string directive = "using " + ns + ";";
-                        if (seenUsings.Add(when + directive)) own.Add(new KeyValuePair<string, string>(when, directive));
-                    }
-                    body.Add(line); // comment is inert; keep it for line mapping
-                    continue;
+                    if (seenUsings.Add(when + directive)) own.Add(new KeyValuePair<string, string>(when, directive));
                 }
-                body.Add(line);
+                body.Add(line); // keep the comment for line mapping
             }
 
             for (int i = 0; i < DefaultUsings.Length; i++)
@@ -259,6 +249,17 @@ namespace TunaSync.UnityMCP.Editor
                 TakesArgs = takesArgs,
                 ArgsDecided = argsDecided,
             };
+        }
+
+        internal static IEnumerable<string> RequiredUsings(string line)
+        {
+            Match req = RequiresUsing.Match(line);
+            if (!req.Success) yield break;
+            foreach (string name in req.Groups[1].Value.Split(','))
+            {
+                string ns = name.Trim().TrimEnd(';');
+                if (ns.Length > 0) yield return "using " + ns + ";";
+            }
         }
 
         /// <summary>The name that a directive gives to something else, or null.</summary>

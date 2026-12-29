@@ -23,6 +23,6 @@ string layerName = (string)args["layerName"] ?? "NewLayer"; float weight = (floa
 if (ac.layers.Any(l => l.name == layerName)) return new { success = false, error = "there is a layer with this name already: " + layerName };
 ac.AddLayer(layerName);
 var layers = ac.layers; layers[layers.Length - 1].defaultWeight = weight; ac.layers = layers; // layers is a copy
-EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
 return new { success = true, layerName, layerIndex = layers.Length - 1, weight };
 ```

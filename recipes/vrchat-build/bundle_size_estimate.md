@@ -39,9 +39,16 @@ void Walk(GameObject root, string by)
         if (c == null || c is Transform) continue;
         using (var data = new SerializedObject(c))
         {
+            // Managed reference IDs are local to the object being serialized.
+            HashSet<long> seen = null;
             var p = data.GetIterator(); bool into = true;
             while (p.Next(into))
             {
+                if (p.propertyType == SerializedPropertyType.ManagedReference)
+                {
+                    into = (seen ??= new HashSet<long>()).Add(p.managedReferenceId);
+                    continue;
+                }
                 into = p.propertyType != SerializedPropertyType.String; if (p.propertyType != SerializedPropertyType.ObjectReference || links.Contains(p.name)) continue;
                 var o = p.objectReferenceValue; if (o == null) continue; var part = o as GameObject ?? (o as Component)?.gameObject; string at = by ?? AnimationUtility.CalculateTransformPath(t, null);
                 if (part != null) { if (EditorUtility.IsPersistent(part) && followed.Add(part.transform.root.gameObject)) Walk(part.transform.root.gameObject, at); } // a prefab that a script makes copies of

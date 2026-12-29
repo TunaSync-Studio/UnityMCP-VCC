@@ -64,7 +64,12 @@ namespace TunaSync.UnityMCP.Editor
             ["status.connected"] = new[] { "Connected", "接続中" },
             ["status.listening"] = new[] { "Listening (no client yet)", "待機中 (クライアント未接続)" },
             ["status.notRunning"] = new[] { "Not running", "停止中" },
-            ["status.disabled"] = new[] { "Disabled (UnityMCP.disabled)", "無効化中 (UnityMCP.disabled)" },
+            ["status.disabled"] = new[] { "Stopped. Click Enable to restart.", "停止中。再開するには「有効にする」を押してください。" },
+            ["status.sessionStop"] = new[]
+            {
+                "Stopped for this session after a file error. Click Enable to restart. To stay stopped, check that UnityMCP.disabled is in the project folder before restarting Unity.",
+                "ファイルの書き込みに失敗したため、今回は停止しました。再開には「有効にする」を押してください。次回も停止するには、Unity の再起動前にプロジェクト直下に UnityMCP.disabled があることを確認してください。",
+            },
             ["status.consent"] = new[] { "Not enabled (consent)", "未有効化 (同意待ち)" },
             ["header.subtitle"] = new[]
             {
@@ -89,6 +94,12 @@ namespace TunaSync.UnityMCP.Editor
             ["label.lastCommand"] = new[] { "Last command", "最終コマンド" },
             ["label.compileState"] = new[] { "Pipeline", "パイプライン" },
             ["label.diagnostics"] = new[] { "Last result", "前回結果" },
+            ["label.compileTotals"] = new[] { "{0} errors  ·  {1} warnings", "エラー {0} 件  ·  警告 {1} 件" },
+            ["label.compileSample"] = new[]
+            {
+                "Only {0} messages were kept. See the Unity Console for the rest.",
+                "保存したメッセージは {0} 件です。残りは Unity のコンソールで確認してください。",
+            },
             ["label.none"] = new[] { "(none yet)", "(まだ無し)" },
             ["clients.none"] = new[]
             {
@@ -99,16 +110,27 @@ namespace TunaSync.UnityMCP.Editor
             ["btn.enableProject"] = new[] { "Enable MCP for this project", "このプロジェクトでMCPを有効化" },
             ["btn.enableMarker"] = new[] { "Enable (remove marker)", "有効化 (マーカー削除)" },
             ["btn.disableMarker"] = new[] { "Disable (add marker)", "無効化 (マーカー設置)" },
-            ["btn.enableNow"] = new[] { "Enable now", "今すぐ有効化" },
-            ["btn.disableNow"] = new[] { "Stop & disable now", "今すぐ停止・無効化" },
+            ["btn.enableNow"] = new[] { "Enable", "有効にする" },
+            ["btn.disableNow"] = new[] { "Stop", "停止" },
             ["btn.cancel"] = new[] { "Cancel", "中止" },
             ["btn.keep"] = new[] { "Keep running", "続行" },
             ["btn.copyHealth"] = new[] { "Copy health URL", "ヘルスURLをコピー" },
             ["btn.copyMcpConfig"] = new[] { "Copy MCP config", "MCP設定をコピー" },
-            ["btn.copyDiagnostics"] = new[] { "Copy sanitized diagnostics JSON", "診断JSONをコピー (絶対パス除外)" },
+            ["btn.copyDiagnostics"] = new[] { "Copy diagnostics JSON — review before sharing", "診断 JSON をコピー（共有前に内容を確認してください）" },
             ["btn.openRegistry"] = new[] { "Open discovery registry", "discovery registryを開く" },
             ["btn.openDocs"] = new[] { "Open documentation", "ドキュメントを開く" },
             ["btn.copySetup"] = new[] { "Copy setup", "設定をコピー" },
+            ["setup.command"] = new[]
+            {
+                "Paste this into Command Prompt and run it once. Then restart the AI app.",
+                "コマンドプロンプトに貼り付けて 1 回だけ実行し、AI アプリを起動し直してください。",
+            },
+            // {0} = the settings file, {1} = the app.
+            ["setup.file"] = new[]
+            {
+                "This goes into {0}. If the file has other settings, keep them and add only \"unity-mcp\" to its mcpServers. Then restart {1}.",
+                "{0} に入れます。ほかの設定がある時はそのまま残し、mcpServers の中に \"unity-mcp\" だけを足してください。保存したら {1} を起動し直します。",
+            },
             // {0} = the arm lifetime in minutes (UNITY_MCP_ARM_TTL_MIN, default 30).
             ["btn.armUpload"] = new[] { "Arm one upload ({0} min)", "アップロード1回を許可 ({0}分)" },
             ["btn.disarmUpload"] = new[] { "Disarm", "許可を解除" },
@@ -132,6 +154,11 @@ namespace TunaSync.UnityMCP.Editor
                 "使ってください。\n\n" +
                 "接続できるのは、この PC のプログラムだけです (127.0.0.1)。" +
                 "Tools > TunaSync Unity MCP でいつでも変えられます。",
+            },
+            ["jobs.evalCancelled"] = new[]
+            {
+                JobManager.EvalCancelled,
+                "コードの実行中に中止しました。待ち時間のあるコードはその後も動き、プロジェクトを変更することがあります。もう一度実行する前にプロジェクトを確認してください。",
             },
             ["dialog.cancelJob"] = new[]
             {
@@ -220,7 +247,7 @@ namespace TunaSync.UnityMCP.Editor
                 "MCP client config copied to clipboard.",
                 "MCPクライアント設定をクリップボードにコピーしました。",
             },
-            ["toast.diagnosticsCopied"] = new[] { "Sanitized diagnostics copied.", "絶対パスを除いた診断をコピーしました。" },
+            ["toast.diagnosticsCopied"] = new[] { "Diagnostics copied. Look them over before sharing.", "診断をコピーしました。共有前に内容を確認してください。" },
             ["toast.healthCopied"] = new[] { "Health URL copied.", "ヘルスURLをコピーしました。" },
             ["toast.enabled"] = new[] { "Listener and registry started immediately.", "listenerとregistryを即時起動しました。" },
             ["toast.disabled"] = new[] { "Listener and registry stopped immediately.", "listenerとregistryを即時停止しました。" },

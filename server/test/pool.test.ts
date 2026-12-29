@@ -7,7 +7,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Config } from "../src/config.js";
+import { resolveProject } from "../src/discovery.js";
 import { UnityMcpError } from "../src/errors.js";
+import { registryFileName } from "../src/protocol.js";
 import { ProjectPool } from "../src/unity/pool.js";
 
 /** Higher than any process id: an editor that has crashed. */
@@ -63,6 +65,18 @@ describe("ProjectPool selector meaning", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
+  it("a blank selector cannot bypass a closed default or bind to the only open editor", () => {
+    const cfg = { registryDir: tmp, projectSelector: "C:/Projects/Wanted", defaultTimeoutMs: 5000 };
+    pool = new ProjectPool(cfg);
+    writeEntry(tmp, "other.json", "C:/Projects/Other", "Other");
+    expect(codeOf(() => pool.resolve())).toBe("PROJECT_NOT_FOUND");
+    for (const sel of ["", " \t", "\u3000"]) {
+      expect(codeOf(() => pool.resolve(sel))).toBe("PROJECT_NOT_FOUND");
+      expect(codeOf(() => resolveProject(cfg, sel))).toBe("PROJECT_NOT_FOUND");
+    }
+    expect(pool.resolve("Other").entry.projectName).toBe("Other");
+  });
+
   it("a bare name keeps meaning its project while that editor restarts", () => {
     const a = writeEntry(tmp, "a.json", "C:/VRChat/fox_neo01", "fox_neo01");
     writeEntry(tmp, "b.json", "C:/VRChat/fox_neo01_jacket", "fox_neo01_jacket");
@@ -83,6 +97,33 @@ describe("ProjectPool selector meaning", () => {
     // The editor comes back: the selector resolves to it again.
     writeEntry(tmp, "a.json", "C:/VRChat/fox_neo01", "fox_neo01");
     expect(pool.resolve("FOX_NEO01").entry.projectName).toBe("fox_neo01");
+  });
+
+  it("never guesses or pins a project when a registry file cannot be read", () => {
+    writeEntry(tmp, "b.json", "C:/P/Avatar2", "Avatar2");
+    const name = registryFileName("C:/P/Avatar");
+    const file = path.join(tmp, name);
+    fs.mkdirSync(file); // fails readFileSync even on a machine that ignores file permissions
+    expect(codeOf(() => pool.resolve("Avatar"))).toBe("PROJECT_AMBIGUOUS");
+    expect(codeOf(() => pool.resolve())).toBe("PROJECT_AMBIGUOUS");
+    expect(pool.resolve("C:/P/Avatar2").entry.projectName).toBe("Avatar2");
+    fs.rmdirSync(file);
+    writeEntry(tmp, name, "C:/P/Avatar", "Avatar");
+    expect(pool.resolve("Avatar").entry.projectName).toBe("Avatar");
+  });
+
+  it("a damaged registry file, as a crash of the PC can leave, blocks nothing", () => {
+    writeEntry(tmp, "b.json", "C:/P/Avatar2", "Avatar2");
+    fs.writeFileSync(path.join(tmp, registryFileName("C:/P/Avatar")), "");
+    expect(pool.resolve("Avatar").entry.projectName).toBe("Avatar2");
+    expect(pool.resolve().entry.projectName).toBe("Avatar2");
+  });
+
+  it("checks for an unreadable rival even for a remembered fragment", () => {
+    writeEntry(tmp, "b.json", "C:/P/Avatar2", "Avatar2");
+    expect(pool.resolve("Avatar").entry.projectName).toBe("Avatar2");
+    fs.mkdirSync(path.join(tmp, registryFileName("C:/P/Avatar")));
+    expect(codeOf(() => pool.resolve("Avatar"))).toBe("PROJECT_AMBIGUOUS");
   });
 
   it("a fragment keeps meaning the project it first matched", () => {

@@ -120,6 +120,31 @@ describe("F-5/F-10: job_status all-jobs summarization", () => {
     expect(body[0]?.logs).toHaveLength(50);
   });
 
+  it("job_status treats a blank job_id like an omitted one and summarizes the list", async () => {
+    h = await setup({ handlers: { "job.status": () => FAT_JOBS_ARRAY } });
+    const list = jsonOf(await h.callTool("job_status", {}));
+    expect(list.summarized).toBe(true);
+    for (const job_id of ["", " \t　"]) {
+      const res = await h.callTool("job_status", { job_id });
+      expect(res.isError).toBeFalsy();
+      expect(jsonOf(res)).toEqual(list);
+    }
+    const calls = h.mock.received.reqs.filter((r) => r.method === "job.status");
+    expect(calls.map((r) => r.params)).toEqual([{}, {}, {}]);
+  });
+
+  it("job_cancel refuses a blank job_id before contacting Unity", async () => {
+    h = await setup();
+    for (const job_id of ["", " \t　"]) {
+      const res = await h.callTool("job_cancel", { job_id });
+      expect(res.isError).toBe(true);
+      expect(JSON.stringify(res.content)).toMatch(/job_id.*blank/);
+    }
+    expect(h.mock.received.reqs).toHaveLength(0);
+    await h.callTool("job_cancel", { job_id: "job-1" });
+    expect(h.mock.received.reqs.find((r) => r.method === "job.cancel")?.params).toEqual({ jobId: "job-1" });
+  });
+
   it("job_id lookups are never summarized", async () => {
     h = await setup({
       handlers: {

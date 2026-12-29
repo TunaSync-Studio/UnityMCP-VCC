@@ -23,6 +23,6 @@ IEnumerable<AnimatorState> States(AnimatorStateMachine m) => m.states.Select(s =
 var all = ac.layers.Where(l => l.syncedLayerIndex < 0).SelectMany(l => States(l.stateMachine)).SelectMany(s => s.transitions).ToArray();
 if (all.Length == 0) return new { success = false, error = "this controller has no transition between states" };
 foreach (var t in all) { t.duration = duration; EditorUtility.SetDirty(t); }
-EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
 return new { success = true, controllerPath, affected = all.Length, duration, inSeconds = all.Count(t => t.hasFixedDuration) };
 ```

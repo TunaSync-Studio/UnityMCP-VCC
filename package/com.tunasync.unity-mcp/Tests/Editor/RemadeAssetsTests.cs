@@ -9,12 +9,15 @@ namespace TunaSync.UnityMCP.Editor.Tests
     // was in its place. Snippets that make the same assets again must not see that.
     public sealed class RemadeAssetsTests
     {
-        private const string Folder = "Assets/UnityMcpRemadeAssetsTest";
+        private string _folderId;
+        private string Folder => string.IsNullOrEmpty(_folderId) ? null : AssetDatabase.GUIDToAssetPath(_folderId);
 
         [SetUp]
         public void StartSnippet()
         {
-            AssetDatabase.CreateFolder("Assets", "UnityMcpRemadeAssetsTest");
+            // Unity picks a different name if this folder already exists.
+            _folderId = AssetDatabase.CreateFolder("Assets", "UnityMcpRemadeAssetsTest");
+            Assert.IsFalse(string.IsNullOrEmpty(Folder));
             RemadeAssets.Begin();
         }
 
@@ -22,7 +25,8 @@ namespace TunaSync.UnityMCP.Editor.Tests
         public void EndSnippet()
         {
             RemadeAssets.End();
-            AssetDatabase.DeleteAsset(Folder);
+            if (!string.IsNullOrEmpty(Folder)) AssetDatabase.DeleteAsset(Folder);
+            _folderId = null;
         }
 
         [Test]
@@ -31,13 +35,22 @@ namespace TunaSync.UnityMCP.Editor.Tests
             string path = Folder + "/Clip.anim";
             if (place != "new")
             {
-                MakeClip(path, 24);
-                AssetDatabase.SaveAssets();
+                AssetDatabase.SaveAssetIfDirty(MakeClip(path, 24));
                 if (place == "deleted") AssetDatabase.DeleteAsset(path);
             }
             AnimationClip clip = MakeClip(path, 30);
             MakeClip(Folder + "/Next.anim", 12);
             Assert.AreEqual(30f, clip.frameRate);
+        }
+
+        [Test]
+        public void SecondFixtureLeavesFirstFolderAlone()
+        {
+            var other = new RemadeAssetsTests();
+            other.StartSnippet();
+            try { Assert.AreNotEqual(Folder, other.Folder); }
+            finally { other.EndSnippet(); }
+            Assert.IsTrue(AssetDatabase.IsValidFolder(Folder));
         }
 
         [Test]

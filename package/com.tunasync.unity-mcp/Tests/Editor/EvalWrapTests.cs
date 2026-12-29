@@ -1,9 +1,31 @@
 using NUnit.Framework;
+using System;
+using System.Threading.Tasks;
 
 namespace TunaSync.UnityMCP.Editor.Tests
 {
     public sealed class EvalWrapTests
     {
+        private static class EntryPoints
+        {
+            public static async void AsyncVoid() { await Task.Yield(); }
+            public static void PlainVoid() { }
+            public static async Task Wait() { await Task.Yield(); }
+            public static async Task<object> Answer() { await Task.Yield(); return 42; }
+        }
+
+        [Test]
+        public void RejectAsyncVoidBeforeInvokingTheSnippet()
+        {
+            Type type = typeof(EntryPoints);
+            var error = Assert.Throws<McpHandlerException>(() => EvalService.CheckReturnType(type.GetMethod("AsyncVoid")));
+            Assert.AreEqual(ErrorCodes.EvalRuntimeError, error.Error.Code);
+            StringAssert.Contains("async void", error.Message);
+            StringAssert.Contains("Task", error.Message);
+            foreach (string name in new[] { "PlainVoid", "Wait", "Answer" })
+                EvalService.CheckReturnType(type.GetMethod(name));
+        }
+
         private static string Body(EvalWrapResult wrap)
         {
             string[] lines = wrap.Source.Split('\n');

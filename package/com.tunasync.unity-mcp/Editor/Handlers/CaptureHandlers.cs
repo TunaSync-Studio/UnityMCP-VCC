@@ -26,7 +26,7 @@ namespace TunaSync.UnityMCP.Editor
 
         // ---- camera.capture -------------------------------------------------
 
-        private static async Task<object> CameraCapture(JObject p, RequestContext ctx)
+        internal static async Task<object> CameraCapture(JObject p, RequestContext ctx)
         {
             string view = ReadString(p, "view") ?? "scene";
             if (view != "scene" && view != "game" && view != "camera")
@@ -61,8 +61,10 @@ namespace TunaSync.UnityMCP.Editor
             int width = Clamp(ReadInt(p, "width", 1280), 16, 4096);
             int height = Clamp(ReadInt(p, "height", 720), 16, 4096);
             string outputPath = ResolveOutputPath(ReadString(p, "outputPath"));
+            bool overwrite = p?["overwrite"]?.Type == JTokenType.Boolean && (bool)p["overwrite"];
             JToken preview = p != null ? p["preview"] : null;
 
+            CheckExistingPng(outputPath, overwrite, McpEditorInfo.ProjectPath);
             string ndmfPreview = await NdmfPreview.BringUpToDate(ctx.Token);
             Texture2D picture = null;
             try
@@ -72,8 +74,8 @@ namespace TunaSync.UnityMCP.Editor
                     : RenderFrom(position.Value, lookAt ?? DrawnBounds(Focus(focusTarget)).center,
                         fov ?? 60f, width, height);
                 byte[] png = picture.EncodeToPNG();
-                Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
-                File.WriteAllBytes(outputPath, png);
+                ctx.Token.ThrowIfCancellationRequested();
+                SavePng(outputPath, png, overwrite, McpEditorInfo.ProjectPath);
                 return new
                 {
                     path = outputPath,
@@ -385,13 +387,16 @@ namespace TunaSync.UnityMCP.Editor
             return bounds;
         }
 
-        private static string ResolveOutputPath(string requested)
+        internal static string ResolveOutputPath(string requested)
         {
             if (!string.IsNullOrEmpty(requested))
             {
-                return Path.IsPathRooted(requested)
+                string full = Path.GetFullPath(Path.IsPathRooted(requested)
                     ? requested
-                    : Path.Combine(McpEditorInfo.ProjectPath, requested);
+                    : Path.Combine(McpEditorInfo.ProjectPath, requested));
+                if (!full.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                    throw new McpHandlerException(ErrorCodes.InvalidParams, "Choose a .png file for output_path.");
+                return full;
             }
             string project = Sanitize(McpEditorInfo.ProjectName);
             string dir = Path.Combine(
@@ -399,6 +404,59 @@ namespace TunaSync.UnityMCP.Editor
                 "UnityMCP", "captures", project);
             string file = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + ".png";
             return Path.Combine(dir, file);
+        }
+
+        private static bool CheckExistingPng(string file, bool overwrite, string projectPath)
+        {
+            if (!File.Exists(file)) return false;
+            using (var stream = File.OpenRead(file))
+            {
+                foreach (byte b in new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })
+                    if (stream.ReadByte() != b)
+                        throw new McpHandlerException(ErrorCodes.InvalidParams, "This is not a PNG. Choose another file name.");
+            }
+            bool Inside(string folder) => file.StartsWith(
+                Path.GetFullPath(Path.Combine(projectPath, folder)) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
+            if (!overwrite && (Inside("Assets") || Inside("Packages")))
+                throw new McpHandlerException(ErrorCodes.InvalidParams,
+                    "Project PNG already exists. Choose another file name or pass overwrite:true.");
+            return true;
+        }
+
+        internal static void SavePng(string file, byte[] png, bool overwrite, string projectPath)
+        {
+            McpEditorInfo.ThrowIfDisabled();
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            // A different file may have appeared while the preview was drawn.
+            if (CheckExistingPng(file, overwrite, projectPath))
+            {
+                // Replace the directory entry only after a complete write. Never truncate a link target.
+                string tmp = Path.Combine(Path.GetDirectoryName(file), Guid.NewGuid().ToString("N") + ".tmp");
+                try
+                {
+                    File.WriteAllBytes(tmp, png);
+                    File.Replace(tmp, file, null, true);
+                }
+                finally { File.Delete(tmp); }
+                return;
+            }
+            FileStream stream;
+            try { stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write); }
+            catch (IOException) when (File.Exists(file))
+            {
+                throw new McpHandlerException(ErrorCodes.InvalidParams,
+                    "A file appeared here. Choose another file name or try again.");
+            }
+            try
+            {
+                using (stream) stream.Write(png, 0, png.Length);
+            }
+            catch
+            {
+                File.Delete(file); // half a picture (a full disk) would stand in the way of the next try
+                throw;
+            }
         }
 
         private static string Sanitize(string name)

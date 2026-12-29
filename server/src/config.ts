@@ -23,7 +23,7 @@ export interface Config {
    * hand-built test configs = disabled.
    */
   stream?: StreamModeState;
-  /** UNITY_MCP_IMAGES=0: camera_capture answers with the path alone, for a model that cannot see. */
+  /** UNITY_MCP_IMAGES=0: camera_capture returns the path and details without a preview. */
   images?: boolean;
 }
 

@@ -19,6 +19,6 @@ if (clip == null) return new { success = false, error = "clipPath: no animation 
 if (!AssetDatabase.IsNativeAsset(clip)) return new { success = false, error = "this clip is inside a model file, a change would be lost at the next import: duplicate the clip first (Ctrl+D), or change it in the model's Animation tab" };
 int removed = AnimationUtility.GetAnimationEvents(clip).Length;
 AnimationUtility.SetAnimationEvents(clip, new AnimationEvent[0]);
-EditorUtility.SetDirty(clip); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(clip); AssetDatabase.SaveAssetIfDirty(clip);
 return new { success = true, clipPath, removed };
 ```

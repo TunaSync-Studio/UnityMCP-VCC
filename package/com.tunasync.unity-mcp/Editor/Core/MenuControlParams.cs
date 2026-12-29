@@ -37,6 +37,12 @@ namespace TunaSync.UnityMCP.Editor
             return NameOf(Field(control, "parameter"));
         }
 
+        internal static object SubMenu(object control, object type)
+        {
+            // Changing a control to a toggle can leave the old reference serialized.
+            return type?.ToString() == "SubMenu" ? Field(control, "subMenu") : null;
+        }
+
         /// <summary>
         /// `control.subParameters[].name` in declaration order (axis order
         /// matters for Two/FourAxis), empties dropped.

@@ -1,7 +1,7 @@
 // Read-only local diagnostics. This module never creates, edits, registers or
 // deletes a Unity/VCC project and never prints registry authentication tokens.
 import { config, type Config } from "./config.js";
-import { isOpen, scanRegistry, type DiscoveredProject } from "./discovery.js";
+import { isOpen, resolveScannedProject, scanRegistry, type DiscoveredProject } from "./discovery.js";
 import { EDITORS_UNKNOWN, unreachableEditors, type OpenEditor } from "./openEditors.js";
 import { RecipeLibrary } from "./recipes.js";
 import { SERVER_BUILD_TS, SERVER_VERSION, packageOnDisk, pairingNote } from "./version.js";
@@ -57,21 +57,28 @@ function nodeSatisfiesMin(version: string): boolean {
   return minor !== undefined && Number.isFinite(minor) && minor >= NODE_MIN[1];
 }
 
+export function nodeWarning(version: string): string | undefined {
+  if (nodeSatisfiesMin(version)) return undefined;
+  return `Node ${version} is unsupported. Install Node ${NODE_MIN.join(".")} or newer and restart your AI client.`;
+}
+
 export async function buildDoctorReport(
   deps: DoctorDeps,
   options: DoctorOptions = {},
 ): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
-  const verbose = options.verbose === true;
+  // Verbose output enumerates the same private projects as vcc_project.
+  const verbose = options.verbose === true && !deps.cfg.stream?.enabled;
+  if (options.verbose && !verbose) {
+    checks.push({ id: "stream", status: "warn", message: "Streaming mode hides --verbose details." });
+  }
 
-  const nodeOk = nodeSatisfiesMin(deps.nodeVersion);
+  const warningForNode = nodeWarning(deps.nodeVersion);
   const nodeMin = `${NODE_MIN[0]}.${NODE_MIN[1]}`;
   checks.push({
     id: "node",
-    status: nodeOk ? "pass" : "fail",
-    message: nodeOk
-      ? `Node ${deps.nodeVersion} satisfies the >=${nodeMin} requirement.`
-      : `Node ${deps.nodeVersion} is unsupported; install Node ${nodeMin} or newer.`,
+    status: warningForNode ? "fail" : "pass",
+    message: warningForNode ?? `Node ${deps.nodeVersion} satisfies the >=${nodeMin} requirement.`,
   });
 
   checks.push({
@@ -98,6 +105,8 @@ export async function buildDoctorReport(
   }
 
   const discovered = deps.scan(deps.cfg);
+  const selector = deps.cfg.projectSelector?.trim();
+  let selectedResponsive: boolean | undefined;
   const live = discovered.filter((project) => project.alive);
   const stale = discovered.filter((project) => !project.alive);
   const found = discovered.some(isOpen) || deps.openEditors === undefined ? [] : await deps.openEditors();
@@ -119,50 +128,70 @@ export async function buildDoctorReport(
         : {}),
     });
   } else {
-    const probes = await Promise.all(
-      live.map(async (project) => {
-        try {
-          const health = (await deps.probeHealth(project.entry.port)) as Record<string, unknown>;
-          return {
-            pid: project.entry.pid,
-            unityVersion: project.entry.unityVersion,
-            pluginVersion:
-              typeof health.pluginVersion === "string"
-                ? health.pluginVersion
-                : project.entry.pluginVersion,
-            responsive: health.status === "ok",
-            ...(verbose
-              ? { name: project.entry.projectName, projectPath: project.entry.projectPath }
-              : {}),
-          };
-        } catch (error) {
-          return {
-            pid: project.entry.pid,
-            unityVersion: project.entry.unityVersion,
-            pluginVersion: project.entry.pluginVersion,
-            responsive: false,
-            error: error instanceof Error ? error.message : String(error),
-            ...(verbose
-              ? { name: project.entry.projectName, projectPath: project.entry.projectPath }
-              : {}),
-          };
-        }
-      }),
-    );
-    const broken = probes.filter((probe) => !probe.responsive);
-    const staleDetail = stale.map((project) => ({
+    const unidentified = {
+      responsive: null,
+      unresolved: true,
+      error: "Cannot tell which Unity editor answered on this port. Wait a moment and run doctor again.",
+    };
+    const taken = "Another editor is using this port. This editor may be reloading. Run doctor again in a moment.";
+    const open = discovered.filter(isOpen);
+    const replies = new Map<number, Promise<unknown>>();
+    const probe = async ({ entry }: DiscoveredProject) => {
+      const { port, projectName } = entry;
+      try {
+        // A reloading editor leaves its entry behind. Compare every entry
+        // on the port with the same reply, even if the listener changes.
+        if (!replies.has(port)) replies.set(port, deps.probeHealth(port));
+        const health = ((await replies.get(port)) ?? {}) as Record<string, unknown>;
+        const name = health.projectName;
+        if (typeof name !== "string" || !name.trim() || !projectName.trim()) return unidentified;
+        if (name !== projectName) return { responsive: false, unresolved: true, error: taken };
+        const named = open.filter((p) => p.entry.port === port && p.entry.projectName === name);
+        if (named.length > 1) return unidentified;
+        return {
+          responsive: health.status === "ok",
+          ...(typeof health.pluginVersion === "string" ? { pluginVersion: health.pluginVersion } : {}),
+        };
+      } catch (error) {
+        if (deps.cfg.stream?.enabled) return { responsive: false };
+        return { responsive: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    };
+    const liveChecks = live.map(async (project) => ({
+      pid: project.entry.pid,
+      unityVersion: project.entry.unityVersion,
+      pluginVersion: project.entry.pluginVersion,
+      ...(await probe(project)),
+      ...(verbose ? { name: project.entry.projectName, projectPath: project.entry.projectPath } : {}),
+    }));
+    // A blocked main thread can still have a working health endpoint.
+    const staleChecks = stale.map(async (project) => ({
       pid: project.entry.pid,
       reason: project.reason,
-      ...(verbose
-        ? { name: project.entry.projectName, projectPath: project.entry.projectPath }
-        : {}),
+      ...(isOpen(project) ? { health: await probe(project) } : {}),
+      ...(verbose ? { name: project.entry.projectName, projectPath: project.entry.projectPath } : {}),
     }));
+    const probes = await Promise.all(liveChecks);
+    const staleDetail = await Promise.all(staleChecks);
+    if (selector) {
+      try {
+        const selected = resolveScannedProject(deps.cfg, discovered, selector);
+        // A port can be shared during reload. Only this live entry's own reply counts.
+        const index = live.findIndex((project) => project.entry === selected);
+        selectedResponsive = probes[index]?.responsive === true;
+      } catch {
+        // A missing or ambiguous selection can name private projects in the error.
+      }
+    }
+    const broken = probes.filter((probe) => !probe.responsive);
     const blocked = stale.some((project) => project.reason === "unresponsive");
     const fail = broken.length > 0 || blocked;
     const notes = [
       ...new Set(
         probes.map((probe, i) =>
-          pairingNote(probe.pluginVersion, SERVER_VERSION, packageOnDisk(live[i]!.entry.projectPath)),
+          "unresolved" in probe
+            ? null
+            : pairingNote(probe.pluginVersion, SERVER_VERSION, packageOnDisk(live[i]!.entry.projectPath)),
         ),
       ),
     ].filter((note) => note !== null);
@@ -174,7 +203,7 @@ export async function buildDoctorReport(
           ? blocked
             ? "A Unity editor is open but has not reacted for minutes: a dialog waits for the user, or a long " +
               "import or command runs."
-            : "A Unity editor is open but does not answer."
+            : broken.find((probe) => "unresolved" in probe)?.error ?? "A Unity editor is open but does not answer."
           : live.length > 0
             ? `${live.length} Unity editor${live.length === 1 ? " is" : "s are"} responsive.`
             : "Registry entries exist, but no connectable Unity editor is currently available.",
@@ -185,14 +214,30 @@ export async function buildDoctorReport(
     });
   }
 
+  if (selector) {
+    checks.push({
+      id: "project",
+      status: selectedResponsive ? "pass" : "warn",
+      message: selectedResponsive === undefined
+        ? "UNITY_MCP_PROJECT does not select one open project. Open it, set its full path or remove the filter. " +
+          "Restart the client after changing settings."
+        : selectedResponsive
+          ? "UNITY_MCP_PROJECT selects a responsive editor."
+          : "Cannot confirm a response from the selected editor. Check Unity for dialogs and run doctor again.",
+      ...(verbose ? { detail: { project: selector } } : {}),
+    });
+  }
+
   const vcc = deps.vccProjects.projects;
+  const warning = deps.vccProjects.warning;
   const existing = vcc.filter((project) => project.exists);
   checks.push({
     id: "vcc",
-    status: vcc.length > 0 ? "pass" : "warn",
-    message:
-      vcc.length > 0
-        ? `VCC knows ${vcc.length} project${vcc.length === 1 ? "" : "s"}; ${existing.length} exist on disk.`
+    status: !warning && existing.length > 0 ? "pass" : "warn",
+    message: warning
+      ? `VCC: ${warning}. Editor MCP tools still work without VCC.`
+      : vcc.length > 0
+        ? `VCC lists ${vcc.length} project${vcc.length === 1 ? "" : "s"}. Found ${existing.length} on disk.`
         : "No VCC projects were found. Editor MCP tools still work without VCC.",
     detail: verbose
       ? {
@@ -205,7 +250,7 @@ export async function buildDoctorReport(
           })),
           settingsPath: deps.vccProjects.settingsPath,
         }
-      : {
+      : warning ? undefined : {
           known: vcc.length,
           existing: existing.length,
           withVpmManifest: vcc.filter((project) => project.hasVpmManifest).length,
@@ -254,6 +299,12 @@ async function askVrcGetVersion(): Promise<string | null> {
   }
 }
 
+export function doctorResult(report: DoctorReport): string {
+  if (!report.ok) return "needs attention";
+  if (report.summary.warn > 0) return "checks completed with warnings - review [WARN] above";
+  return "all checks passed";
+}
+
 export async function runDoctorCli(args: string[]): Promise<number> {
   const json = args.includes("--json");
   const verbose = args.includes("--verbose");
@@ -286,7 +337,7 @@ export async function runDoctorCli(args: string[]): Promise<number> {
       }
     }
     process.stdout.write(
-      `Result: ${report.ok ? "ready" : "needs attention"} ` +
+      `Result: ${doctorResult(report)} ` +
         `(${report.summary.pass} pass, ${report.summary.warn} warn, ${report.summary.fail} fail)\n`,
     );
   }

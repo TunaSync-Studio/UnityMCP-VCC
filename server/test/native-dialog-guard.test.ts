@@ -147,6 +147,30 @@ describe("native_dialog tool", () => {
       arguments: { project: "C:/proj", expected_title: title, button: "OK", confirm: true },
     })) as CallToolResult;
 
+  it.each([
+    ["Sign-in required", "Press OK to link your account."],
+    ["SIGN   IN", "Press OK to continue."],
+    ["Notice", "Please log\t out."],
+    ["Notice", "Please sign‐in."],
+    ["Log-in", "Press OK to continue."],
+    ["Sign‑out", "Press OK to continue."],
+    ["Notice", "Press OK to link your account."],
+    ["Notice", "Sign-in required."],
+    ["お知らせ", "アカウントを連携します。"],
+  ])("leaves account prompts to the user even with confirm:true (%s, %s)", async (title, text) => {
+    os_.dialogs = [{ title, text, buttons: ["OK"] }];
+    expect((await call(title)).isError).toBe(true);
+    expect(os_.click).not.toHaveBeenCalled();
+  });
+
+  it.each(["Failed to assign input", "Check log output", "Accounting error"])(
+    "allows an ordinary error in the title and text (%s)", async (message) => {
+      os_.dialogs = [{ title: message, text: message, buttons: ["OK"] }];
+      expect((await call(message)).isError).not.toBe(true);
+      expect(os_.click).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("does not click the copyright certification even with confirm:true", async () => {
     os_.dialogs = [
       { title: "Copyright ownership agreement", buttons: ["OK", "Cancel"], text: AGREEMENT_TEXT },

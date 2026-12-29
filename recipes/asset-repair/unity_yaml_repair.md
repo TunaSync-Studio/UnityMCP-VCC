@@ -19,7 +19,14 @@ qa: review
 string filePath = (string)args["filePath"]; bool repair = (bool?)args["repair"] ?? false;
 if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return new { success = false, error = "filePath required: a prefab, scene or asset of this project" };
 var lines = File.ReadAllLines(filePath); if (lines.Length == 0 || !lines[0].StartsWith("%YAML")) return new { success = false, error = "this file is not in Unity's text format, so it cannot be read here" };
-bool There(string path) => path != "" && (!(path.StartsWith("Assets/") || path.StartsWith("Packages/")) || File.Exists(Path.GetFullPath(path)) || Directory.Exists(Path.GetFullPath(path))); // Unity still knows the path of an asset that was just deleted
+bool There(string path)
+{
+    if (string.IsNullOrEmpty(path)) return false;
+    if (!path.StartsWith("Assets/") && !path.StartsWith("Packages/")) return true;
+    // Unity can remember deleted files. Package paths may refer to the package cache.
+    string file = FileUtil.GetPhysicalPath(path);
+    return File.Exists(file) || Directory.Exists(file);
+}
 var known = new Dictionary<string, bool>(); var lost = new List<(string guid, int line, string text)>(); int noScript = 0;
 for (int i = 0; i < lines.Length; i++)
 {

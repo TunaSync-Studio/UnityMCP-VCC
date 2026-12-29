@@ -19,9 +19,9 @@ Type T(string full) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.Get
 object Get(object on, string name) => on?.GetType().GetField(name)?.GetValue(on);
 object Fail(string error) => new { success = false, error };
 var type = T("VRC.SDK3.Avatars.Components.VRCAvatarDescriptor"); if (type == null) return Fail("the VRChat Avatars SDK is not in this project");
-const string mark = " (menu try)"; int removed = 0;
-foreach (var g in Resources.FindObjectsOfTypeAll<GameObject>().Where(g => !EditorUtility.IsPersistent(g) && g.transform.parent == null && g.name.EndsWith(mark, StringComparison.Ordinal)).ToArray()) { UnityEngine.Object.DestroyImmediate(g); removed++; }
-if ((bool?)args["remove"] ?? false) return new { success = true, removed };
+const string mark = " (menu try)", previewKey = "TunaSync.UnityMCP.MenuPreview";
+var previous = AppDomain.CurrentDomain.GetData(previewKey) as Func<int>;
+if ((bool?)args["remove"] ?? false) return new { success = true, removed = previous?.Invoke() ?? 0 };
 Component Avatar(string n)
 {
     if (n != null && n.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
@@ -104,45 +104,84 @@ try
         return (Some(lists[0]), Some(lists[1]), Some(lists[2]), Some(lists[3]), Some(lists[4]));
     }
 
+    // Compare two runs of equal length. Both warm up in the starting state before the switch.
+    object[] baseline = null;
+    void Preview(Dictionary<string, float> to)
+    {
+        if (baseline == null) { Play(start, true); Play(start, false); baseline = See(); }
+        Play(start, true); Play(to, false);
+    }
+
     if (args["set"] is JObject set)
     {
         var to = new Dictionary<string, float>(start);
+        var choices = new List<(string parameter, float value, bool active)>();
         foreach (var s in set.Properties())
         {
             var hit = controls.Where(c => c.path == s.Name).ToArray(); if (hit.Length == 0) hit = controls.Where(c => c.path.EndsWith("/" + s.Name, StringComparison.Ordinal)).ToArray();
-            if (hit.Length == 0 && (start.ContainsKey(s.Name) || parameters.Any(p => p.name == s.Name))) { to[s.Name] = (float)s.Value; continue; }
+            if (hit.Length == 0 && (start.ContainsKey(s.Name) || parameters.Any(p => p.name == s.Name))) { choices.Add((s.Name, (float)s.Value, true)); continue; }
             if (hit.Length == 0) return Fail("neither the menu nor the FX controller has '" + s.Name + "'. The menu has: " + string.Join(", ", controls.Select(c => c.path).Take(60)) + (notBuilt != null ? "; " + notBuilt : ""));
             if (hit.Length > 1) return Fail("the menu has '" + s.Name + "' " + hit.Length + " times, give the path of one: " + string.Join(", ", hit.Select(c => c.path)));
-            foreach (var p in hit[0].parameters) to[p] = hit[0].kind == "Toggle" || hit[0].kind == "Button" ? ((float)s.Value > 0.5f ? hit[0].value : 0) : (float)s.Value;
+            bool toggle = hit[0].kind == "Toggle" || hit[0].kind == "Button";
+            foreach (var p in hit[0].parameters) choices.Add((p, toggle ? hit[0].value : (float)s.Value, !toggle || (float)s.Value > 0.5f));
         }
-        Play(start, true); var before = See(); Play(to, false); var c1 = Changes(before, See(), 60); keep = true;
+        // One integer can select many outfits. Turning another outfit off must not undo that choice.
+        foreach (var group in choices.GroupBy(x => x.parameter))
+        {
+            var chosen = group.LastOrDefault(x => x.active);
+            if (chosen.active) { to[group.Key] = chosen.value; continue; }
+            if (!start.TryGetValue(group.Key, out float current))
+            {
+                var p = parameters.FirstOrDefault(x => x.name == group.Key);
+                if (p == null) continue;
+                current = p.type == AnimatorControllerParameterType.Int ? p.defaultInt : p.type == AnimatorControllerParameterType.Bool ? (p.defaultBool ? 1 : 0) : p.defaultFloat;
+            }
+            if (group.Any(x => Mathf.Approximately(x.value, current))) to[group.Key] = 0;
+        }
+        Preview(to); var c1 = Changes(baseline, See(), 60); keep = true;
         // Animated colours are in property blocks, which go with the Animator.
         var colours = copy.GetComponentsInChildren<Renderer>(true).Where(r => r.HasPropertyBlock()).Select(r => { var b = new MaterialPropertyBlock(); r.GetPropertyBlock(b); return (r, b); }).ToArray();
         UnityEngine.Object.DestroyImmediate(animator); foreach (var (r, b) in colours) r.SetPropertyBlock(b);
-        // Unity would carry an object that is not saved into the next scene.
-        void Away() { if (copy != null) UnityEngine.Object.DestroyImmediate(copy); }
-        EditorSceneManager.sceneClosing += (_, __) => Away(); EditorSceneManager.newSceneCreated += (_, __, ___) => Away(); AssemblyReloadEvents.beforeAssemblyReload += Away; EditorApplication.playModeStateChanged += _ => Away();
         // A camera in front of it, for the whole body and for the face.
         double[] Say(Vector3 v) => new[] { Math.Round(v.x, 2), Math.Round(v.y, 2), Math.Round(v.z, 2) }; Vector3 front = copy.transform.forward, eyes = copy.transform.position + copy.transform.rotation * (Vector3)Get(avatar, "ViewPosition"); var size = Size();
         object Camera(Vector3 at, float high, float deep) => new { position = Say(at + front * (deep + high / 2 / Mathf.Tan(15 * Mathf.Deg2Rad))), look_at = Say(at), fov = 30 };
         var pictures = new { body = Camera(size.center, 1.1f * Mathf.Max(size.size.y, Wide(size, copy.transform.right)), Wide(size, front) / 2), face = Camera(eyes - copy.transform.up * (size.size.y * 0.03f), size.size.y * 0.25f, 0) };
         bool same = c1.appears == null && c1.disappears == null && c1.materials == null && c1.blendShapes == null && c1.other == null;
+        // Retire the last preview only when this one is ready. Names are not unique across scenes.
+        void Closing(Scene scene, bool removing) => Away();
+        void Created(Scene scene, NewSceneSetup setup, NewSceneMode mode) => Away();
+        void PlayChanged(PlayModeStateChange state) => Away();
+        void Away()
+        {
+            EditorSceneManager.sceneClosing -= Closing; EditorSceneManager.newSceneCreated -= Created;
+            AssemblyReloadEvents.beforeAssemblyReload -= Away; EditorApplication.playModeStateChanged -= PlayChanged;
+            AppDomain.CurrentDomain.SetData(previewKey, null);
+            if (copy != null) UnityEngine.Object.DestroyImmediate(copy);
+        }
+        int Remove() { int count = copy == null ? 0 : 1; Away(); return count; }
+        previous?.Invoke();
+        AppDomain.CurrentDomain.SetData(previewKey, (Func<int>)Remove);
+        EditorSceneManager.sceneClosing += Closing; EditorSceneManager.newSceneCreated += Created;
+        AssemblyReloadEvents.beforeAssemblyReload += Away; EditorApplication.playModeStateChanged += PlayChanged;
         return new { success = true, copy = "/" + copy.name, set = to.Where(x => !start.TryGetValue(x.Key, out float s) || s != x.Value).ToDictionary(x => x.Key, x => x.Value), c1.appears, c1.disappears, c1.materials, c1.blendShapes, c1.other, warning = notBuilt ?? (same && set.Count > 0 ? "nothing changes with this: it looks as at the start" : null),
             pictures, note = "The copy stands beside the avatar and shows this state: camera_capture with the values of pictures.body or pictures.face. It is not saved, and goes when another scene is opened, scripts are compiled or play mode starts; remove: true takes it away now." };
     }
 
     var clock = System.Diagnostics.Stopwatch.StartNew(); var tried = new List<object>(); var nothing = new List<string>(); int left = 0;
+    var fxNames = new HashSet<string>(animator.parameters.Select(p => p.name));
     foreach (var c in controls)
     {
         if (clock.Elapsed.TotalSeconds > 40 || tried.Count >= 150) { left++; continue; }
+        if (!c.parameters.Any(fxNames.Contains)) { nothing.Add(c.path + ": the FX controller has no parameter " + string.Join(", ", c.parameters)); continue; }
         start.TryGetValue(c.parameters[0], out float now); bool on = Mathf.Approximately(now, c.value); if (on && c.value == 0) { tried.Add(new { menu = c.path, tried = "nothing: it is the state at the start" }); continue; }
         var to = new Dictionary<string, float>(start); foreach (var p in c.parameters) to[p] = on ? 0 : c.value;
-        Play(start, true); var before = See(); Play(to, false); var r = Changes(before, See(), 12);
-        string why = r.appears != null || r.disappears != null || r.materials != null || r.blendShapes != null || r.other != null ? null : c.parameters.Any(p => animator.parameters.Any(q => q.name == p)) ? "nothing changes" : "the FX controller has no parameter " + string.Join(", ", c.parameters);
-        if (why != null) nothing.Add(c.path + ": " + why); else tried.Add(new { menu = c.path, tried = on ? "off (it starts on)" : "on", r.appears, r.disappears, r.materials, r.blendShapes, r.other });
+        Preview(to); var r = Changes(baseline, See(), 12);
+        if (r.appears == null && r.disappears == null && r.materials == null && r.blendShapes == null && r.other == null) nothing.Add(c.path + ": nothing changes");
+        else tried.Add(new { menu = c.path, tried = on ? "off (it starts on)" : "on", r.appears, r.disappears, r.materials, r.blendShapes, r.other });
     }
     return new { success = true, avatar = avatar.name, switches = tried, nothing, notTried = left == 0 ? (int?)null : left, warning = notBuilt,
         note = "Only the FX layer runs here: no parameter drivers, contacts, PhysBones, sounds, poses of other layers." };
 }
+catch { keep = false; throw; }
 finally { if (!keep) UnityEngine.Object.DestroyImmediate(copy); }
 ```

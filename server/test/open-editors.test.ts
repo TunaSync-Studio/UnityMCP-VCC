@@ -14,6 +14,7 @@ import { RecipeLibrary } from "../src/recipes.js";
 import { ProjectPool } from "../src/unity/pool.js";
 import {
   hasProjectOpen,
+  linuxEditorProject,
   parseProcessList,
   pickUnityEditorPid,
   type NativeDialog,
@@ -69,6 +70,11 @@ const missing = async (connected?: number[]): Promise<string[]> =>
   ((await unreachableEditors(connected)) ?? []).map((e) => e.missing);
 
 describe("unreachableEditors", () => {
+  it("lists a possible editor even if its project could not be verified for quit", async () => {
+    lines = parseProcessList("123 /opt/Unity/Editor/Unity -projectPath /work/Fox -useHub", "linux");
+    expect(await unreachableEditors()).toMatchObject([{ pid: 123, project: "/work/Fox" }]);
+  });
+
   it("says for each editor what keeps it from connecting", async () => {
     open("NoPackage");
     open("NotAsked", { via: "vcc" });
@@ -76,12 +82,19 @@ describe("unreachableEditors", () => {
     open("Marker", { via: "vcc", enabled: true, disabled: true });
     open("私のアバター", { via: "vcc", enabled: true });
     const said = await missing();
-    expect(said[0]).toMatch(/not installed.*Manage Project/);
+    expect(said[0]).toMatch(/not installed.*Manage Project.*ALCOM.*Package Manager.*Add package from git URL/);
+    expect(said[0]).toMatch(/file:.*Add package from disk.*package.json/);
     expect(said[1]).toMatch(/not enabled for this project yet: .*Enable For This Project/);
+    expect(said[1]).toMatch(/menu is missing.*Console.*file:/);
     expect(said[2]).toMatch(/the user chose so.*Enable For This Project/);
-    expect(said[3]).toMatch(/UnityMCP\.disabled.*Toggle Disabled Marker/);
+    expect(said[3]).toMatch(/UnityMCP\.disabled.*Creator Console.*Enable/);
     expect(said[4]).toMatch(/still starting or compiling/);
     expect(JSON.stringify(said)).not.toContain("NoPackage"); // doctor prints these texts
+  });
+
+  it("also points to a stop in the window when consent is on and there is no marker", async () => {
+    open("Stopped", { via: "vcc", enabled: true });
+    expect((await missing())[0]).toMatch(/stopped in its window.*Creator Console.*Enable/);
   });
 
   it("tells a question from an import", async () => {
@@ -97,7 +110,7 @@ describe("unreachableEditors", () => {
   it("does not claim that there is no dialog when that could not be read", async () => {
     open("Quiet", { via: "vcc", enabled: true });
     dialogs = null;
-    expect(await missing()).toEqual([expect.stringMatching(/shows a dialog, or .*looks at the editor$/)]);
+    expect(await missing()).toEqual([expect.stringMatching(/Check the editor for a dialog.*Console for script errors/)]);
   });
 
   it("knows the plugin's own question, and puts another one before it", async () => {
@@ -120,13 +133,32 @@ describe("unreachableEditors", () => {
 });
 
 describe("the list of Unity processes", () => {
+  it("a flattened ps path can prevent a second launch but never authorizes a signal", () => {
+    for (const platform of ["linux", "darwin"] as const) {
+      const parsed = parseProcessList("123 /opt/Unity/Editor/Unity -projectPath /work/Fox Copy -useHub", platform);
+      expect(pickUnityEditorPid(parsed, "/work/Fox")).toBe(123);
+      expect(hasProjectOpen(parsed, 123, "/work/Fox")).toBe(false);
+    }
+  });
+
+  it("uses intact Linux arguments, including spaces, and excludes workers and unrelated programs", () => {
+    const cmd = "/opt/Unity/Editor/Unity\0-projectPath\0/work/Fox Copy\0-useHub\0";
+    const parsed = [{ pid: 123, cmd, posixProject: linuxEditorProject(cmd) }];
+    expect(hasProjectOpen(parsed, 123, "/work/Fox Copy")).toBe(true);
+    expect(hasProjectOpen(parsed, 123, "/work/fox copy")).toBe(false);
+    expect(hasProjectOpen(parsed, 123, "/work/Fox")).toBe(false);
+    for (const bad of [cmd + "-batchmode\0", cmd + "-projectPath\0/b\0", "node\0" + cmd, cmd.slice(0, -1)]) {
+      expect(linuxEditorProject(bad)).toBeNull();
+    }
+  });
+
   it("finds a project whose folder has a Japanese name, and an editor that hides its command line", () => {
     const text = '\uFEFF4120\t"C:\\Unity\\Unity.exe" -projectPath "C:\\VRChat\\私のアバター"\r\n77\t\r\n\r\n';
     const parsed = parseProcessList(text, "win32");
     expect(pickUnityEditorPid(parsed, "C:/VRChat/私のアバター")).toBe(4120);
     expect(parsed.map((p) => p.pid)).toEqual([4120, 77]);
     expect(parseProcessList("  12 /usr/bin/node x\n  13 /opt/Unity/Unity -projectPath /p\n", "linux")).toEqual([
-      { pid: 13, cmd: "/opt/Unity/Unity -projectPath /p" },
+      { pid: 13, cmd: "/opt/Unity/Unity -projectPath /p", posixProject: null },
     ]);
   });
 

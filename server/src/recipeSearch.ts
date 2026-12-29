@@ -103,9 +103,9 @@ const JAPANESE: ReadonlyArray<readonly [string, string]> = Object.entries({
   スカイボックス: "skybox", フォグ: "fog", 霧: "fog", アニメーター: "animator", アニメーション: "animation", アニメ: "animation",
   クリップ: "clip", レイヤ: "layer", パラメ: "parameter", メニュー: "menu", 表情: "face expression",
   着せ替え: "clothes toggle", 服: "clothes", 衣装: "clothes", 切り替え: "toggle", 切替: "toggle", トグル: "toggle",
-  サウンド: "audio", 音: "audio", 動画: "video", ビデオ: "video", プレイヤー: "player", カメラ: "camera",
+  サウンド: "audio", ボイス: "audio", 音: "audio", 動画: "video", ビデオ: "video", プレイヤー: "player", カメラ: "camera",
   スクショ: "screenshot", スクリーンショット: "screenshot", 写真: "screenshot", 撮影: "screenshot",
-  サムネ: "thumbnail", 椅子: "chair", イス: "chair", 座: "chair", ドア: "door", 扉: "door", ペン: "pen",
+  サムネ: "thumbnail", 椅子: "chair", 座: "chair", ドア: "door", 扉: "door", ペン: "pen",
   ポータル: "portal", ピックアップ: "pickup", 保存: "save", セーブ: "save", 同期: "sync", 当たり判定: "collider",
   コライダ: "collider", 物理: "physics", 重力: "gravity", リネーム: "rename", 名前を変: "rename", 名前: "name",
   一括: "batch", まとめて: "batch", 削除: "delete", 消: "delete", 複製: "copy", コピー: "copy", 探: "find",
@@ -130,6 +130,16 @@ const JAPANESE: ReadonlyArray<readonly [string, string]> = Object.entries({
   外す: "remove", 外し: "remove", 無効: "disable", バックアップ: "backup", 揃え: "same", そろえ: "same",
   シェイプキー: "blendshape", ブレンドシェイプ: "blendshape", 変換: "convert", ランク: "rank", オブジェクト: "object",
 }).sort((a, b) => b[0].length - a[0].length);
+
+// Match unrelated words first and leave them intact. Other compounds such as
+// スライドドア and ログファイル are searchable by their parts.
+const SHORT_WORDS: Record<string, RegExp> = {
+  ドア: /アウトドア|ドア/g,
+  ペン: /ペンギン|ペンダント|サスペンド|ペン/g,
+  ナビ: /ハナビ|ナビ/g,
+  ログ: /ログイン|ログアウト|プログラム|プログラミング|プログレス|ダイアログ|アナログ|カタログ|ブログ|ログ/g,
+  パス: /パスワード|コンパス|キャンパス|パステル|パス/g,
+};
 
 /** The part that the forms of a word share: bake, bakes, baked, baking -> bak. */
 export function stem(word: string): string {
@@ -225,8 +235,12 @@ export class RecipeRanking<T extends Searchable> {
   }
 
   rank(query: string, among: (entry: T) => boolean = () => true): Ranking<T> {
-    let text = query.toLowerCase();
-    for (const [japanese, english] of JAPANESE) text = text.split(japanese).join(` ${english} `);
+    // Check the start of イス before translating its neighbours (ボイス is audio).
+    let text = query.toLowerCase().replace(/(?<![ァ-ヺー])イス/g, " chair ");
+    for (const [japanese, english] of JAPANESE) {
+      text = text.replaceAll(SHORT_WORDS[japanese] ?? japanese, (match) =>
+        match === japanese ? ` ${english} ` : match);
+    }
     text = text.replace(/\bcs\d{4}\b/g, "compile error"); // cs0246
     const wanted = this.wanted(text);
     const fits = this.prepared.map((p) =>

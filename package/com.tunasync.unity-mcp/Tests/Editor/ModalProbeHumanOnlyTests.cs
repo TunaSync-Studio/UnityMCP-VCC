@@ -26,7 +26,8 @@ namespace TunaSync.UnityMCP.Editor.Tests
         [Test]
         public void SingleButtonAgreementOrAccountTitlesAreHumanOnly()
         {
-            foreach (string title in new[] { "Terms of Service", "License Agreement", "Sign in", "Consent required" })
+            foreach (string title in new[] { "Terms of Service", "License Agreement", "Sign in", "Consent required",
+                "Sign-in required", "Log-in", "Sign‑out", "SIGN   IN", "Please log\t out.", "Sign‐in" })
             {
                 Assert.IsTrue(ModalProbe.IsHumanOnly(title, new List<string> { "OK" }), title);
             }
@@ -42,10 +43,13 @@ namespace TunaSync.UnityMCP.Editor.Tests
             }
         }
 
-        [Test]
-        public void PlainSingleButtonNoticeIsNot()
+        [TestCase("Preprocess Callback Failed")]
+        [TestCase("Failed to assign input")]
+        [TestCase("Check log output")]
+        [TestCase("Accounting error")]
+        public void PlainSingleButtonNoticeIsNot(string title)
         {
-            Assert.IsFalse(ModalProbe.IsHumanOnly("Preprocess Callback Failed", new List<string> { "OK" }));
+            Assert.IsFalse(ModalProbe.IsHumanOnly(title, new List<string> { "OK" }));
         }
 
         [Test]

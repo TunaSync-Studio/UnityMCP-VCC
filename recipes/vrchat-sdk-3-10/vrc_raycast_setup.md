@@ -39,7 +39,7 @@ var so = new SerializedObject(ray); SerializedProperty P(string n) => so.FindPro
 if (moved != null) P("resultTransform").objectReferenceValue = moved;
 if (distance != null) P("distance").floatValue = distance.Value;
 if (axis != null) P("raycastDirection").vector3Value = new Vector3((float)axis[0], (float)axis[1], (float)axis[2]);
-if (args["parameter"] != null) P("parameter").stringValue = (string)args["parameter"];
+if (!string.IsNullOrWhiteSpace((string)args["parameter"])) P("parameter").stringValue = (string)args["parameter"];
 so.ApplyModifiedProperties();
 var result = P("resultTransform").objectReferenceValue; var parameter = P("parameter").stringValue; var v = P("raycastDirection").vector3Value;
 return new { success = true, target = go.name, added, result = result != null ? result.name : null, distance = P("distance").floatValue, direction = new[] { v.x, v.y, v.z }, parameter,

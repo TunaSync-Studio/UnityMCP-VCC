@@ -23,6 +23,6 @@ int layerIndex = (int?)args["layerIndex"] ?? 0; float weight = (float?)args["wei
 if (layerIndex < 1 || layerIndex >= ac.layers.Length) return new { success = false, error = "layerIndex: 1 to " + (ac.layers.Length - 1) + "; layer 0 always has weight 1" };
 if (weight < 0f || weight > 1f) return new { success = false, error = "weight required: 0 to 1" };
 var layers = ac.layers; layers[layerIndex].defaultWeight = weight; ac.layers = layers; // layers is a copy
-EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
 return new { success = true, layer = layers[layerIndex].name, weight };
 ```

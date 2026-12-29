@@ -2,7 +2,7 @@
 name: scene_template_create
 old_tool: scene_template_create
 request_type: sceneTemplateCreate
-description: "Save a scene as a scene template that File > New Scene offers."
+description: "Save a scene as a scene template that File > New Scene offers. Unity saves every other unsaved asset with it."
 category: scene
 tags: [scene, template, create]
 params:

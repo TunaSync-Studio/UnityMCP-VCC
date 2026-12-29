@@ -9,7 +9,7 @@ params:
   - {name: avatarName, type: string, required: false, desc: "Name of the avatar's active object, or of any object in it; empty = the selected object"}
   - {name: addConverter, type: boolean, required: false, desc: "true = add the component when it is missing; default false = only look"}
   - {name: bake, type: boolean, required: false, desc: "true = build the avatar as for Android and put that copy into the scene, 2 m in front of the avatar; its files go to Assets/ZZZ_GeneratedAssets. Needs the converter. Takes minutes for large textures"}
-  - {name: remove, type: string, required: false, desc: "enum: copy (what bake put into the scene, with its files)|all (the converter of the avatar, too)"}
+  - {name: remove, type: string, required: false, desc: "enum: copy (previews made since the last script reload)|all (the converter too). Files stay because other avatars may use them."}
 kind: recipe
 sync: job
 requires: []
@@ -32,17 +32,23 @@ GameObject Avatar(string n)
 }
 var avatar = Avatar((string)args["avatarName"]);
 var type = T("KRT.VRCQuestTools.Components.AvatarConverterSettings");
-if (type == null) return new { success = false, error = "VRCQuestTools is not in this project; the tool vpm_manage adds it: com.github.kurotu.vrc-quest-tools" };
-const string mark = " (mobile look)", generated = "Assets/ZZZ_GeneratedAssets/"; string remove = (string)args["remove"];
-if (remove != null)
+const string mark = " (mobile look)", key = "TunaSync.UnityMCP.QuestPreviews"; string remove = (string)args["remove"];
+if (type == null && remove != "copy") return new { success = false, error = "VRCQuestTools is not in this project; the tool vpm_manage adds it: com.github.kurotu.vrc-quest-tools" };
+// A name is not proof of ownership. Keep the actual instances across calls in this editor domain.
+var previews = AppDomain.CurrentDomain.GetData(key) as Dictionary<GameObject, GameObject> ?? new Dictionary<GameObject, GameObject>();
+if (!string.IsNullOrWhiteSpace(remove))
 {
     if (remove != "copy" && remove != "all") return new { success = false, error = "remove: copy or all" };
-    string of = avatar.name.EndsWith(mark, StringComparison.Ordinal) ? avatar.name.Substring(0, avatar.name.Length - mark.Length) : avatar.name; var settings = remove == "all" ? avatar.GetComponent(type) : null; bool converterRemoved = settings != null; if (converterRemoved) Undo.DestroyObjectImmediate(settings);
-    var copies = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None).Where(t => t.parent == null && t.name == of + mark).Select(t => t.gameObject).ToArray();
-    // Each bake has a folder of its own there.
-    var files = EditorUtility.CollectDependencies(copies).Select(AssetDatabase.GetAssetPath).Where(p => p.StartsWith(generated, StringComparison.Ordinal)).Select(p => p.IndexOf('/', generated.Length) is int end && end > 0 ? p.Substring(0, end) : p).Distinct().ToArray();
-    foreach (var c in copies) Undo.DestroyObjectImmediate(c); foreach (var f in files) AssetDatabase.MoveAssetToTrash(f);
-    return new { success = true, avatar = of, copiesRemoved = copies.Length, filesInTheTrash = files, converterRemoved };
+    var source = previews.TryGetValue(avatar, out var original) && original != null ? original : avatar;
+    var settings = remove == "all" ? source.GetComponent(type) : null; bool converterRemoved = settings != null;
+    var copies = previews.Where(p => p.Value == source && p.Key != null && p.Key.transform.parent == null && p.Key.name == source.name + mark).Select(p => p.Key).ToArray();
+    if (!converterRemoved && copies.Length == 0)
+        return new { success = false, error = "No tracked preview found. Remove older copies by hand. No files were changed.", copiesRemoved = 0, filesInTheTrash = Array.Empty<string>(), converterRemoved };
+    if (converterRemoved) Undo.DestroyObjectImmediate(settings);
+    foreach (var c in copies) Undo.DestroyObjectImmediate(c);
+    // Dependencies can belong to another avatar, even inside ZZZ_GeneratedAssets.
+    return new { success = true, avatar = source.name, copiesRemoved = copies.Length, filesInTheTrash = Array.Empty<string>(), converterRemoved,
+        note = (copies.Length == 0 ? "No tracked preview found. Remove older copies by hand. " : "") + "Generated files were kept. Other avatars may use them." };
 }
 bool had = avatar.GetComponent(type) != null, add = !had && ((bool?)args["addConverter"] ?? false);
 if (add) Undo.AddComponent(avatar, type);
@@ -55,6 +61,8 @@ if ((bool?)args["bake"] ?? false)
     try { copy = (GameObject)run.Invoke(null, new object[] { avatar }); } catch (System.Reflection.TargetInvocationException e) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException).Throw(); }
     if (copy == null) return new { success = false, error = "VRCQuestTools made no copy; the console says why (get_logs)" };
     copy.name = avatar.name + mark; Undo.RegisterCreatedObjectUndo(copy, "MCP Quest copy");
+    foreach (var gone in previews.Keys.Where(g => g == null).ToArray()) previews.Remove(gone);
+    previews[copy] = avatar; AppDomain.CurrentDomain.SetData(key, previews);
 }
 return new { success = true, avatar = avatar.name, present = had || add, added = add, copy = copy == null ? null : "/" + AnimationUtility.CalculateTransformPath(copy.transform, null),
     note = copy != null ? "Look at the copy: vrc_avatar_audit with it as avatar, check quest, and camera_capture. remove: copy takes it away again. The avatar itself is converted when it is built for Android: players there see it only after an upload of its own with Android as the build target (build_target_switch, then the tool vrc_upload)."

@@ -1,10 +1,10 @@
-// What the connected plugin can do (welcome.features). npx updates this server
-// by itself while the Unity package stays where it is, so whatever an older
+// What the connected plugin can do (welcome.features). npx can update this server
+// while the Unity package stays where it is, so whatever an older
 // plugin would ignore without a word is checked here before it is sent.
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { WelcomePayload } from "./protocol.js";
-import { SERVER_VERSION, packageOnDisk, reloadNote, serverIdentity } from "./version.js";
+import { PACKAGE_UPDATE_HELP, SERVER_VERSION, packageOnDisk, reloadNote, serverIdentity } from "./version.js";
 
 /**
  * vrc.upload checks and uses up a person's permission itself. The server never
@@ -66,8 +66,8 @@ export function pluginUpdateRequiredResult(
     `does not advertise the "${feature}" feature: ${WITHOUT[feature]}. ` +
     (reload !== null
       ? `${reload} Then retry. `
-      : "Ask the user to update TunaSync Unity MCP in VCC (Manage Project) to the release that ships " +
-        `with this server (${SERVER_VERSION}), then retry. `) +
+      : `Ask the user to update TunaSync Unity MCP to match this server (${SERVER_VERSION}). ` +
+        PACKAGE_UPDATE_HELP + " Wait for Unity to reload, then retry. ") +
     (feature.startsWith("vrc")
       ? "Nothing was submitted, and no permission was used up."
       : "Nothing was done.");

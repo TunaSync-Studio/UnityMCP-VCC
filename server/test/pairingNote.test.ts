@@ -1,9 +1,10 @@
-// npx updates the server, VCC does not update the Unity package: the tools have to say so.
+// npx and VCC can resolve different versions.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { packageOnDisk, pairingNote } from "../src/version.js";
+import { CAPTURE_POSITION_FEATURE, pluginUpdateRequiredResult } from "../src/pluginFeatures.js";
 
 describe("pairingNote", () => {
   it("is silent for the same release and for versions it cannot read", () => {
@@ -17,7 +18,19 @@ describe("pairingNote", () => {
     for (const v of ["2.6.10", "2.6.9", "1.9.9"]) {
       const note = pairingNote(v, "2.7.0");
       expect(note).toContain(`Unity package ${v}`);
-      expect(note).toContain("VCC");
+      expect(note).toMatch(/reload.*unity_health_check.*still older.*VCC/);
+      expect(note).not.toContain("tunasync-unity-mcp@");
+    }
+  });
+
+  it("explains how to update each kind of install without assuming an upload is blocked", () => {
+    const error = pluginUpdateRequiredResult(null, CAPTURE_POSITION_FEATURE).content[0]!;
+    expect(error.type).toBe("text");
+    for (const note of [pairingNote("2.7.0", "2.7.1"), error.type === "text" ? error.text : ""]) {
+      expect(note).toMatch(/VCC.*Manage Project.*ALCOM/);
+      expect(note).toMatch(/Git URL.*Package Manager.*Update/);
+      expect(note).toMatch(/file:.*linked package folder/);
+      expect(note).not.toMatch(/real uploads are refused/);
     }
   });
 
@@ -26,10 +39,16 @@ describe("pairingNote", () => {
     expect(pairingNote("2.10.0", "2.9.9")).toContain("npx");
   });
 
-  it("asks for a restart of the client when the server is older", () => {
+  it("rechecks an older server before recommending a matching published npx version", () => {
     const note = pairingNote("2.7.1", "2.7.0");
-    expect(note).toContain("restart of the AI client");
+    expect(note).toMatch(/Restart the AI client.*reload.*unity_health_check.*npx.*still.*published/);
+    expect(note).toContain("existing npx package argument");
+    expect(note).toContain("tunasync-unity-mcp@2.7.1");
+    expect(note).toMatch(/Update this pin.*source build.*rebuild/);
     expect(note).not.toContain("VCC");
+    const reloading = pairingNote("2.7.1", "2.7.0", "2.7.2");
+    expect(reloading).toContain("compile_idle");
+    expect(reloading).not.toContain("tunasync-unity-mcp@");
   });
 
   it("asks for a click on the window when the update is there and Unity has not taken it in", () => {

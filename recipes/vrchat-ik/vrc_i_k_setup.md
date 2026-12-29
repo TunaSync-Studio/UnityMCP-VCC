@@ -2,7 +2,7 @@
 name: vrc_i_k_setup
 old_tool: vrc_i_k_setup
 request_type: vrcIKSetup
-description: "Check the bones that VRChat's IK moves: which of hips, spine, chest, neck, head, arms, hands, legs and feet are not mapped, and which optional ones are missing."
+description: "Check the bones that VRChat's IK moves: which of hips, spine, chest, neck, head, shoulders, arms, hands, legs and feet are not mapped, and which optional ones are missing."
 category: vrchat-ik
 tags: [vrchat, avatar, ik, humanoid, bones, rig]
 params:
@@ -26,8 +26,8 @@ if (avatar == null) return new { success = false, error = "avatarName required, 
 var animator = avatar.GetComponent<Animator>();
 if (animator == null) return new { success = false, error = avatar.name + " has no Animator" };
 if (!animator.isHuman) return new { success = true, avatar = avatar.name, ok = false, humanoid = false, hint = "set Animation Type to Humanoid in the Rig tab of the model" };
-var needed = new[] { HumanBodyBones.Hips, HumanBodyBones.Spine, HumanBodyBones.Chest, HumanBodyBones.Neck, HumanBodyBones.Head, HumanBodyBones.LeftUpperArm, HumanBodyBones.LeftLowerArm, HumanBodyBones.LeftHand, HumanBodyBones.RightUpperArm, HumanBodyBones.RightLowerArm, HumanBodyBones.RightHand, HumanBodyBones.LeftUpperLeg, HumanBodyBones.LeftLowerLeg, HumanBodyBones.LeftFoot, HumanBodyBones.RightUpperLeg, HumanBodyBones.RightLowerLeg, HumanBodyBones.RightFoot };
-var optional = new[] { HumanBodyBones.LeftShoulder, HumanBodyBones.RightShoulder, HumanBodyBones.UpperChest, HumanBodyBones.LeftToes, HumanBodyBones.RightToes, HumanBodyBones.LeftEye, HumanBodyBones.RightEye, HumanBodyBones.Jaw };
+var needed = new[] { HumanBodyBones.Hips, HumanBodyBones.Spine, HumanBodyBones.Chest, HumanBodyBones.Neck, HumanBodyBones.Head, HumanBodyBones.LeftShoulder, HumanBodyBones.RightShoulder, HumanBodyBones.LeftUpperArm, HumanBodyBones.LeftLowerArm, HumanBodyBones.LeftHand, HumanBodyBones.RightUpperArm, HumanBodyBones.RightLowerArm, HumanBodyBones.RightHand, HumanBodyBones.LeftUpperLeg, HumanBodyBones.LeftLowerLeg, HumanBodyBones.LeftFoot, HumanBodyBones.RightUpperLeg, HumanBodyBones.RightLowerLeg, HumanBodyBones.RightFoot };
+var optional = new[] { HumanBodyBones.UpperChest, HumanBodyBones.LeftToes, HumanBodyBones.RightToes, HumanBodyBones.LeftEye, HumanBodyBones.RightEye, HumanBodyBones.Jaw };
 string[] Missing(HumanBodyBones[] bones) => bones.Where(b => animator.GetBoneTransform(b) == null).Select(b => b.ToString()).ToArray();
 var missing = Missing(needed);
 return new { success = true, avatar = avatar.name, ok = missing.Length == 0, humanoid = true, missing, optionalMissing = Missing(optional), fingers = Enumerable.Range((int)HumanBodyBones.LeftThumbProximal, 30).Count(i => animator.GetBoneTransform((HumanBodyBones)i) != null) + " of 30" };

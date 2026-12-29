@@ -28,10 +28,10 @@ GameObject Avatar(string n)
     var d = g.GetComponentInParent(type, true); if (d == null) throw new ArgumentException(g.name + " is not part of an avatar: there is no VRCAvatarDescriptor on it or above it"); return d.gameObject;
 }
 bool androidModule = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.Android, BuildTarget.Android); string activeTarget = EditorUserBuildSettings.activeBuildTarget.ToString();
+bool InBuild(Transform t) { for (; t != null; t = t.parent) if (t.CompareTag("EditorOnly")) return false; return true; }
 object World()
 {
     string At(Component c) => AnimationUtility.CalculateTransformPath(c.transform, null);
-    bool InBuild(Transform t) { for (; t != null; t = t.parent) if (t.CompareTag("EditorOnly")) return false; return true; }
     Component[] All(Type type) => type == null ? new Component[0] : UnityEngine.Object.FindObjectsByType(type, FindObjectsInactive.Include, FindObjectsSortMode.None).Cast<Component>().Where(c => InBuild(c.transform)).ToArray();
     long Triangles(Renderer r) { var m = r is SkinnedMeshRenderer s ? s.sharedMesh : r.TryGetComponent(out MeshFilter f) ? f.sharedMesh : null; return m == null ? 0 : Enumerable.Range(0, m.subMeshCount).Sum(i => (long)m.GetIndexCount(i) / 3); }
     int OnAndroid(Texture t) { var i = AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(t)) as TextureImporter; if (i == null) return 0; i.GetSourceTextureWidthAndHeight(out int w, out int h); var a = i.GetPlatformTextureSettings("Android"); return Math.Min(Math.Max(w, h), a.overridden ? a.maxTextureSize : i.maxTextureSize); }
@@ -53,7 +53,7 @@ if (T("VRC.SDK3.Avatars.Components.VRCAvatarDescriptor") == null && T("VRC.SDK3.
 var avatar = Avatar((string)args["avatarName"]);
 var allowed = T("VRC.SDKBase.Validation.AvatarValidation")?.GetField("ShaderWhiteList")?.GetValue(null) as string[]; var converter = T("KRT.VRCQuestTools.Components.AvatarConverterSettings");
 if (allowed == null) return new { success = false, error = "the VRChat SDK in this project has no list of mobile shaders" };
-var bad = avatar.GetComponentsInChildren<Renderer>(true).SelectMany(x => x.sharedMaterials).Where(m => m != null && m.shader != null && !allowed.Contains(m.shader.name)).Distinct().Select(m => new { material = m.name, shader = m.shader.name }).ToArray();
+var bad = avatar.GetComponentsInChildren<Renderer>(true).Where(x => InBuild(x.transform)).SelectMany(x => x.sharedMaterials).Where(m => m != null && m.shader != null && !allowed.Contains(m.shader.name)).Distinct().Select(m => new { material = m.name, shader = m.shader.name }).ToArray();
 bool converts = converter != null && avatar.GetComponent(converter) != null;
 return new { success = true, avatar = avatar.name, shadersReady = bad.Length == 0 || converts, notAllowedMaterials = bad, vrcQuestToolsInstalled = converter != null, convertedInTheBuild = converts, androidModule, activeTarget,
     note = "Players on Quest and Android see the avatar only after an upload of its own for them: build_target_switch to Android, then the tool vrc_upload with the same blueprint ID." };

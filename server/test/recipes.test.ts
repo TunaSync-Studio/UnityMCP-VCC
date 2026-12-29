@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { parseRecipe } from "../src/recipeRun.js";
+import { parseRecipe, recipeToRun } from "../src/recipeRun.js";
 import { RecipeLibrary } from "../src/recipes.js";
 
 const BAKE_BODY = "# bake_lighting\n\nBake scene lighting with the progressive GPU lightmapper.\n";
@@ -115,6 +115,21 @@ describe("RecipeLibrary", () => {
     }
   });
 
+  it("converts only true and false text to recipe switches and treats null as omitted", () => {
+    const lib = new RecipeLibrary(fileURLToPath(new URL("../../recipes", import.meta.url)));
+    const args = { clipPath: "Assets/Clip.anim", outputPath: "Assets/probe.json" };
+    const run = (overwrite: unknown) => recipeToRun(lib, "anim_clip_curve_export", { ...args, overwrite });
+    for (const wrong of [-1, 0, 1, "1", "yes", "True", "false ", [], {}]) {
+      expect(() => run(wrong)).toThrow(/overwrite.*true or false/);
+    }
+    for (const valid of [true, false]) {
+      expect(run(valid).args.overwrite).toBe(valid);
+      expect(run(String(valid)).args.overwrite).toBe(valid);
+    }
+    expect(run(null).args).toEqual(args);
+    expect(run(undefined).args).toEqual(args);
+  });
+
   it("exact match is case-insensitive", () => {
     writeFixture(tmp);
     const lib = new RecipeLibrary(tmp);
@@ -143,6 +158,38 @@ describe("RecipeLibrary", () => {
     expect(first("materials of the hair")).toBe("hair_material");
     expect(first("揺れものを直して")).toBe("physbone_setup");
     expect(first("ライトベイク")).toBe("bake_lighting");
+  });
+
+  it("finds Japanese compounds in the shipped index and only reads イス at a word start", () => {
+    const lib = new RecipeLibrary(fileURLToPath(new URL("../../recipes", import.meta.url)));
+    const top = (query: string) => lib.search(query, { topN: 1 }).hits[0]?.entry.name;
+    expect(top("ボイス")).toMatch(/audio|sound|voice/);
+    expect(top("ボイスチャット")).toMatch(/audio|sound|voice/);
+    expect(top("イスを作る")).toBe("vrc_world_chair_setup");
+    expect(top("イスギミック")).toBe("vrc_world_chair_setup");
+    expect(top("アバターイス")).toBe(top("アバター"));
+    expect(top("スライドドア")).toBe("vrc_world_door_sync");
+    expect(top("ログファイル")).toBe("console_log_filter");
+    expect(top("セットアップログ")).toBe("console_log_filter");
+    expect(top("ナビゲーション")).toBe("navmesh_bake");
+    expect(top("ペン")).toBe("vrc_world_pen_setup");
+    expect(top("ペンツール")).toBe("vrc_world_pen_setup");
+    expect(top("ピンボケ")).toBe("depth_of_field_setup");
+    expect(top("ファイルパス")).toBe("anim_missing_paths");
+  });
+
+  it("leaves unrelated katakana words unknown instead of proposing a recipe for part of one", () => {
+    const lib = new RecipeLibrary(fileURLToPath(new URL("../../recipes", import.meta.url)));
+    for (const word of [
+      "デバイス", "フェイス", "ペンギン", "ペンダント", "サスペンド", "アウトドア", "ハナビ",
+      "ログイン", "ログアウト", "プログラム", "プログラミング", "プログレス", "ダイアログ",
+      "アナログ", "アナログスティック", "カタログ", "ブログ", "パスワード", "コンパス", "キャンパス", "パステル",
+    ]) {
+      const result = lib.search(word);
+      expect(result.unknown).toContain(word);
+      expect(result.hits, word).toHaveLength(0);
+    }
+    expect(lib.search("ペンギンとペン").hits[0]?.entry.name).toBe("vrc_world_pen_setup");
   });
 
   it("takes no word for a part of another one, and says which words are nowhere", () => {

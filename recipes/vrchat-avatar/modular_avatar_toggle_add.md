@@ -93,6 +93,16 @@ var items = avatar.GetComponentsInChildren(item, true); string undo = "MCP menu 
 Component Page(Component c) => c.transform.parent != null && c.transform.parent.GetComponent(item) is Component p && p != null && IsSubmenu(p) ? p : null;
 string InMenu(Component c) => (Page(c) is Component p ? Label(p) + "/" : "") + Label(c);
 
+// The clothes themselves can carry the switch. Remove only its components in that case.
+var parts = new[] { toggle, setter, changer, installer, item };
+bool Alone(Component c) => c.transform.childCount == 0 && !shown.Contains(c.gameObject) && !hidden.Contains(c.gameObject)
+    && c.GetComponents<Component>().All(x => x is Transform || x != null && parts.Contains(x.GetType()));
+void Away(Component c)
+{
+    if (Alone(c)) Undo.DestroyObjectImmediate(c.gameObject);
+    else foreach (var p in parts) foreach (var x in c.GetComponents(p)) Undo.DestroyObjectImmediate(x);
+}
+
 string newLabel = (string)args["newLabel"]; bool remove = (bool?)args["remove"] ?? false;
 if (remove || !string.IsNullOrWhiteSpace(newLabel))
 {
@@ -106,17 +116,23 @@ if (remove || !string.IsNullOrWhiteSpace(newLabel))
         Undo.RecordObject(hit, undo); Undo.RecordObject(hit.gameObject, undo); if (hit.name == "Menu " + Label(hit).Replace("/", "_")) hit.gameObject.name = "Menu " + newLabel.Replace("/", "_"); Set(hit, "label", newLabel);
         PrefabUtility.RecordPrefabInstancePropertyModifications(hit); PrefabUtility.RecordPrefabInstancePropertyModifications(hit.gameObject); return new { success = true, was, inMenu = InMenu(hit), item = At(hit.gameObject) };
     }
-    // The clothes themselves can carry the switch: then only its components go.
-    var parts = new[] { toggle, setter, changer, installer, item }; string item0 = At(hit.gameObject); bool Alone(Component c) => c.transform.childCount == 0 && c.GetComponents<Component>().All(x => x is Transform || x != null && parts.Contains(x.GetType()));
-    void Away(Component c) { if (Alone(c)) Undo.DestroyObjectImmediate(c.gameObject); else foreach (var p in parts) foreach (var x in c.GetComponents(p)) Undo.DestroyObjectImmediate(x); }
+    string item0 = At(hit.gameObject);
     Away(hit); bool pageToo = page != null && Alone(page); string pageName = page != null ? Label(page) : null; if (pageToo) Away(page);
     return new { success = true, removed = was, item = item0, emptySubmenuRemoved = pageToo ? pageName : null, left = avatar.GetComponentsInChildren(item, true).Where(c => !IsSubmenu(c)).Select(InMenu).ToArray() };
 }
+int place = 0; string position = args["position"]?.ToString();
+if (!string.IsNullOrWhiteSpace(position) && !int.TryParse(position, out place)) return Fail("Use a whole number for position. Omit it for last.");
 bool changesNothing = whileOn.Count + whileOff.Count + slots.Count + shapes.Count == 0;
 if (changesNothing && group == "") return Fail("nothing to switch: give objects, hide, materials or shapes. Only an entry of a group may change nothing");
 
-var menu = submenu == "" ? null : items.FirstOrDefault(c => IsSubmenu(c) && Label(c) == submenu)?.gameObject;
-var old = items.FirstOrDefault(c => !IsSubmenu(c) && Label(c) == label && (submenu == "" ? c.GetComponent(installer) != null : menu != null && c.transform.parent == menu.transform));
+var pages = items.Where(c => submenu != "" && IsSubmenu(c) && Label(c) == submenu).ToArray();
+if (pages.Length > 1) return Fail("Several submenus are called '" + submenu + "'. Give them distinct names first.");
+if (pages.Length == 1 && Get(pages[0], "MenuSource")?.ToString() != "Children")
+    return Fail("Choose a different submenu or set the menu source of '" + submenu + "' to Children in Modular Avatar.");
+var menu = pages.FirstOrDefault()?.gameObject;
+var matches = items.Where(c => !IsSubmenu(c) && Label(c) == label && (submenu == "" ? c.GetComponent(installer) != null : menu != null && c.transform.parent == menu.transform)).ToArray();
+if (matches.Length > 1) return Fail("Several switches are called '" + label + "'. Give them distinct names first: " + string.Join(", ", matches.Select(c => At(c.gameObject))));
+var old = matches.FirstOrDefault();
 if (old != null && !((bool?)args["replace"] ?? false)) return Fail("the avatar has this switch already: " + At(old.gameObject) + ". replace: true makes it anew, with only what this call says");
 var rest = group == "" ? new Component[0] : items.Where(c => c != old && !IsSubmenu(c) && (string)Get(Get(control.GetValue(c), "parameter"), "name") == group).ToArray();
 bool startsOn = (bool?)args["startsOn"] ?? ((changesNothing || shown.Length > 0 && shown.All(g => g.activeSelf)) && !rest.Any(c => (bool)Get(c, "isDefault")));
@@ -141,8 +157,9 @@ try
     }
 }
 catch { if (made != null) UnityEngine.Object.DestroyImmediate(made); throw; }
-bool replaced = old != null; if (replaced) added.transform.SetSiblingIndex(old.transform.GetSiblingIndex()); Undo.RegisterCreatedObjectUndo(made, undo); if (old != null) Undo.DestroyObjectImmediate(old.gameObject);
-var row = added.transform.parent.Cast<Transform>().Where(t => t != added.transform && t.GetComponent(item) != null).ToArray(); int place = (int?)args["position"] ?? 0; if (place > 0 && place <= row.Length) added.transform.SetSiblingIndex(row[place - 1].GetSiblingIndex() - (added.transform.GetSiblingIndex() < row[place - 1].GetSiblingIndex() ? 1 : 0));
+bool replaced = old != null; if (replaced) added.transform.SetSiblingIndex(old.transform.GetSiblingIndex()); Undo.RegisterCreatedObjectUndo(made, undo); if (old != null) Away(old);
+var row = added.transform.parent.Cast<Transform>().Where(t => t != added.transform && t.GetComponent(item) != null).ToArray();
+if (place > 0 && place <= row.Length) added.transform.SetSiblingIndex(row[place - 1].GetSiblingIndex() - (added.transform.GetSiblingIndex() < row[place - 1].GetSiblingIndex() ? 1 : 0));
 if (startsOn) foreach (var c in rest) { Undo.RecordObject(c, undo); Set(c, "isDefault", false); PrefabUtility.RecordPrefabInstancePropertyModifications(c); }
 return new { success = true, item = At(added), inMenu = (menu != null ? submenu + "/" : "") + label, startsOn, parameter = group == "" ? null : group, onlyWhileOn = shown.Select(At).ToArray(), goneWhileOn = hidden.Select(At).ToArray(), materialSlots = slots.Count, blendShapes = shapes.Count, replaced,
     note = "The avatar gets the menu item when it is built. To test it: ndmf_bake_run, then the recipe vrc_avatar_menu_try with its outputPrefabPath as avatarName." };

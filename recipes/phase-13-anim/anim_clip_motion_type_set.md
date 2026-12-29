@@ -15,5 +15,5 @@ qa: clean
 var s = AnimationUtility.GetAnimationClipSettings(clip);
 s.cycleOffset, s.orientationOffsetY and s.level are the root motion offsets (cycle, rotation, height);
 s.keepOriginalOrientation / keepOriginalPositionY / keepOriginalPositionXZ choose "Original" in the Inspector.
-AnimationUtility.SetAnimationClipSettings(clip, s); EditorUtility.SetDirty(clip); AssetDatabase.SaveAssets();
+AnimationUtility.SetAnimationClipSettings(clip, s); EditorUtility.SetDirty(clip); AssetDatabase.SaveAssetIfDirty(clip);
 ```

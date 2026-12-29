@@ -23,6 +23,6 @@ string texturePath = (string)args["texturePath"];
 var texture = string.IsNullOrEmpty(texturePath) ? null : AssetDatabase.LoadAssetAtPath<Texture>(texturePath);
 if (texture == null && !string.IsNullOrEmpty(texturePath)) return new { success = false, error = "texturePath: no texture at '" + texturePath + "', nothing was changed" };
 Undo.RecordObject(m, "MCP " + name); m.SetTexture(name, texture);
-EditorUtility.SetDirty(m); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m);
 return new { success = true, materialPath, name, texturePath, removed = texture == null };
 ```

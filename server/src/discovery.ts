@@ -101,25 +101,51 @@ function isRegistryEntry(x: unknown): x is RegistryEntry {
 
 /** Read every registry json; malformed files are skipped, dead ones flagged. */
 export function scanRegistry(cfg: Config, now: number = Date.now()): DiscoveredProject[] {
+  return scan(cfg, now, false);
+}
+
+/** null: no entry, or a damaged one. "held": there is one, but another program keeps it from being read. */
+function readEntry(file: string): { mtimeMs: number; entry: RegistryEntry } | "held" | null {
+  let mtimeMs: number;
+  let content: string;
+  try {
+    mtimeMs = fs.statSync(file).mtimeMs;
+    content = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : "held";
+  }
+  try {
+    const entry: unknown = JSON.parse(content);
+    return isRegistryEntry(entry) ? { mtimeMs, entry } : null;
+  } catch {
+    return null;
+  }
+}
+
+function scan(cfg: Config, now: number, needAll: boolean): DiscoveredProject[] {
+  const incomplete = () => makeError(
+    "PROJECT_AMBIGUOUS",
+    "Could not read the full list of Unity projects. Try again or give the full project path.",
+    { retryable: true },
+  );
   let names: string[];
   try {
     names = fs.readdirSync(cfg.registryDir);
-  } catch {
+  } catch (err) {
+    if (needAll && (err as NodeJS.ErrnoException).code !== "ENOENT") throw incomplete();
     return [];
   }
   const out: DiscoveredProject[] = [];
   for (const name of names) {
     if (!name.toLowerCase().endsWith(".json")) continue;
     const file = path.join(cfg.registryDir, name);
-    let mtimeMs: number;
-    let parsed: unknown;
-    try {
-      mtimeMs = fs.statSync(file).mtimeMs;
-      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {
-      continue;
-    }
-    if (!isRegistryEntry(parsed)) continue;
+    let record = readEntry(file);
+    // A heartbeat can lock a live editor's file for a moment. A rival that is
+    // missing changes which project wins, even for a remembered fragment.
+    if (record === "held") record = readEntry(file);
+    if (record === "held" && needAll && /^[0-9a-f]{8}\.json$/i.test(name)) throw incomplete();
+    if (record === null || record === "held") continue;
+    const { mtimeMs, entry: parsed } = record;
     let alive = true;
     let reason: DeadReason | undefined;
     if (parsed.schemaVersion !== REGISTRY_SCHEMA_VERSION) {
@@ -193,7 +219,7 @@ export function namesExactly(e: RegistryEntry, sel: string): boolean {
 
 /** The registered projects that a selector names exactly, also after a crash. */
 export function exactlyNamed(cfg: Config, sel: string): RegistryEntry[] {
-  return scanRegistry(cfg)
+  return scan(cfg, Date.now(), true)
     .filter((d) => namesExactly(d.entry, sel))
     .map((d) => d.entry);
 }
@@ -220,8 +246,19 @@ function theOne(hits: DiscoveredProject[], several: string): RegistryEntry | und
  * dialog, and no other project is ever taken in its place.
  */
 export function resolveProject(cfg: Config, selector?: string): RegistryEntry {
-  const sel = selector ?? cfg.projectSelector;
-  const scanned = scanRegistry(cfg);
+  // A blank selector is none: the default counts, never just any open editor.
+  const sel = selector?.trim() ? selector : cfg.projectSelector;
+  const fullPath = sel !== undefined && isPathSelector(sel) && isAbsoluteSelector(normalizeProjectPath(sel));
+  const scanned = scan(cfg, Date.now(), !fullPath);
+  return resolveScannedProject(cfg, scanned, sel);
+}
+
+/** Use the same selection rules on the snapshot that doctor has already probed. */
+export function resolveScannedProject(
+  cfg: Config,
+  scanned: readonly DiscoveredProject[],
+  sel: string | undefined,
+): RegistryEntry {
   const open = scanned.filter(isOpen);
   const notFound = (message: string): UnityMcpError =>
     makeError("PROJECT_NOT_FOUND", message, {

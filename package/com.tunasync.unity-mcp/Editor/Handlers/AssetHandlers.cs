@@ -26,10 +26,10 @@ namespace TunaSync.UnityMCP.Editor
 
         public static void RegisterAll()
         {
-            Dispatcher.RegisterMethod("asset.importPackage", true, ImportPackage);
+            Dispatcher.RegisterMethod("asset.importPackage", true, ImportPackage, startsLate: true);
         }
 
-        private static async Task<object> ImportPackage(JObject p, RequestContext ctx)
+        internal static async Task<object> ImportPackage(JObject p, RequestContext ctx)
         {
             JToken pathTok = p != null ? p["path"] : null;
             string file = pathTok != null && pathTok.Type != JTokenType.Null
@@ -58,7 +58,9 @@ namespace TunaSync.UnityMCP.Editor
             await before;
             try
             {
+                McpEditorInfo.ThrowIfDisabled();
                 ctx.Token.ThrowIfCancellationRequested();
+                ctx.MarkStarted();
                 return await ImportNow(full, ctx.Token);
             }
             finally

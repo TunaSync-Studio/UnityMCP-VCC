@@ -14,6 +14,6 @@ qa: clean
 ```text
 AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve(path, typeof(Component), propertyName), curve)
 writes one curve. Build the AnimationCurve from keyframes (time, value), save with
-EditorUtility.SetDirty(clip) and AssetDatabase.SaveAssets().
+EditorUtility.SetDirty(clip) and AssetDatabase.SaveAssetIfDirty(clip).
 Material swaps: AnimationUtility.SetObjectReferenceCurve.
 ```

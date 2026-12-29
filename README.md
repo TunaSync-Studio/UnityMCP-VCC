@@ -13,25 +13,62 @@ of this release tree.
 
 ## Quickstart
 
-**1 — Unity side (VCC):** add this repository ([one-click page](https://tunasync-studio.github.io/UnityMCP-VCC/)) and install **TunaSync Unity MCP** into your project:
+**1 — VCC or ALCOM**
+
+Back up the project and close it in Unity. In the app you use, enable
+**TunaSync VPM** in the repository list. If missing, add the URL below.
+VCC users can also use the [VCC button](https://tunasync-studio.github.io/UnityMCP-VCC/).
 
 ```
 https://tunasync-studio.github.io/UnityMCP-VCC/vpm/index.json
 ```
 
-**2 — AI side (MCP client, Node 20.19+):**
+Then select **each project**, add **TunaSync Unity MCP**, apply any pending
+changes and check the installed version. [Steps for each app](docs/INSTALL.md)
 
-```bash
-# Claude Code
-claude mcp add unity-mcp -- npx -y tunasync-unity-mcp
+**2 — Set up one AI app**
 
-# OpenAI Codex CLI
+In Command Prompt, check `node --version` (20.19 or newer) and `npx --version`.
+If either is missing or Node is too old, see [client setup](docs/INSTALL.md#2-mcp-server-your-ai-client).
+Use that guide for Cursor, Claude Desktop, Codex desktop or the IDE extension.
+
+For a CLI, run **one** command in Command Prompt, once. It then works in
+every folder where you start the app. The tools can edit any of your Unity
+projects.
+
+Claude Code
+
+```text
+claude mcp add --scope user unity-mcp -- npx -y tunasync-unity-mcp
+```
+
+OpenAI Codex CLI
+
+```text
 codex mcp add unity-mcp -- npx -y tunasync-unity-mcp
 ```
 
-**3 —** open the Unity project, approve the one-time consent dialog, check `Tools > TunaSync Unity MCP > Creator Console`, then ask your assistant for `unity_health_check`. It also says what is missing when nothing connects ([help](docs/INSTALL.md#if-it-does-not-connect)).
+**3 —** Open the project in Unity. Choose **Enable** if you agree. Before
+editing, ask for `unity_health_check` and check the project path.
+[Connection help](docs/INSTALL.md#if-it-does-not-connect)
 
-Local diagnostics (no MCP session required):
+<details><summary>Missing Tools &gt; TunaSync Unity MCP or a request to update</summary>
+
+Wait for Unity to reload and fix any script errors in its Console.
+`PLUGIN_UPDATE_REQUIRED` means the connected plugin lacks a feature the
+operation needs. Check the package in the project you selected.
+
+- **VCC or ALCOM** — Add or update TunaSync Unity MCP in that project and apply changes.
+- **Git URL** — Use Unity's Package Manager. Update or add the [same URL](docs/INSTALL.md) again.
+- **Local `file:`** — Check the package folder. To use a newer or moved copy,
+  save and close the project. Rerun the [install script](#install) with
+  `-PackagePath` pointing to the new package folder.
+
+After loading, run `unity_health_check` again. [Compare versions](docs/INSTALL.md#updating).
+
+</details>
+
+You can also check locally without the AI app.
 
 ```bash
 npx -y tunasync-unity-mcp doctor
@@ -71,8 +108,10 @@ package/com.tunasync.unity-mcp  (Editor-only VPM/UPM package)
   progress and reload-aware persistence.
 - Multi-session writes are serialized by an auto-acquired lease (TTL 120 s,
   takeover supported, disconnected holders are stealable).
-- Kill switch: create `UnityMCP.disabled` at the project root (menu:
-  Tools > TunaSync Unity MCP > Toggle Disabled Marker).
+- In `Tools > TunaSync Unity MCP > Creator Console`, click **Stop** to disconnect.
+  You can also create `UnityMCP.disabled` in the project folder. Unity checks once
+  a second while it can respond and again before a write. Code already running
+  can still make changes. Click **Enable** to restart, even if you removed the file.
 
 ## Tool surface (19)
 
@@ -92,8 +131,7 @@ a brand-new project from a VCC template, resolve it and install extras
 before Unity ever starts — via the open-source
 [vrc-get](https://github.com/vrc-get/vrc-get) CLI; without vrc-get on PATH
 the tool answers with install instructions while `vcc_project` keeps
-working). Both are locked in streaming mode like the other destructive
-tools.
+working). Streaming mode blocks both tools, even for listing projects.
 
 And three editor-lifecycle tools: `unity_editor` (launch / quit / status —
 Unity.exe resolved via VCC settings or the Hub, `-projectPath` spawn only;
@@ -118,13 +156,13 @@ more than one button, copyright certifications, terms, consent and account
 prompts — are reported as `human-only` and are never answered by the tool.
 
 The knowledge of the legacy 426 tools ships as 412 **recipes** (`recipes/`):
-367 with C#, 45 notes and pointers. `find_recipe` takes what you want to do in a
-few words (English, and common Japanese words) and answers with the recipes
-that fit and the arguments they take. `execute_editor_command {recipe, args}`
-runs one by its name; an argument that is wrong or missing is named before
-anything runs. With the exact name, `find_recipe` returns the code, to read it
-first or to adapt it for `execute_editor_command {code}`. Recipes are also MCP
-resources (`recipe://<category>/<name>`). They change the project they run in.
+367 contain C# and 45 are notes or pointers. Search both with `find_recipe`
+using a few English or common Japanese words. Use an exact name to read
+the full entry. Only entries containing C# run by name with
+`execute_editor_command {recipe, args}`. It flags missing or incorrect
+arguments before execution. You can also adapt the code for
+`execute_editor_command {code}`. Review it first. Running it can change your
+project. All entries are MCP resources (`recipe://<category>/<name>`).
 For 2.7.0 every C# block was compiled for Unity 2022.3 and 6000.0 and run in
 throwaway projects.
 
@@ -137,9 +175,11 @@ throwaway projects.
   reachable. Only enable it on projects you are willing to have modified, keep
   them in version control, and stay aware that instructions an AI reads from
   untrusted content (web pages, imported files) can influence what it runs.
-- **Consent + auth**: nothing listens until you enable the bridge for that
-  project (one-time dialog), the socket is loopback-only, and clients must
-  present a token that only your OS user can read.
+- **Enable** and **Stop** control the Unity connection. It listens only on
+  this PC and requires your user's token. Even before enabling it or after
+  stopping it, the AI can search recipes, inspect VCC projects, change packages
+  with `vrc-get` and start or close Unity. **Forcing Unity to quit can lose
+  unsaved work.**
 - **Platform**: developed and verified on **Windows**. The pieces that were
   Windows-hardcoded now handle POSIX (extensionless `dotnet` probe for eval,
   matching registry folders on both sides by default - `$XDG_DATA_HOME`
@@ -153,7 +193,7 @@ throwaway projects.
   `vrc_upload` from Unity 6 is refused: once something was uploaded from Unity 6,
   VRChat no longer accepts updates for it from Unity 2022.
 - **`vrc_upload`** uploads private avatars and worlds, new ones and updates.
-  Real uploads were verified on 2026-12-29 with VRChat SDK 3.10.7.
+  Real uploads were verified on 2026-12-30 with VRChat SDK 3.10.7.
   - A real upload is double-gated: `confirm:true` (caller intent) **and** the
     permission of a person. At first that is a button in the Creator Console,
     pressed for every upload. If you approve uploads in the chat anyway, switch
@@ -177,9 +217,12 @@ throwaway projects.
 
   More about the permission: `docs/INSTALL.md` § "Permitting a real VRChat
   upload".
-- **Streaming mode**: `UNITY_MCP_STREAM_MODE=1` locks the destructive /
-  publishing tools and masks user paths in all output for screen-shared
-  sessions — `docs/STREAMING.md`.
+- **Before streaming**, set `UNITY_MCP_STREAM_MODE=1` on the existing server
+  entry. Put exact project names in `UNITY_MCP_STREAM_MASK`, separated by `;`.
+  Disable other unrestricted entries, restart the app and ask each connection
+  for `vcc_project` with action `list`. Check for `STREAM_MODE_LOCKED` before
+  sharing. Terminal `doctor` uses its own environment. Check images, Unity
+  windows and client history for private details. [Guide](docs/STREAMING.md)
 - **NDMF bake** bakes a copy of the avatar: the prefab and the assets made for
   it go to `Assets/UnityMCP_Bakes/`, your source avatar stays as it is. Every
   bake adds files there; delete the bakes you no longer need.
@@ -197,23 +240,33 @@ throwaway projects.
 
 ## Install
 
-Easiest: `npx -y tunasync-unity-mcp` as the MCP command plus the VCC/UPM
-package — see `docs/INSTALL.md`. From source (all paths relative to the
-repo root):
+For the usual setup, see [Install](docs/INSTALL.md). To build from source,
+start in the repository root (the folder with `server` and `tools`).
+In Windows PowerShell, run one line at a time. Stop on error.
 
-```bash
-npm --prefix server install && npm --prefix server run build
+```powershell
+npm.cmd --prefix server install
+npm.cmd --prefix server run build
 ```
 
-Register in the MCP client (stdio): `node <repo>/server/build/index.js`.
+On macOS or Linux, use `npm` in place of `npm.cmd`.
+Check the build with `node ./server/build/index.js doctor`. For the
+MCP client, use stdio with command `node`. Its one argument is the full path
+to `server\build\index.js`. For example, `C:\Unity Tools\server\build\index.js`.
+Use your own path. In JSON, write each `\` as `\\`.
 
-Plugin into a Unity project — one line, no folder copying:
+On Windows, close the test project. Keep the quotes and replace the example
+path with the folder containing its `Assets` and `Packages`. Run from the same root.
 
-```bash
+```powershell
 powershell -ExecutionPolicy Bypass -File tools/install-to-project.ps1 -ProjectPath "C:\path\to\YourProject"
 ```
 
-(adds a UPM `file:` reference). VRC SDK / NDMF integration activates automatically
+This adds a UPM `file:` reference. Keep this folder in place. To remove the
+reference, run the same command with `-Remove` at the end, even if the package
+folder is gone. Look in `Packages` for the `manifest.json.bak-*` backup.
+
+VRC SDK / NDMF integration activates automatically
 via asmdef versionDefines when those packages are present; the package also
 works in plain Unity projects.
 
@@ -221,7 +274,8 @@ works in plain Unity projects.
 
 - Protocol contract: `docs/PROTOCOL.md` = `server/src/protocol.ts` =
   `package/.../Editor/Core/Protocol.cs` (change all three or none).
-- Tests: `cd server && npm test` (vitest, mock plugin, no Unity needed).
+- Run `npm.cmd --prefix server test` on Windows or `npm --prefix server test`
+  elsewhere (Vitest, mock plugin, no Unity needed).
 - Live gates: `tools/smoke-p1.mjs` (transport), `tools/smoke-p2.mjs`
   (eval/jobs/reload), `tools/smoke-p3-mcp.mjs` (full MCP chain);
   protocol doc: `docs/SMOKE_TEST_PROTOCOL.md`.

@@ -27,7 +27,7 @@ foreach (var path in paths)
 {
     var m = AssetDatabase.LoadAssetAtPath<Material>(path); string copy = m == null || copyTo == null ? null : copyTo + "/" + m.name + suffix + ".mat";
     if (m == null) { report.Add(new { path, error = "no material there" }); continue; }
-    if (copy != null && AssetDatabase.LoadMainAssetAtPath(copy) != null) { report.Add(new { path, error = copy + " exists already: to change it, give its own path and no copyTo" }); continue; }
+    if (copy != null && (File.Exists(copy) || Directory.Exists(copy) || AssetDatabase.LoadMainAssetAtPath(copy) != null)) { report.Add(new { path, error = copy + " exists already: to change it, give its own path and no copyTo" }); continue; }
     var set = new List<string>(); var skipped = new List<string>();
     if (copy != null) m = new Material(m); else Undo.RecordObject(m, "MCP material properties");
     foreach (var p in properties.Properties())
@@ -42,10 +42,14 @@ foreach (var path in paths)
         else { skipped.Add(p.Name + (m.HasProperty(p.Name) ? ": wrong kind of value" : ": the shader has no such property")); continue; }
         set.Add(p.Name);
     }
-    if (copy != null && set.Count > 0) { Folder(copyTo); AssetDatabase.CreateAsset(m, copy); } else if (set.Count > 0) EditorUtility.SetDirty(m);
-    if (set.Count > 0) affected++; else if (copy != null) { UnityEngine.Object.DestroyImmediate(m); copy = null; }
+    if (set.Count > 0)
+    {
+        if (copy != null) { Folder(copyTo); AssetDatabase.CreateAsset(m, copy); }
+        else EditorUtility.SetDirty(m);
+        AssetDatabase.SaveAssetIfDirty(m); affected++;
+    }
+    else if (copy != null) { UnityEngine.Object.DestroyImmediate(m); copy = null; }
     report.Add(new { path, copy, set, skipped });
 }
-AssetDatabase.SaveAssets();
 return new { success = affected > 0, materials = paths.Count, affected, report };
 ```

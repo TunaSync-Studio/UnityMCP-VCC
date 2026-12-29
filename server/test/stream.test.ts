@@ -4,7 +4,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -14,7 +14,7 @@ import { RecipeLibrary } from "../src/recipes.js";
 import { ProjectPool } from "../src/unity/pool.js";
 import { loadStreamMode, maskText, streamLockReason, streamLockedResult } from "../src/streamMode.js";
 import { SERVER_VERSION } from "../src/version.js";
-import { MockPlugin, type MockPluginOptions } from "./mock-plugin.js";
+import { MockPlugin, MockPluginError, type MockPluginOptions } from "./mock-plugin.js";
 
 // F-27: vcc_project enumerates every project on the machine - locked while
 // streaming alongside the destructive tools.
@@ -166,6 +166,67 @@ describe("stream mode masking", () => {
     h = null;
   });
 
+  it("omits the registry and project on stderr at startup even without custom masks", async () => {
+    const config = {
+      registryDir: "C:/Users/山田 太郎/PrivateRegistry",
+      projectSelector: "PrivateAvatar",
+      stream: { enabled: true, masks: [] },
+    };
+    vi.doMock("../src/config.js", () => ({ config }));
+    vi.doMock("../src/mcp/server.js", () => ({
+      createMcpServer: () => ({ server: {} }), runStdio: async () => {}, SERVER_VERSION,
+    }));
+    // Keep the shutdown handlers off the test process.
+    vi.stubGlobal("process", { ...process, argv: [], on: vi.fn(), stdin: { once: vi.fn() } });
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await import("../src/index.js");
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("on stdio (streaming mode)"));
+      expect(JSON.stringify(stderr.mock.calls)).not.toMatch(/山田|Private|registry:|project:/);
+    } finally {
+      stderr.mockRestore();
+      vi.unstubAllGlobals();
+      vi.doUnmock("../src/config.js");
+      vi.doUnmock("../src/mcp/server.js");
+    }
+  });
+
+  it("keeps the health verdict without listing closed, missing or ambiguous projects", async () => {
+    h = await setup([], { projectPath: "C:/Private/A", projectName: "PrivateA" });
+    const check = async (status: string, args = {}) => {
+      const res = await h!.callTool("unity_health_check", { verbose: true, ...args });
+      expect(JSON.parse(textOf(res))).toMatchObject({ status, server: { version: SERVER_VERSION, pid: process.pid } });
+      expect(allText(res)).not.toMatch(/Private|registry|openEditors|candidates/);
+    };
+    await check("not_found", { project: "C:/Private/Missing" });
+    const entry = h.mock.writeRegistry();
+    const other = path.join(path.dirname(entry), "other.json");
+    fs.writeFileSync(other, JSON.stringify({
+      ...JSON.parse(fs.readFileSync(entry, "utf8")), projectPath: "C:/Private/B", projectName: "PrivateB",
+    }));
+    await check("ambiguous");
+    await check("ok", { project: "C:/Private/A" });
+    h.mock.writeRegistry({ pid: 999_999_999 });
+    fs.unlinkSync(other);
+    await check("no_unity");
+  });
+
+  it.each(["TIMEOUT", "HANDLER_EXCEPTION"] as const)("keeps raw %s errors out of streaming health", async (code) => {
+    h = await setup([], {
+      projectName: "PrivateProject",
+      projectPath: "C:/Private/Project",
+      handlers: {
+        "sys.status": () => { throw new MockPluginError(code, "Private failure", false, { path: "C:/Private" }); },
+      },
+    });
+    const res = await h.callTool("unity_health_check", { verbose: true });
+    const body = JSON.parse(textOf(res, res.isError ? 1 : 0));
+    expect(body).toMatchObject({ error: { code }, server: { version: SERVER_VERSION, pid: process.pid } });
+    if (code === "TIMEOUT") expect(body.status).toBe("unresponsive");
+    else expect(res.isError).toBe(true);
+    expect(allText(res)).not.toMatch(/Private|registry|openEditors|candidates/);
+  });
+
   it("masks user directory segments echoed back in results", async () => {
     h = await setup();
     const res = await h.callTool("scene_query", {
@@ -234,6 +295,27 @@ describe("maskText unit behavior", () => {
     expect(maskText("https://example.com/home/page", state)).toBe("https://example.com/home/page");
   });
 
+  it.each([
+    ["/Users/John Smith/Avatar", "/Users/****/Avatar"],
+    ["/Users/O'Neil/project", "/Users/****/project"],
+    ["/home/田中　太郎/Unity", "/home/****/Unity"],
+    ["/Volumes/homes-1/Mary O'Neil/x", "/Volumes/homes-1/****/x"],
+    ["/Users/John Smith", "/Users/****"],
+    ["/Users/John Smith, then retry", "/Users/****, then retry"],
+    ["/home/O'Neil: permission denied", "/home/****: permission denied"],
+    ["[/home/田中　太郎]", "[/home/****]"],
+    ["/Users/John Smith and /home/O'Neil/x", "/Users/**** and /home/****/x"],
+    ["/home/alice and /Users/O'Neil/x", "/home/**** and /Users/****/x"],
+    ["/Users/alice, then retry", "/Users/****, then retry"],
+    ["/home/Ai:/usr/bin", "/home/****:/usr/bin"],
+    ["/home/alice:/home/bob", "/home/****:/home/****"],
+    ["/Users/alice, see Assets/Hat.prefab", "/Users/****, see Assets/Hat.prefab"],
+    ["/Volumes/Work Disk/Users/田中 太郎/P", "/Volumes/Work Disk/Users/****/P"],
+  ])("masks the full POSIX home name in %s", (input, masked) => {
+    expect(maskText(input, state)).toBe(masked);
+    expect(maskText(JSON.stringify({ path: input }), state)).toBe(JSON.stringify({ path: masked }));
+  });
+
   it("masks user names on a NAS, below other folders and after a line break", () => {
     for (const [path, masked] of [
       ["\\\\nas\\homes\\John Smith\\x", "\\\\nas\\homes\\****\\x"],
@@ -290,6 +372,29 @@ describe("maskText unit behavior", () => {
     const s = { enabled: true, masks: ["C:\\Projects\\SecretProject"] };
     expect(maskText("path C:\\Projects\\SecretProject end", s)).toBe("path **** end");
     expect(maskText("json C:\\\\Projects\\\\SecretProject end", s)).toBe("json **** end");
+  });
+
+  it("masks a whole private path even where automatic and custom masks overlap", () => {
+    for (const sep of ["/", "\\"]) {
+      const home = ["C:", "Users", "John Smith"].join(sep);
+      const project = home + sep + "PrivateAvatar";
+      const s = { enabled: true, masks: ["John", home, project] };
+      const path = project + sep + "Outfits";
+      expect(maskText(path, s)).toBe("****" + sep + "Outfits");
+      expect(maskText(JSON.stringify(path), s)).toBe(JSON.stringify("****" + sep + "Outfits"));
+      // Replacing "John" first would leave " Smith" on screen.
+      expect(maskText(home, { ...s, masks: ["John"] })).toBe("C:" + sep + "Users" + sep + "****");
+    }
+  });
+
+  it("also matches a custom path copied from an already masked screen", () => {
+    for (const sep of ["/", "\\"]) {
+      const path = ["C:", "Users", "山田 太郎", "未公開", "Assets"].join(sep);
+      const mask = ["C:", "Users", "****", "未公開"].join(sep);
+      const s = { enabled: true, masks: [mask, "山田"] };
+      expect(maskText(path, s)).toBe("****" + sep + "Assets");
+      expect(maskText(JSON.stringify(path), s)).toBe(JSON.stringify("****" + sep + "Assets"));
+    }
   });
 
   it("does nothing when disabled", () => {

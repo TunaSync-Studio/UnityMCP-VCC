@@ -123,7 +123,7 @@ namespace TunaSync.UnityMCP.Editor
                 }
                 object value = Field(control, "value");
                 if (value != null) item["value"] = JToken.FromObject(value, Protocol.Json);
-                UnityEngine.Object sub = Field(control, "subMenu") as UnityEngine.Object;
+                UnityEngine.Object sub = MenuControlParams.SubMenu(control, typeVal) as UnityEngine.Object;
                 if (sub != null)
                 {
                     item["submenu"] = sub.name;
@@ -233,7 +233,7 @@ namespace TunaSync.UnityMCP.Editor
             return names;
         }
 
-        private static void WalkStateMachine(AnimatorStateMachine sm, HashSet<string> layerParams,
+        internal static void WalkStateMachine(AnimatorStateMachine sm, HashSet<string> layerParams,
             List<Motion> motions, HashSet<AnimatorStateMachine> seen)
         {
             if (sm == null || seen.Contains(sm)) return;
@@ -259,7 +259,11 @@ namespace TunaSync.UnityMCP.Editor
             ChildAnimatorStateMachine[] subs = sm.stateMachines;
             for (int i = 0; i < subs.Length; i++)
             {
-                WalkStateMachine(subs[i].stateMachine, layerParams, motions, seen);
+                AnimatorStateMachine child = subs[i].stateMachine;
+                if (child == null) continue;
+                // Unity stores transitions out of a child machine on its parent.
+                CollectTransitionParams(sm.GetStateMachineTransitions(child), layerParams);
+                WalkStateMachine(child, layerParams, motions, seen);
             }
         }
 
@@ -296,7 +300,7 @@ namespace TunaSync.UnityMCP.Editor
             }
         }
 
-        private static HashSet<string> CollectClipPaths(List<Motion> motions)
+        internal static HashSet<string> CollectClipPaths(List<Motion> motions)
         {
             HashSet<string> paths = new HashSet<string>();
             for (int i = 0; i < motions.Count; i++)
@@ -337,7 +341,7 @@ namespace TunaSync.UnityMCP.Editor
                 string name = (Field(control, "name") as string) ?? "";
                 object typeVal = Field(control, "type");
                 string menuPath = prefix.Length == 0 ? name : prefix + "/" + name;
-                UnityEngine.Object sub = Field(control, "subMenu") as UnityEngine.Object;
+                UnityEngine.Object sub = MenuControlParams.SubMenu(control, typeVal) as UnityEngine.Object;
                 if (sub != null)
                 {
                     AuditMenu(sub, menuPath, avatarRoot, declared, animatorHas, paramPaths,

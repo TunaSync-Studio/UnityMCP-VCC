@@ -14,9 +14,11 @@ qa: clean
 ---
 ```csharp
 object Now() { bool has = Lightmapping.TryGetLightingSettings(out var s); return new { bakedGI = has && s.bakedGI, realtimeGI = has && s.realtimeGI, settings = has ? (AssetDatabase.GetAssetPath(s) is string p && p != "" ? p : "inside the scene") : "none, Unity's defaults" }; }
+string changedSettings = null;
 void SetGI(bool? baked, bool? realtime)
 {
     if (!Lightmapping.TryGetLightingSettings(out var s)) Lightmapping.lightingSettings = s = new LightingSettings { name = "Lighting Settings" };
+    else if ((baked != null && s.bakedGI != baked) || (realtime != null && s.realtimeGI != realtime)) changedSettings = AssetDatabase.GetAssetPath(s);
     Undo.RecordObject(s, "MCP lighting settings");
     if (baked != null) s.bakedGI = baked.Value; if (realtime != null) s.realtimeGI = realtime.Value;
     EditorUtility.SetDirty(s); EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
@@ -35,5 +37,6 @@ else if (preset == "cyber-dim") { RenderSettings.ambientMode = UnityEngine.Rende
 else { RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Skybox; RenderSettings.ambientIntensity = 1f; }
 if (preset == "vrchat-world") SetGI(true, false);
 EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
-return new { success = true, preset, ambient = Ambient(), before, globalIllumination = Now() };
+return new { success = true, preset, ambient = Ambient(), before, globalIllumination = Now(),
+    warning = string.IsNullOrEmpty(changedSettings) ? null : "Changed " + changedSettings + ". Every other scene using this settings asset changes too." };
 ```

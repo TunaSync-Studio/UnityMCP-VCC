@@ -29,14 +29,35 @@ GameObject Avatar(string n)
     }
     var d = g.GetComponentInParent(type, true); if (d == null) throw new ArgumentException(g.name + " is not part of an avatar: there is no VRCAvatarDescriptor on it or above it"); return d.gameObject;
 }
-string set = (string)args["set"] ?? "", one = (string)args["controllerPath"]; if (!new[] { "", "on", "off", "majority" }.Contains(set)) return new { success = false, error = "set: on, off or majority" };
+string set = (string)args["set"], one = (string)args["controllerPath"];
+if (string.IsNullOrWhiteSpace(set)) set = "";
+if (!new[] { "", "on", "off", "majority" }.Contains(set)) return new { success = false, error = "set: on, off or majority" };
 UnityEditor.Animations.AnimatorController Controller(UnityEngine.Object o) => o as UnityEditor.Animations.AnimatorController ?? (o as AnimatorOverrideController)?.runtimeAnimatorController as UnityEditor.Animations.AnimatorController;
+object Shared(AnimatorOverrideController over)
+{
+    string path = AssetDatabase.GetAssetPath(over.runtimeAnimatorController);
+    return new { success = false, error = string.IsNullOrEmpty(path) ? "Assign a base controller to this override first." : "Overrides share Write Defaults. To change all users, set controllerPath to " + path };
+}
 var controllers = new List<(string layer, UnityEditor.Animations.AnimatorController controller)>();
-if (!string.IsNullOrEmpty(one)) { var c = Controller(AssetDatabase.LoadAssetAtPath<RuntimeAnimatorController>(one)); if (c == null) return new { success = false, error = "controllerPath: no animator controller at '" + one + "'" }; controllers.Add((null, c)); }
+if (!string.IsNullOrWhiteSpace(one))
+{
+    var asset = AssetDatabase.LoadAssetAtPath<RuntimeAnimatorController>(one);
+    if (set != "" && asset is AnimatorOverrideController over) return Shared(over);
+    var c = Controller(asset);
+    if (c == null) return new { success = false, error = "controllerPath: no animator controller at '" + one + "'" };
+    controllers.Add((null, c));
+}
 else
 {
     var descriptor = Avatar((string)args["avatarName"]).GetComponent(T("VRC.SDK3.Avatars.Components.VRCAvatarDescriptor")); object Field(object o, string n) => o.GetType().GetField(n)?.GetValue(o);
-    foreach (var list in new[] { "baseAnimationLayers", "specialAnimationLayers" }) foreach (var layer in Field(descriptor, list) as Array ?? new object[0]) { var c = Controller(Field(layer, "animatorController") as UnityEngine.Object); if (c != null && !(bool)Field(layer, "isDefault")) controllers.Add((Field(layer, "type").ToString(), c)); }
+    foreach (var list in new[] { "baseAnimationLayers", "specialAnimationLayers" }) foreach (var layer in Field(descriptor, list) as Array ?? new object[0])
+    {
+        if ((bool)Field(layer, "isDefault")) continue;
+        var asset = Field(layer, "animatorController") as UnityEngine.Object;
+        if (set != "" && asset is AnimatorOverrideController over) return Shared(over);
+        var c = Controller(asset);
+        if (c != null) controllers.Add((Field(layer, "type").ToString(), c));
+    }
     if (controllers.Count == 0) return new { success = true, controllers = new object[0], note = "the avatar has no animator controllers of its own, only VRChat's. Tools like Modular Avatar add theirs in the build" };
 }
 IEnumerable<UnityEditor.Animations.AnimatorState> States(UnityEditor.Animations.AnimatorStateMachine m) => m == null ? new UnityEditor.Animations.AnimatorState[0] : m.states.Select(s => s.state).Concat(m.stateMachines.SelectMany(s => States(s.stateMachine)));

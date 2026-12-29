@@ -29,6 +29,6 @@ if (clip == null && !string.IsNullOrEmpty(clipPath)) return new { success = fals
 var machine = ac.layers[layerIndex].stateMachine;
 if (machine.states.Any(s => s.state.name == stateName)) return new { success = false, error = "the layer has a state with this name already: " + stateName };
 var state = machine.AddState(stateName); state.motion = clip;
-EditorUtility.SetDirty(ac); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(ac); AssetDatabase.SaveAssetIfDirty(ac);
 return new { success = true, controllerPath, layer = ac.layers[layerIndex].name, stateName = state.name, clip = clip != null ? clip.name : null, isDefaultState = machine.defaultState == state };
 ```

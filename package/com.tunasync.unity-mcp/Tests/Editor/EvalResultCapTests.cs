@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -98,6 +100,64 @@ namespace TunaSync.UnityMCP.Editor.Tests
             CollectionAssert.AreEqual(new[] { 1, 2, 3 }, json.PropertyValues().Select(v => (int)v).ToArray());
             Assert.AreEqual("{\"1\":\"a\"}", EvalResult.Of(new Dictionary<int, string> { [1] = "a" }).Json);
         }
+
+        [Test]
+        public void CompletedTasksStillCheckCancellation()
+        {
+            var task = Task.FromResult(Task.FromResult(42));
+            Assert.AreEqual("42", InvokeReturning(task, CancellationToken.None).GetAwaiter().GetResult().Json);
+            Assert.IsTrue(InvokeReturning(task, new CancellationToken(true)).IsCanceled);
+        }
+
+        [Test]
+        public void CancellationStopsBeforeReadingTheResult()
+        {
+            bool read = false;
+            var values = new[] { 1 }.Select(n => { read = true; return n; });
+            Assert.IsTrue(InvokeReturning(values, new CancellationToken(true)).IsCanceled);
+            Assert.IsFalse(read);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void CancellationStillKeepsTrackOfAnUnfinishedTask(bool nested)
+        {
+            var pending = new TaskCompletionSource<object>();
+            Task unfinished = null;
+            Task returned = nested ? Task.FromResult(pending.Task) : pending.Task;
+            try
+            {
+                var run = InvokeReturning(returned, new CancellationToken(true), t => unfinished = t);
+                Assert.IsTrue(run.IsCanceled);
+                Assert.AreSame(pending.Task, unfinished);
+            }
+            finally { pending.SetResult(null); }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void CompletedTasksCannotReturnEachOther(bool throughAnother)
+        {
+            var first = new TaskCompletionSource<object>();
+            Task<object> second = throughAnother ? Task.FromResult<object>(first.Task) : first.Task;
+            first.SetResult(second);
+            Assert.AreSame(second, EvalResult.ResultOf(first.Task));
+            Assert.AreSame(first.Task, EvalResult.ResultOf(second));
+            // The loop can run before InvokeAsync even returns a Task. Bound the call itself.
+            var run = Task.Run(() => InvokeReturning(first.Task, CancellationToken.None));
+            Assert.AreEqual(0, Task.WaitAny(new Task[] { run }, 2000), "Task cycle did not stop");
+            var error = Assert.Throws<TargetInvocationException>(() => run.GetAwaiter().GetResult());
+            Assert.IsInstanceOf<InvalidOperationException>(error.InnerException);
+            StringAssert.Contains("cycle", error.InnerException.Message);
+        }
+
+        private static Task<EvalResult> InvokeReturning(object value, CancellationToken token, Action<Task> unfinished = null)
+        {
+            Func<object, object> method = ReturnValue;
+            return EvalService.InvokeAsync(method.Method, new[] { value }, token, unfinished);
+        }
+
+        private static object ReturnValue(object value) => value;
 
         [Test]
         public void TaskThatStillRunsIsNotWaitedFor()

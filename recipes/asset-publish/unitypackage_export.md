@@ -2,7 +2,7 @@
 name: unitypackage_export
 old_tool: ""
 request_type: ""
-description: "Write folders or assets into a .unitypackage: to hand them over or sell them, or as a backup before changes. Says which packages the receiver needs and which files outside of the folder are used."
+description: "Write folders or assets into a .unitypackage: to hand them over or sell them, or as a backup before changes. Says which packages the receiver needs and which files outside of the folder are used. Unity saves unsaved assets first, but not scenes."
 category: asset-publish
 tags: [unitypackage, export, backup, copy, share, booth, distribute]
 params:
@@ -23,7 +23,7 @@ if (!file.EndsWith(".unitypackage") || File.Exists(file)) return new { success =
 var inside = paths.SelectMany(p => AssetDatabase.IsValidFolder(p) ? AssetDatabase.FindAssets("", new[] { p }).Select(AssetDatabase.GUIDToAssetPath) : new[] { p }).Where(p => !AssetDatabase.IsValidFolder(p)).Distinct().ToArray();
 var outside = AssetDatabase.GetDependencies(inside, true).Except(inside).ToArray(); var more = outside.Where(p => p.StartsWith("Assets/")).OrderBy(p => p).ToArray();
 var packages = outside.Where(p => p.StartsWith("Packages/")).Select(p => p.Split('/')[1]).Distinct().OrderBy(p => p).ToArray();
-var changed = Enumerable.Range(0, SceneManager.sceneCount).Select(i => SceneManager.GetSceneAt(i)).Where(s => s.isDirty && inside.Contains(s.path)).Select(s => s.path).ToArray();
+var changed = Enumerable.Range(0, SceneManager.sceneCount).Select(i => SceneManager.GetSceneAt(i)).Where(s => s.isDirty && (inside.Contains(s.path) || all && more.Contains(s.path))).Select(s => s.path).ToArray();
 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file)));
 AssetDatabase.ExportPackage(all ? paths.Concat(more).ToArray() : paths, file, ExportPackageOptions.Recurse);
 if (!File.Exists(file)) return new { success = false, error = "Unity wrote no file; get_logs {level: error} may say why" };

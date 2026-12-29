@@ -23,6 +23,6 @@ var c = args["color"] as Newtonsoft.Json.Linq.JArray;
 if (c == null || c.Count != 4) return new { success = false, error = "color required: four numbers" };
 var value = new Color((float)c[0], (float)c[1], (float)c[2], (float)c[3]);
 Undo.RecordObject(m, "MCP " + name); m.SetColor(name, value);
-EditorUtility.SetDirty(m); AssetDatabase.SaveAssets();
+EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m);
 return new { success = true, materialPath, name, color = "#" + ColorUtility.ToHtmlStringRGBA(m.GetColor(name)) };
 ```
